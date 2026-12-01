@@ -191,7 +191,11 @@ pub fn decode_client(payload: Bytes) -> Result<ClientMessage, Malformed> {
                     changes: r.bytes()?,
                 });
             }
-            let seq = if r.remaining() > 0 { Some(r.varint()?) } else { None };
+            let seq = if r.remaining() > 0 {
+                Some(r.varint()?)
+            } else {
+                None
+            };
             ClientMessage::Write { writes, seq }
         }
         7 => {

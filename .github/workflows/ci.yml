@@ -29,6 +29,8 @@ jobs:
       - run: npm ci
       # @irtio/playtest's tests drive Playwright's Chromium.
       - run: npx playwright install --with-deps chromium
+      # @irtio/playtest's voice test runs a real LiveKit in Docker, and fails in CI without the image.
+      - run: docker pull livekit/livekit-server:v1.9.1
       - run: npm run build:wasm -w packages/room
       - run: npm run typecheck
       - run: npm test

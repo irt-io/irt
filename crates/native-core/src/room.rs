@@ -1604,7 +1604,10 @@ mod tests {
         // Told once: a tick with no new write message says nothing.
         out.clear();
         room.run_due(at(150), &mut out);
-        assert!(!out.iter().any(|f| matches!(f, RoomHostFrame::Send(s) if s.payload[0] == 17)));
+        assert!(
+            !out.iter()
+                .any(|f| matches!(f, RoomHostFrame::Send(s) if s.payload[0] == 17))
+        );
     }
 
     #[test]
