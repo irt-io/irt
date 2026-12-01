@@ -1588,10 +1588,10 @@ mod tests {
         );
         room.run_due(at(50), &mut out);
         out.clear();
-        let refused = irt_link::encode_with(|w| {
+        let refused = irt_room_link::encode_with(|w| {
             w.varint(2).varint(0).u32(5.0f32.to_bits()).varint(4).u8(0);
         });
-        let numbered = irt_link::encode_with(|w| {
+        let numbered = irt_room_link::encode_with(|w| {
             w.u8(6).varint(1).varint(2).bytes(&refused).varint(3);
         });
         room.receive(ConnectionId(1), numbered, at(60), &mut out);
