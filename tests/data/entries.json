@@ -1,0 +1,28 @@
+{
+  "name": "entries: put, get, replace, versions, generated IDs and delete",
+  "config": {"collections": {"levels": {}, "notes": {}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "entry.get", "collection": "levels", "id": "castle"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": {"tiles": [1, 2]}, "meta": {"theme": "ice", "size": 3, "hard": true}, "score": 12.5, "owner": "ada"}, "expect": {"ok": true, "result": {"id": "castle", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels", "id": "castle"}, "expect": {"ok": true, "result": {"id": "castle", "value": {"tiles": [1, 2]}, "meta": {"theme": "ice", "size": 3, "hard": true}, "score": 12.5, "owner": "ada", "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966460000, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": {"tiles": [3]}}, "expect": {"ok": true, "result": {"id": "castle", "version": 2}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels", "id": "castle"}, "expect": {"ok": true, "result": {"id": "castle", "value": {"tiles": [3]}, "meta": {}, "score": null, "owner": null, "version": 2, "created": 1793966400000, "updated": 1793966460000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "version": 1}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "version": 0}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": {"tiles": [4]}, "score": null, "owner": null, "version": 2}, "expect": {"ok": true, "result": {"id": "castle", "version": 3}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "tower", "value": 1, "version": 3}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "tower", "bytes": "3q2+7w==", "version": 0}, "expect": {"ok": true, "result": {"id": "tower", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels", "id": "tower"}, "expect": {"ok": true, "result": {"id": "tower", "bytes": "3q2+7w==", "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966460000, "updated": 1793966460000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "value": {"made": "by room"}, "owner": "bob"}, "expect": {"ok": true, "result": {"id": "*", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels", "id": "$prev.id"}, "expect": {"ok": true, "result": {"id": "*", "value": {"made": "by room"}, "meta": {}, "score": null, "owner": "bob", "version": 1, "created": 1793966460000, "updated": 1793966460000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "notes", "id": "castle"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "castle", "version": 2}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "castle", "version": 3}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "castle"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "castle", "version": 0}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "castle", "version": 1}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966520000, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 0}, "expect": {"ok": true, "result": {"id": "castle", "version": 1}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "levels", "id": "castle"}, "expect": {"ok": true, "result": {"id": "castle", "value": 0, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966520000, "updated": 1793966520000}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.delete", "collection": "levels", "id": "tower"}, "expect": {"ok": true, "result": {"deleted": true}}}
+  ]
+}

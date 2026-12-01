@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/room-link", "crates/native-core"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
+toml = "1"
+rand = "0.10"
+# Crypto is ring everywhere: release builds target musl, and one provider keeps rustls unambiguous.
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "reqwest", "ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+# Property tests for keys and paths built from tenant-chosen names.
+proptest = { version = "1", default-features = false, features = ["std"] }
+irt-room-link = { path = "crates/room-link" }
+
+# Line tables are enough for backtraces; full debug info made target/ tens of gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The native room host catches a panicking room with catch_unwind and keeps its other rooms
+# running, which needs unwinding.
+[profile.release]
+panic = "unwind"
+
+# The native room core as the wasm module @irtio/room ships (scripts/native-wasm.sh), built
+# for size. Wasm can't unwind, so a panic aborts and the module's host stops every room.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

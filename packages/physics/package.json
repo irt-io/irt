@@ -1,0 +1,60 @@
+{
+  "name": "@irtio/physics",
+  "version": "5.1.0",
+  "description": "Rapier physics as an IRT stepper, shared by rooms and client prediction.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alex-irt/irt.git",
+    "directory": "packages/physics"
+  },
+  "homepage": "https://irt.io/docs",
+  "type": "module",
+  "exports": {
+    "./rapier2d": {
+      "source": "./src/rapier2d.ts",
+      "types": "./dist/rapier2d.d.ts",
+      "default": "./dist/rapier2d.js"
+    },
+    "./rapier3d": {
+      "source": "./src/rapier3d.ts",
+      "types": "./dist/rapier3d.d.ts",
+      "default": "./dist/rapier3d.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "bench": "node --expose-gc bench/physics.ts",
+    "bench:voxels": "node bench/voxels.ts"
+  },
+  "dependencies": {
+    "@irtio/protocol": "5.1.0"
+  },
+  "peerDependencies": {
+    "@dimforge/rapier2d-compat": "0.21.0",
+    "@dimforge/rapier3d-compat": "0.21.0"
+  },
+  "peerDependenciesMeta": {
+    "@dimforge/rapier2d-compat": {
+      "optional": true
+    },
+    "@dimforge/rapier3d-compat": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@irtio/client": "5.1.0",
+    "@irtio/room": "5.1.0",
+    "@irtio/testing": "5.1.0",
+    "@dimforge/rapier2d-compat": "0.21.0",
+    "@dimforge/rapier3d-compat": "0.21.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,9 @@
+**/node_modules
+**/dist
+**/target
+**/.irt
+.git
+.claude
+.env
+images
+bench/results

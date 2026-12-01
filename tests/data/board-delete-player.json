@@ -1,0 +1,14 @@
+{
+  "name": "leaderboards: entry.delete takes a player ID, which needn't follow the key rules",
+  "config": {"collections": {"scores": {"clientRead": true, "leaderboard": {"order": "desc", "keep": "best"}}, "levels": {}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "board.submit", "collection": "scores", "player": "ada lovelace/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", "score": 5}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 5}]}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "scores"}, "expect": {"ok": true, "result": {"entries": [{"rank": 1, "player": "ada lovelace/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", "score": 5, "meta": {}, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "scores", "id": "ada lovelace/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "scores", "id": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "ada lovelace"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "maps", "id": "ada lovelace"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "maps", "id": ""}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "scores"}, "expect": {"ok": true, "result": {"entries": [], "next": null}}}
+  ]
+}

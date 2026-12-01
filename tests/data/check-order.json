@@ -1,0 +1,19 @@
+{
+  "name": "errors: E_INVALID before E_UNKNOWN before E_FORBIDDEN before what's stored",
+  "config": {"collections": {"levels": {"clientRead": true}, "mine": {"clientRead": "own"}}, "player": {"clientWrite": ["settings"]}},
+  "steps": [
+    {"caller": {"kind": "client", "player": "bob"}, "at": 1793966400000, "request": {"op": "entry.get", "collection": "maps", "id": "bad id"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "entry.put", "collection": "maps", "id": "x", "value": 1}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "entry.put", "collection": "levels", "id": "x"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "player.set", "player": "ada", "key": "settings", "value": "$fill:65535"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "player.set", "player": "ada", "key": "settings", "value": 1, "version": 5}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.set", "player": "ada", "key": "settings", "value": 1, "version": 5}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.get", "player": "ada", "key": "settings", "unknown": true}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "maps", "owner": "bob", "limit": 0}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "maps", "owner": "bob"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "mine", "owner": "bob", "order": "best"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "mine", "owner": "bob"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "unknown"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.get", "player": "ada", "key": "settings", "pad": "$fill:131072"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}}
+  ]
+}

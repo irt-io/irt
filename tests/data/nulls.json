@@ -1,0 +1,25 @@
+{
+  "name": "null means absent for every optional argument; value null is JSON null unless bytes is given",
+  "config": {"collections": {"levels": {}, "scores": {"clientRead": true, "leaderboard": {"order": "desc", "keep": "best", "periods": ["all", "week"]}}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 1, "version": null}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 2, "version": null}, "expect": {"ok": true, "result": {"version": 2}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "blob", "value": null, "bytes": "AQ=="}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "blob"}, "expect": {"ok": true, "result": {"bytes": "AQ==", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "nothing", "value": null, "bytes": null}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "nothing"}, "expect": {"ok": true, "result": {"value": null, "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "nothing", "version": null}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "bytes": null}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": null, "value": "made", "meta": null, "score": null, "owner": null, "version": null}, "expect": {"ok": true, "result": {"id": "*", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels", "id": "$prev.id"}, "expect": {"ok": true, "result": {"id": "*", "value": "made", "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966401000, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": null}, "expect": {"ok": true, "result": {"id": "castle", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.list", "collection": "levels", "where": null, "owner": null, "order": null, "limit": null, "after": null}, "expect": {"ok": true, "result": {"entries": [{"id": "castle", "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966401000, "updated": 1793966401000}, {"id": "*", "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "castle", "version": null}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.submit", "collection": "scores", "player": "ada", "score": 10, "meta": {"name": "Ada"}}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 10}, {"period": "week:2026-W45", "score": 10}]}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966402000, "request": {"op": "board.submit", "collection": "scores", "player": "ada", "score": 20, "meta": null}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 20}, {"period": "week:2026-W45", "score": 20}]}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "scores", "period": null, "limit": null, "after": null}, "expect": {"ok": true, "result": {"entries": [{"rank": 1, "player": "ada", "score": 20, "meta": {"name": "Ada"}, "updated": 1793966402000}], "next": null}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.around", "collection": "scores", "player": "ada", "period": null, "count": null}, "expect": {"ok": true, "result": {"rank": 1, "entries": [{"rank": 1, "player": "ada", "score": 20, "meta": {"name": "Ada"}, "updated": 1793966402000}]}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels", "id": null}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": null, "key": "save"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}}
+  ]
+}

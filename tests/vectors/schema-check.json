@@ -1,0 +1,82 @@
+{
+  "live": "state{round:u8,title:string(8)};private{hand:json,gold:u16};token{x:f32!,owner:string,my-tag:u8};wall{hp:u16}",
+  "new": "state{round:i8,title:string(4)};private{gold:u32};token{x:f32!,owner:string,label:string};barrier{hp:u16}",
+  "check": {
+    "result": "refused",
+    "fromVersion": 4,
+    "toVersion": 4,
+    "changes": [
+      {
+        "change": "type_changed",
+        "scope": "state",
+        "kind": "state",
+        "field": "round",
+        "from": "u8",
+        "to": "i8",
+        "breaking": true,
+        "message": "changed state.round from u8 to i8, so its stored values won't load"
+      },
+      {
+        "change": "type_changed",
+        "scope": "state",
+        "kind": "state",
+        "field": "title",
+        "from": "string(8)",
+        "to": "string(4)",
+        "breaking": true,
+        "message": "changed state.title's most characters from 8 to 4, so longer stored values won't load"
+      },
+      {
+        "change": "field_removed",
+        "scope": "private",
+        "kind": "private",
+        "field": "hand",
+        "from": "json",
+        "breaking": true,
+        "message": "removed private.hand (json), so room state that has it won't load"
+      },
+      {
+        "change": "type_widened",
+        "scope": "private",
+        "kind": "private",
+        "field": "gold",
+        "from": "u16",
+        "to": "u32",
+        "breaking": false,
+        "message": "changed private.gold from u16 to u32; every stored value fits"
+      },
+      {
+        "change": "kind_removed",
+        "scope": "entity",
+        "kind": "wall",
+        "breaking": true,
+        "message": "removed entity kind wall, so room state with wall entities won't load"
+      },
+      {
+        "change": "field_removed",
+        "scope": "entity",
+        "kind": "token",
+        "field": "my-tag",
+        "from": "u8",
+        "breaking": true,
+        "message": "removed token.my-tag (u8), so room state that has it won't load"
+      },
+      {
+        "change": "field_added",
+        "scope": "entity",
+        "kind": "token",
+        "field": "label",
+        "to": "string",
+        "breaking": false,
+        "message": "added token.label (string); room state without it loads with its default value"
+      },
+      {
+        "change": "kind_added",
+        "scope": "entity",
+        "kind": "barrier",
+        "breaking": false,
+        "message": "added entity kind barrier"
+      }
+    ]
+  }
+}

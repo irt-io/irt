@@ -1,0 +1,10 @@
+{
+  "name": "player data: with no clientWrite a client only reads",
+  "config": {},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 1}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": {"value": 1, "version": 1}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 2}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.set", "player": "ada", "key": "settings", "value": 2}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}}
+  ]
+}

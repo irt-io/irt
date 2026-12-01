@@ -1,0 +1,40 @@
+{
+  "comment": "Schema descriptions as the SDK writes them, each with its FNV-1a 64 hash as 0x and 16 hex digits, and the 32-bit FNV-1a that builds made before the 64-bit hash declare. Read by tests in packages/protocol, crates/control and crates/native.",
+  "vectors": [
+    {
+      "describe": "state{};private{};irt_presence{player:string,name:string,status:json!,connected:bool}",
+      "hash": "0x92b23f35e1453d14",
+      "legacy": "0x9437de34"
+    },
+    {
+      "describe": "state{};private{};ship{x:f32!,y:f32!,hp:u8,tag:string};irt_presence{player:string,name:string,status:json!,connected:bool}",
+      "hash": "0xe2a1aef6f744d9d0",
+      "legacy": "0xf1591db0"
+    },
+    {
+      "describe": "state{};private{};ship?{x:f32};w{a:u8^};irt_presence{player:string,name:string,status:json!,connected:bool}",
+      "hash": "0x3d891d29e4e39933",
+      "legacy": "0xff9f7253"
+    },
+    {
+      "describe": "state{};private{};pile{cards:json=[\"ace\"],n:u8!};irt_presence{player:string,name:string,status:json!,connected:bool}",
+      "hash": "0x776295776658beae",
+      "legacy": "0x0124272e"
+    },
+    {
+      "describe": "state{};private{};pose{label:string(16)!,ry:angle,rot:quat!};irt_presence{player:string,name:string,status:json!,connected:bool}",
+      "hash": "0x5e55314ca2a80221",
+      "legacy": "0xbcf76d81"
+    },
+    {
+      "describe": "state{};private{};pose{label:string!,ry:angle,rot:quat!};irt_presence{player:string,name:string,status:json!,connected:bool}",
+      "hash": "0x989a2958aa515ceb",
+      "legacy": "0x6bbea38b"
+    },
+    {
+      "describe": "état{};private{};irt_presence{player:string,name:string,status:json!,connected:bool}",
+      "hash": "0xad7fdc0022373240",
+      "legacy": "0x973c7420"
+    }
+  ]
+}

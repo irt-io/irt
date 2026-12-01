@@ -1,0 +1,23 @@
+{
+  "name": "player data: increment creates at 0, adds, and refuses values that aren't numbers",
+  "config": {},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": 5}, "expect": {"ok": true, "result": {"value": 5, "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": -2}, "expect": {"ok": true, "result": {"value": 3, "version": 2}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": 0.5}, "expect": {"ok": true, "result": {"value": 3.5, "version": 3}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "coins"}, "expect": {"ok": true, "result": {"value": 3.5, "version": 3}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": 1, "version": 1}, "expect": {"ok": true, "result": {"value": 4.5, "version": 4}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "coins", "value": 10, "version": 4}, "expect": {"ok": true, "result": {"version": 5}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": 1}, "expect": {"ok": true, "result": {"value": 11, "version": 6}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "coins"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": "1"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": null}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "name", "value": "ada"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "name", "by": 1}, "expect": {"ok": false, "error": {"code": "E_TYPE", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "nums", "value": [1, 2]}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "nums", "by": 1}, "expect": {"ok": false, "error": {"code": "E_TYPE", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "raw", "bytes": "AQ=="}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "raw", "by": 1}, "expect": {"ok": false, "error": {"code": "E_TYPE", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "name"}, "expect": {"ok": true, "result": {"value": "ada", "version": 1}}}
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "player data: a player's values total at most 1 MB",
+  "config": {},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.set", "player": "ada", "key": "big00", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big01", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big02", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big03", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big04", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big05", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big06", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big07", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big08", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big09", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big10", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big11", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big12", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big13", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big14", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big15", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "one", "value": 1}, "expect": {"ok": false, "error": {"code": "E_QUOTA", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "big00", "value": "$fill:65533"}, "expect": {"ok": true, "result": {"version": 2}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "one", "value": 1}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "two", "value": 2}, "expect": {"ok": false, "error": {"code": "E_QUOTA", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "one", "bytes": "AQ=="}, "expect": {"ok": true, "result": {"version": 2}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "one", "value": 10}, "expect": {"ok": false, "error": {"code": "E_QUOTA", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "one", "by": 1}, "expect": {"ok": false, "error": {"code": "E_TYPE", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "one"}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "one", "by": 9}, "expect": {"ok": true, "result": {"value": 9, "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.increment", "player": "ada", "key": "one", "by": 1}, "expect": {"ok": false, "error": {"code": "E_QUOTA", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "bob", "key": "one", "value": "$fill:65534"}, "expect": {"ok": true, "result": {"version": 1}}}
+  ]
+}

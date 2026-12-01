@@ -1,0 +1,10 @@
+node_modules/
+target/
+dist/
+.env
+*.tsbuildinfo
+# tsc run without --noEmit on a package's tsconfig.json writes next to its sources.
+packages/*/src/**/*.js
+packages/*/src/**/*.d.ts
+packages/*/src/**/*.js.map
+packages/room/wasm/

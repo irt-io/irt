@@ -1,0 +1,23 @@
+{
+  "name": "player data: a client reads its own player and writes only clientWrite keys",
+  "config": {"player": {"clientWrite": ["settings", "cosmetics"]}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 4}}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": {"value": {"level": 4}, "version": 1}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "player.list", "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 99}}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.increment", "player": "ada", "key": "save", "by": 1}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.delete", "player": "ada", "key": "save"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.set", "player": "ada", "key": "settings", "value": {"volume": 3}}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.increment", "player": "ada", "key": "cosmetics", "by": 1}, "expect": {"ok": true, "result": {"value": 1, "version": 1}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "player.set", "player": "ada", "key": "settings", "value": {"volume": 0}}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.list", "player": "ada"}, "expect": {"ok": true, "result": {"keys": [{"key": "cosmetics", "value": 1, "version": 1}, {"key": "save", "value": {"level": 4}, "version": 1}, {"key": "settings", "value": {"volume": 3}, "version": 1}]}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.delete", "player": "ada", "key": "cosmetics"}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.set", "player": "ada", "key": "settings", "value": "$fill:65535"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.set", "player": "ada", "key": "Settings", "value": 1}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.purge", "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.purge", "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.get", "player": "ada", "key": "settings"}, "expect": {"ok": true, "result": {"value": {"volume": 3}, "version": 1}}}
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "player.purge deletes player data and every entry the player owns, leaderboard periods counted apart",
+  "config": {"collections": {"scores": {"clientRead": true, "leaderboard": {"order": "desc", "keep": "best", "periods": ["all", "week"]}}, "levels": {"clientWrite": "own"}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 1}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "coins", "value": 2}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "bob", "key": "save", "value": 3}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.submit", "collection": "scores", "player": "ada", "score": 10}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 10}, {"period": "week:2026-W45", "score": 10}]}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.submit", "collection": "scores", "player": "bob", "score": 20}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 20}, {"period": "week:2026-W45", "score": 20}]}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.put", "collection": "levels", "id": "l1", "value": 1}, "expect": {"ok": true, "result": {"id": "l1", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "l2", "value": 2, "owner": "ada"}, "expect": {"ok": true, "result": {"id": "l2", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "l3", "value": 3}, "expect": {"ok": true, "result": {"id": "l3", "version": 1}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.purge", "player": "ada"}, "expect": {"ok": true, "result": {"keys": 2, "entries": 4}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.list", "player": "ada"}, "expect": {"ok": true, "result": {"keys": []}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "levels", "id": "l1"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "levels", "id": "l3"}, "expect": {"ok": true, "result": {"id": "l3", "value": 3, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "server"}, "request": {"op": "board.top", "collection": "scores"}, "expect": {"ok": true, "result": {"entries": [{"rank": 1, "player": "bob", "score": 20, "meta": {}, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.get", "player": "bob", "key": "save"}, "expect": {"ok": true, "result": {"value": 3, "version": 1}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.purge", "player": "ada"}, "expect": {"ok": true, "result": {"keys": 0, "entries": 0}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.purge"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}}
+  ]
+}

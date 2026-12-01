@@ -1,0 +1,20 @@
+{
+  "name": "irt",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w packages/protocol && npm run build -w packages/physics && npm run build -w packages/room && npm run build -w packages/client && npm run build -w packages/testing && npm run build -w packages/cli && npm run build -w packages/playtest",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "5.9",
+    "vitest": "^5.1.0"
+  }
+}

@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+# @irtio/room ships the native room core built for wasm; see scripts/native-wasm.sh.
+targets = ["wasm32-unknown-unknown"]

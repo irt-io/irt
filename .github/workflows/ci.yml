@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # onnxruntime-node, which @irtio/playtest's speech engines run on, otherwise downloads CUDA
+  # binaries at install on Linux x64, and the download 404s. npm then drops the speech engines,
+  # which are optional dependencies, and @irtio/playtest's typecheck fails without them.
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+
+jobs:
+  js:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # @irtio/room's build compiles the native room core to wasm, with the toolchain rust-toolchain.toml names.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: npm ci
+      # @irtio/playtest's tests drive Playwright's Chromium.
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build:wasm -w packages/room
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The native room core's wasm ABI compiles only for wasm.
+      - run: cargo clippy -p irt-native-core --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo test --workspace --locked

@@ -1,0 +1,32 @@
+{
+  "name": "leaderboards: client rights, entry operations on a board, and boards on plain collections",
+  "config": {"collections": {"open": {"clientRead": true, "clientWrite": "own", "leaderboard": {"periods": ["all", "week"]}}, "hidden": {"leaderboard": {}}, "readonly": {"clientRead": true, "leaderboard": {}}, "levels": {"clientRead": true, "clientWrite": "own"}}},
+  "steps": [
+    {"caller": {"kind": "client", "player": "ada"}, "at": 1793966400000, "request": {"op": "board.submit", "collection": "open", "player": "ada", "score": 10}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 10}, {"period": "week:2026-W45", "score": 10}]}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "board.submit", "collection": "open", "player": "bob", "score": 10}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "board.submit", "collection": "open", "player": "bob", "score": 20}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 20}, {"period": "week:2026-W45", "score": 20}]}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "board.top", "collection": "open"}, "expect": {"ok": true, "result": {"entries": [{"rank": 1, "player": "bob", "score": 20, "meta": {}, "updated": 1793966400000}, {"rank": 2, "player": "ada", "score": 10, "meta": {}, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "board.around", "collection": "open", "player": "bob", "period": "week"}, "expect": {"ok": true, "result": {"rank": 1, "entries": [{"rank": 1, "player": "bob", "score": 20, "meta": {}, "updated": 1793966400000}, {"rank": 2, "player": "ada", "score": 10, "meta": {}, "updated": 1793966400000}]}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "board.submit", "collection": "readonly", "player": "ada", "score": 10}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.submit", "collection": "readonly", "player": "ada", "score": 10}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 10}]}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "board.top", "collection": "readonly"}, "expect": {"ok": true, "result": {"entries": [{"rank": 1, "player": "ada", "score": 10, "meta": {}, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "board.top", "collection": "hidden"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "board.around", "collection": "hidden", "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.submit", "collection": "hidden", "player": "ada", "score": 3}, "expect": {"ok": true, "result": {"periods": [{"period": "all", "score": 3}]}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "hidden"}, "expect": {"ok": true, "result": {"entries": [{"rank": 1, "player": "ada", "score": 3, "meta": {}, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "levels"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.submit", "collection": "levels", "player": "ada", "score": 1}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "nothing"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "open", "id": "ada", "value": 1}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "open", "id": "ada"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.list", "collection": "open"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "open", "id": "ada", "version": 1}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "bob"}, "request": {"op": "entry.delete", "collection": "open", "id": "ada"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.delete", "collection": "readonly", "id": "ada"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.delete", "collection": "open", "id": "ada"}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.delete", "collection": "open", "id": "ada"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "open", "period": "week"}, "expect": {"ok": true, "result": {"entries": [{"rank": 1, "player": "bob", "score": 20, "meta": {}, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "open", "id": "bob"}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "board.top", "collection": "open"}, "expect": {"ok": true, "result": {"entries": [], "next": null}}}
+  ]
+}

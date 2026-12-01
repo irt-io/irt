@@ -1,0 +1,33 @@
+{
+  "name": "player data: get, set, versions, bytes, delete and list",
+  "config": {},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 1}}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": {"value": {"level": 1}, "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 2}}, "expect": {"ok": true, "result": {"version": 2}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 3}, "version": 1}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 3}, "version": 0}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 3}, "version": 2}, "expect": {"ok": true, "result": {"version": 3}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": {"value": {"level": 3}, "version": 3}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "fresh", "value": "x", "version": 1}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "fresh", "value": "x", "version": 0}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "blob", "bytes": "AAEC/w=="}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "blob"}, "expect": {"ok": true, "result": {"bytes": "AAEC/w==", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "nothing", "value": null}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "nothing"}, "expect": {"ok": true, "result": {"value": null, "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "bob", "key": "save"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.list", "player": "ada"}, "expect": {"ok": true, "result": {"keys": [{"key": "blob", "bytes": "AAEC/w==", "version": 1}, {"key": "fresh", "value": "x", "version": 1}, {"key": "nothing", "value": null, "version": 1}, {"key": "save", "value": {"level": 3}, "version": 3}]}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.list", "player": "bob"}, "expect": {"ok": true, "result": {"keys": []}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "save", "version": 2}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "save", "version": 0}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "save", "version": 3}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "save", "version": 0}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "save", "version": 1}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": {"level": 1}}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.delete", "player": "ada", "key": "fresh"}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": true, "result": {"value": {"level": 1}, "version": 1}}}
+  ]
+}

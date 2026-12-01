@@ -1,0 +1,66 @@
+{
+  "name": "@irtio/client",
+  "version": "5.1.0",
+  "description": "The IRT client SDK: connect to rooms, sync entities, predict and interpolate.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alex-irt/irt.git",
+    "directory": "packages/client"
+  },
+  "homepage": "https://irt.io/docs",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./token": {
+      "source": "./src/token.ts",
+      "types": "./dist/token.d.ts",
+      "default": "./dist/token.js"
+    },
+    "./ui": {
+      "source": "./src/ui/index.ts",
+      "types": "./dist/ui/index.d.ts",
+      "default": "./dist/ui/index.js"
+    },
+    "./voice": {
+      "source": "./src/voice.ts",
+      "types": "./dist/voice.d.ts",
+      "default": "./dist/voice.js"
+    },
+    "./replay": {
+      "source": "./src/replay.ts",
+      "types": "./dist/replay.d.ts",
+      "default": "./dist/replay.js"
+    },
+    "./dev": {
+      "source": "./src/dev.ts",
+      "types": "./dist/dev.d.ts",
+      "default": "./dist/dev.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@irtio/protocol": "5.1.0",
+    "fflate": "^0.8.2",
+    "livekit-client": "^2.23.0"
+  },
+  "devDependencies": {
+    "@irtio/room": "5.1.0",
+    "@irtio/testing": "5.1.0",
+    "jsdom": "^30.1.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

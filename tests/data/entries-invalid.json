@@ -1,0 +1,29 @@
+{
+  "name": "entries: unknown collections and malformed entries",
+  "config": {"collections": {"levels": {}, "notes": {}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "entry.get", "collection": "maps", "id": "castle"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "Levels", "value": 1}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.list", "collection": "maps"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "maps", "id": "castle"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "id": "castle"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "maps", "id": "bad id"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "", "value": 1}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": {"theme": {"deep": 1}}}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": {"tags": ["a"]}}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": {"name": null}}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": {"bad key": 1}}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": ["a"]}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": {"note": "$fill:1013"}}, "expect": {"ok": true, "result": {"id": "castle", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "meta": {"note": "$fill:1014"}}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "score": "12"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "owner": ""}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "owner": 5}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": "$fill:65535"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "levels", "id": "castle", "value": 1, "version": -1}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "levels", "id": "castle", "version": "x"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "levels", "id": "castle"}, "expect": {"ok": true, "result": {"id": "castle", "value": 1, "meta": {"note": "$fill:1013"}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}}
+  ]
+}

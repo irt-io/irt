@@ -1,0 +1,31 @@
+{
+  "name": "@irtio/protocol",
+  "version": "5.1.0",
+  "description": "Wire formats shared by IRT rooms and clients.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alex-irt/irt.git",
+    "directory": "packages/protocol"
+  },
+  "homepage": "https://irt.io/docs",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

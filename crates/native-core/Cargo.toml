@@ -1,0 +1,19 @@
+[package]
+name = "irt-native-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The cdylib is the wasm module @irtio/room ships; see scripts/native-wasm.sh.
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bytes.workspace = true
+flate2 = "1"
+irt-room-link.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tracing.workspace = true

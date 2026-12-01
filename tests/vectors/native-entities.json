@@ -1,0 +1,347 @@
+{
+  "manifest": {
+    "format": 2,
+    "sdk": "0.1.0",
+    "site": {
+      "crossOriginIsolated": false
+    },
+    "types": {
+      "default": {
+        "native": true,
+        "schemaHash": "0xabbac485",
+        "schema": [
+          {
+            "name": "state",
+            "fields": []
+          },
+          {
+            "name": "private",
+            "fields": []
+          },
+          {
+            "name": "thing",
+            "fields": [
+              {
+                "name": "x",
+                "type": "f32",
+                "writable": true,
+                "ownerOnly": false
+              },
+              {
+                "name": "y",
+                "type": "f32",
+                "writable": true,
+                "ownerOnly": false
+              },
+              {
+                "name": "alive",
+                "type": "bool",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "small",
+                "type": "u8",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "wide",
+                "type": "u16",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "big",
+                "type": "u32",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "neg",
+                "type": "i8",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "mid",
+                "type": "i16",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "whole",
+                "type": "i32",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "exact",
+                "type": "f64",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "name",
+                "type": "string",
+                "writable": true,
+                "ownerOnly": false
+              },
+              {
+                "name": "blob",
+                "type": "bytes",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "tags",
+                "type": "json",
+                "writable": true,
+                "ownerOnly": false
+              }
+            ],
+            "rules": {
+              "spawn": "anyone",
+              "ownership": {
+                "mode": "fixed",
+                "onLeave": "room"
+              },
+              "position": [
+                "x",
+                "y"
+              ],
+              "limits": {
+                "speed": 10,
+                "ranges": {}
+              }
+            }
+          },
+          {
+            "name": "item",
+            "fields": [
+              {
+                "name": "x",
+                "type": "f32",
+                "writable": true,
+                "ownerOnly": false
+              },
+              {
+                "name": "type",
+                "type": "u8",
+                "writable": false,
+                "ownerOnly": false
+              }
+            ],
+            "rules": {
+              "spawn": "anyone",
+              "max": 3,
+              "ownership": {
+                "mode": "free",
+                "onLeave": "room"
+              },
+              "limits": {
+                "ranges": {
+                  "type": [
+                    1,
+                    5
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "name": "irt_presence",
+            "fields": [
+              {
+                "name": "player",
+                "type": "string",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "name",
+                "type": "string",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "status",
+                "type": "json",
+                "writable": true,
+                "ownerOnly": false
+              },
+              {
+                "name": "connected",
+                "type": "bool",
+                "writable": false,
+                "ownerOnly": false
+              }
+            ]
+          }
+        ],
+        "stateVersion": 1,
+        "tickRate": 20,
+        "size": "small"
+      },
+      "chat": {
+        "native": true,
+        "schemaHash": "0x9437de34",
+        "schema": [
+          {
+            "name": "state",
+            "fields": []
+          },
+          {
+            "name": "private",
+            "fields": []
+          },
+          {
+            "name": "irt_presence",
+            "fields": [
+              {
+                "name": "player",
+                "type": "string",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "name",
+                "type": "string",
+                "writable": false,
+                "ownerOnly": false
+              },
+              {
+                "name": "status",
+                "type": "json",
+                "writable": true,
+                "ownerOnly": false
+              },
+              {
+                "name": "connected",
+                "type": "bool",
+                "writable": false,
+                "ownerOnly": false
+              }
+            ]
+          }
+        ],
+        "stateVersion": 1,
+        "tickRate": 20
+      }
+    }
+  },
+  "schemaHash": 2881143941,
+  "spawnValues": {
+    "x": 0.1,
+    "y": -2.5,
+    "alive": true,
+    "small": 7,
+    "wide": 65000,
+    "big": 4000000000,
+    "neg": -5,
+    "mid": -300,
+    "whole": -70000,
+    "exact": 0.3333333333333333,
+    "name": "Ålice ☃",
+    "tags": {
+      "a": [
+        1,
+        "b"
+      ]
+    }
+  },
+  "enterThing": "01020205616c696365cdcccc3d000020c00107e8fd00286beefbd4fe90eefeff555555555555d53f0ac3856c69636520e29883000d7b2261223a5b312c2262225d7d",
+  "changeThing": "02020a02000000c03f1402426f",
+  "correctThing": "0502060100cdcccc3d",
+  "write": "0601020a02000000c03f1402426f",
+  "emptyBase": "0201000000000000407f40020405737461746500077072697661746500057468696e670d01780366333201790366333205616c69766504626f6f6c05736d616c6c0275380477696465037531360362696703753332036e6567026938036d6964036931360577686f6c650369333205657861637403663634046e616d6506737472696e6704626c6f620562797465730474616773046a736f6e046974656d020178036633320474797065027538000000",
+  "batches": [
+    "0000000000408f4001030001020205616c696365cdcccc3d000020c00107e8fd00286beefbd4fe90eefeff555555555555d53f0ac3856c69636520e29883000d7b2261223a5b312c2262225d7d",
+    "0000000000409f4002030002020a02000000c03f1402426f",
+    "000000000070a74003040001030303626f62000080400500040203626f62",
+    "000000000040af400404000302"
+  ],
+  "base": "020104000000000040af40040405737461746500077072697661746500057468696e670d01780366333201790366333205616c69766504626f6f6c05736d616c6c0275380477696465037531360362696703753332036e6567026938036d6964036931360577686f6c650369333205657861637403663634046e616d6506737472696e6704626c6f620562797465730474616773046a736f6e046974656d0201780366333204747970650275380001030303626f62000080400500",
+  "decoded": {
+    "version": 1,
+    "tick": 4,
+    "savedAt": 4000,
+    "nextId": 4,
+    "state": {},
+    "private": {},
+    "privateSeen": {},
+    "entities": [
+      {
+        "id": 3,
+        "kind": "item",
+        "values": {
+          "x": 4,
+          "type": 5
+        },
+        "owner": "bob"
+      }
+    ],
+    "bans": [],
+    "mutes": []
+  },
+  "twoOwners": "020109000000000094c140060405737461746500077072697661746500057468696e670d01780366333201790366333205616c69766504626f6f6c05736d616c6c0275380477696465037531360362696703753332036e6567026938036d6964036931360577686f6c650369333205657861637403663634046e616d6506737472696e6704626c6f620562797465730474616773046a736f6e046974656d0201780366333204747970650275380003020205616c6963650000c03f000020c00107e8fd00286beefbd4fe90eefeff555555555555d53f02426f030102030d7b2261223a5b312c2262225d7d0304000000803f02030503626f62000040400300",
+  "twoOwnersDecoded": {
+    "version": 1,
+    "tick": 9,
+    "savedAt": 9000,
+    "nextId": 6,
+    "state": {},
+    "private": {},
+    "privateSeen": {},
+    "entities": [
+      {
+        "id": 2,
+        "kind": "thing",
+        "values": {
+          "x": 1.5,
+          "y": -2.5,
+          "alive": true,
+          "small": 7,
+          "wide": 65000,
+          "big": 4000000000,
+          "neg": -5,
+          "mid": -300,
+          "whole": -70000,
+          "exact": 0.3333333333333333,
+          "name": "Bo",
+          "blob": [
+            1,
+            2,
+            3
+          ],
+          "tags": {
+            "a": [
+              1,
+              "b"
+            ]
+          }
+        },
+        "owner": "alice"
+      },
+      {
+        "id": 4,
+        "kind": "item",
+        "values": {
+          "x": 1,
+          "type": 2
+        }
+      },
+      {
+        "id": 5,
+        "kind": "item",
+        "values": {
+          "x": 3,
+          "type": 3
+        },
+        "owner": "bob"
+      }
+    ],
+    "bans": [],
+    "mutes": []
+  }
+}

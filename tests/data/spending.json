@@ -1,0 +1,11 @@
+{
+  "name": "a project refused for spending gets E_SPENDING on every operation",
+  "config": {"collections": {"levels": {"clientRead": true}}},
+  "refused": true,
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.get", "player": "ada", "key": "save"}, "expect": {"ok": false, "error": {"code": "E_SPENDING", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "levels"}, "expect": {"ok": false, "error": {"code": "E_SPENDING", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 1}, "expect": {"ok": false, "error": {"code": "E_SPENDING", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "no.such.op"}, "expect": {"ok": false, "error": {"code": "E_SPENDING", "message": "*"}}}
+  ]
+}

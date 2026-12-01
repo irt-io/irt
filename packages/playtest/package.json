@@ -1,0 +1,52 @@
+{
+  "name": "@irtio/playtest",
+  "version": "5.1.0",
+  "description": "Playtests: a coding agent plays an IRT game alongside people, through the game's own page in a browser it drives.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alex-irt/irt.git",
+    "directory": "packages/playtest"
+  },
+  "homepage": "https://irt.io/docs",
+  "type": "module",
+  "bin": {
+    "irt-playtest": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@irtio/cli": "5.1.0",
+    "@irtio/client": "5.1.0",
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "esbuild": "^0.25.12",
+    "zod": "^4.6.7"
+  },
+  "optionalDependencies": {
+    "@huggingface/transformers": "3.8.1",
+    "kokoro-js": "1.2.1"
+  },
+  "peerDependencies": {
+    "playwright": ">=1.50.0"
+  },
+  "devDependencies": {
+    "@irtio/protocol": "5.1.0",
+    "playwright": "1.64.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

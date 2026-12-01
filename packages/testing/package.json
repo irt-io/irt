@@ -1,0 +1,41 @@
+{
+  "name": "@irtio/testing",
+  "version": "5.1.0",
+  "description": "Test IRT rooms in process with fake clients and a controlled clock, and drive simulated players against them.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alex-irt/irt.git",
+    "directory": "packages/testing"
+  },
+  "homepage": "https://irt.io/docs",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./simulate": {
+      "source": "./src/simulate/index.ts",
+      "types": "./dist/simulate/index.d.ts",
+      "default": "./dist/simulate/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@irtio/client": "5.1.0",
+    "@irtio/room": "5.1.0",
+    "@irtio/protocol": "5.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
