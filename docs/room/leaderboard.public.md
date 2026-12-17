@@ -27,6 +27,9 @@ The **`Leaderboard`** interface of the [Room API](/docs/room) is a collection de
 [`Leaderboard.around()`](/docs/room/leaderboard/around)
 : Resolves with a player's rank and the entries either side.
 
+[`Leaderboard.delete()`](/docs/room/leaderboard/delete)
+: Deletes a player's entry in every period.
+
 [`Leaderboard.refresh()`](/docs/room/leaderboard/refresh)
 : Does nothing, since leaderboard reads aren't cached.
 

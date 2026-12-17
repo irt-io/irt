@@ -15,11 +15,13 @@ The **`cancelCountdown()`** method of the [`RoomClient`](/docs/client/room-clien
 
 ```ts nocheck
 cancelCountdown()
+cancelCountdown(options)
 ```
 
 ### Parameters
 
-None.
+`options` Optional
+: An object with a `wait` property, a boolean: whether, made while the client reconnects, the call waits to be sent once it's open again. `false` rejects it at once instead. Defaults to the `calls.wait` passed to [`connect()`](/docs/client/connect), which defaults to `true`.
 
 ### Return value
 
@@ -34,10 +36,10 @@ A `Promise` that resolves with `undefined` once the countdown has stopped.
   : The lobby refused, and its `reason` says why: this player isn't the leader, or the lobby isn't counting down. In a room that isn't a lobby, the room has no `cancel` call to answer.
 
   `TimeoutError`
-  : The lobby didn't answer within 10 seconds.
+  : The lobby didn't answer within 10 seconds, waiting for a reconnect included.
 
   `NetworkError`
-  : The connection dropped before the answer, or the client is reconnecting.
+  : The connection dropped before the answer, the client closed while the call waited for a reconnect, or it was made while the client reconnects with `wait` false.
 
   `InvalidStateError`
   : The client hasn't been ready yet, or it's closed.
@@ -58,7 +60,7 @@ During the countdown, the leader sees a cancel button with the seconds left, cou
 // countdown.ts
 import { connect, IrtError } from "@irtio/client";
 
-const room = await connect("lobby", { type: "lobby" });
+const room = await connect("https://rooms.irt.io/my-game/lobby", { type: "lobby" });
 const button = document.querySelector<HTMLButtonElement>("#cancel")!;
 
 function frame() {

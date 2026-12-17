@@ -42,6 +42,12 @@ Room code never constructs a `Connection`. The room host makes one when a connec
 [`Connection.protocol`](/docs/room/connection/protocol)
 : The client protocol the connection speaks. Read only.
 
+[`Connection.handoff`](/docs/room/connection/handoff)
+: Where a handoff brought the connection from, with the data that room gave the player, or `null`. Read only.
+
+[`Connection.network`](/docs/room/connection/network)
+: An opaque string, the same for every connection from one network on one day, for cooldowns a new guest ID doesn't reset. Read only.
+
 ## Description
 
 A player has at most one open connection to a room. When a player connects again, from a new tab or another device, the older connection closes with close code 4012, and `onLeave()` runs for it before `onJoin()` runs for the new one. The older client doesn't reconnect by itself. The player's [`PresenceEntry`](/docs/room/presence-entry) stays as it was, so other players don't see a leave and a join.

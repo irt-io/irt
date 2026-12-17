@@ -1,6 +1,6 @@
 import { decodePart, decodeServer, PROTOCOL_VERSION } from "@irtio/protocol";
 import { createTestHost, TestClock, testRoom } from "@irtio/testing";
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { HostFrame } from "./frames.js";
 import { RoomHost } from "./host.js";
 import { cellKey, combine, defineRoom, defineSchema, defineStepper, entity, EVERYWHERE, grid, json, type Room, type RoomEntity, type RoomOf, type ValuesOf } from "./index.js";
@@ -45,6 +45,30 @@ describe("state sync without interest", () => {
     expect(alice.view(Player).map((p) => p.owner)).toEqual(["alice", "bob"]);
     expect(bob.view(Player).map((p) => p.x)).toEqual([Math.fround(0.1), Math.fround(0.1)]);
     expect(room.live.entities.get(alice.view(Player)[0]!.id as number)!.x).toBe(Math.fround(0.1));
+  });
+
+  it("refuses and logs a value a field can't hold, and keeps the room running", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const room = testRoom(
+        defineRoom({ tickRate: 20,
+          schema: defineSchema({ state: Shared, entities: [Player] }),
+          onTick({ room }) {
+            if (room.tick !== 2) return;
+            room.entities.create(Player, { owner: "npc", x: Number.NaN, hp: 1 }).y = 2;
+            room.state.round = 1.5;
+          },
+        }),
+      );
+      const alice = await room.connect({ player: "alice" });
+      await room.host.tick(3);
+      expect(room.live.state.round).toBe(0);
+      expect(alice.view(Player).map((p) => [p.x, p.y, p.hp])).toEqual([[0, 2, 1]]);
+      expect(logged.mock.calls.map((c) => String(c[0]).split(";")[0])).toEqual(["player.x must be a finite number, not NaN", "shared.round must be an integer, not 1.5"]);
+      expect(String(logged.mock.calls[0]![0])).toContain("sync.test.ts");
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it("delivers changes, leaves and shared state as whole ticks", async () => {
@@ -137,6 +161,17 @@ describe("state sync without interest", () => {
     const late = await room.connect({ player: "late" });
     expect(late.view(Chunk).map((c) => (c.blocks as Uint8Array)[0])).toEqual([1, 2, 3, 4, 5, 6]);
     expect(late.view(Chunk).every((c) => (c.blocks as Uint8Array).length === 32 * 32 * 32)).toBe(true);
+  });
+
+  it("shows a chunk's bytes to the inspector as their length, and their encoded size by kind", async () => {
+    const room = testRoom(everyone);
+    const alice = await room.connect({ player: "alice" });
+    alice.send({ chunk: 1 });
+    await room.host.tick();
+    const inspected = room.host.runtime(room.id)!.inspect({ bytes: false });
+    expect(inspected.entities.find((e) => e.kind === "chunk")!.values.blocks).toBe("<32768 bytes>");
+    expect(inspected.kinds[0]).toMatchObject({ kind: "chunk", count: 1 });
+    expect(inspected.kinds[0]!.bytes).toBeGreaterThan(32768);
   });
 
   it("sends a bytes patch as a range that clients apply", async () => {
@@ -377,7 +412,7 @@ describe("field writes", () => {
     const def = defineRoom({ tickRate: 20,
       schema: defineSchema({ private: Hand }),
       onJoin(conn, { room }) {
-        room.private(conn.player, { create: true }).score = 3;
+        room.private(conn, { create: true }).score = 3;
       },
     });
     const room = testRoom(def);
@@ -389,8 +424,8 @@ describe("field writes", () => {
     expect(room.live.private("alice")).toMatchObject({ cards: ["ace"], score: 3 });
   });
 
-  it("send an owner-only json field's initial value to everyone but the owner", async () => {
-    const Card = entity("card", { owner: "string", face: json<string>("hidden") }, { ownerOnly: ["face"] });
+  it("send a restricted json field's initial value to everyone but the owner", async () => {
+    const Card = entity("card", { owner: "string", face: json<string>("hidden") }, { restricted: ["face"] });
     const def = defineRoom({ tickRate: 20,
       schema: defineSchema({ entities: [Card] }),
       onJoin(conn, { room }) {
@@ -542,6 +577,46 @@ describe("grid", () => {
     expect([...g.keysOf({ kind: Player } as never, undefined as never)]).toEqual([`p:${EVERYWHERE}`]);
     expect([...g.keysOf({ kind: Npc, x: 15, y: 5 } as never, undefined as never)]).toEqual([]);
     expect([...g.subscriptionsOf({} as never, undefined as never)]).toEqual([`p:${EVERYWHERE}`, "p:0,0"]);
+  });
+
+  it("keys cells far from the origin as cellKey does", () => {
+    const flat = grid({ cellSize: 1, radius: 0, dims: "xy", around: () => undefined });
+    for (const [x, y] of [[2 ** 20 - 1, -(2 ** 20)], [2 ** 20, 0], [-(2 ** 20) - 1, 5], [-0.5, 1e12]]) {
+      expect([...flat.keysOf({ x, y } as never, undefined as never)]).toEqual([cellKey(Math.floor(x!), Math.floor(y!))]);
+    }
+    const deep = grid({ cellSize: 1, radius: 0, dims: "xyz", around: () => undefined });
+    for (const [x, y, z] of [[2 ** 16 - 1, -(2 ** 16), 3], [2 ** 16, 0, 0], [0, 0, -(2 ** 16) - 1], [1, 2, 3]]) {
+      expect([...deep.keysOf({ x, y, z } as never, undefined as never)]).toEqual([cellKey(x!, y!, z!)]);
+    }
+  });
+
+  it("gives a radius grid's connection the same subscriptions while it stays in its cell", () => {
+    let at: [number, number] = [5, 5];
+    const g = grid({ cellSize: 10, radius: 1, dims: "xy", around: () => at });
+    const conn = {} as never;
+    const first = g.subscriptionsOf(conn, undefined as never);
+    at = [9, 1];
+    expect(g.subscriptionsOf(conn, undefined as never)).toBe(first);
+    at = [11, 1];
+    const crossed = g.subscriptionsOf(conn, undefined as never);
+    expect(crossed).not.toBe(first);
+    expect([...crossed]).toContain("2,1");
+    expect([...crossed]).not.toContain("-1,0");
+  });
+
+  it("measures a range grid's sees from where the viewer is at each tick", () => {
+    let at: [number, number] = [0, 0];
+    const g = grid({ cellSize: 10, range: 5, dims: "xy", around: () => at });
+    const conn = {} as never;
+    const ctx = (tick: number) => ({ room: { tick } }) as never;
+    const npc = { x: 4, y: 0 } as never;
+    g.subscriptionsOf(conn, ctx(1));
+    expect(g.sees!(conn, npc, ctx(1))).toBe(true);
+    at = [-2, 0];
+    expect(g.sees!(conn, npc, ctx(2))).toBe(false);
+    at = [0, 0];
+    g.subscriptionsOf(conn, ctx(2));
+    expect(g.sees!(conn, npc, ctx(2))).toBe(true);
   });
 });
 
@@ -771,8 +846,8 @@ describe("hidden entities", () => {
   });
 
   it("are refused writable fields, ownership and the shared or private state's place", async () => {
-    expect(() => entity("pile", { n: "u8" }, { hidden: true, writable: ["n"] })).toThrow(/pile is hidden, so it can't have writable or owner-only fields/);
-    expect(() => entity("pile", { n: "u8" }, { hidden: true, ownerOnly: ["n"] })).toThrow(/pile is hidden/);
+    expect(() => entity("pile", { n: "u8" }, { hidden: true, writable: ["n"] })).toThrow(/pile is hidden, so it can't have writable or restricted fields/);
+    expect(() => entity("pile", { n: "u8" }, { hidden: true, restricted: ["n"] })).toThrow(/pile is hidden/);
     expect(() => defineSchema({ state: Deck })).toThrow(/deck is the room's shared or private state, which is sent to connections; it can't be hidden/);
     expect(() => defineSchema({ private: Deck })).toThrow(/can't be hidden/);
     const room = testRoom(dealing({ voice: undefined }));

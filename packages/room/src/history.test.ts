@@ -322,7 +322,7 @@ describe("history", () => {
   });
 
   it("rejects fields it can't record and kinds the room doesn't declare", () => {
-    expect(() => defineHistory(Runner, ["name" as "x"])).toThrow("runner.name is a string field; a history records only number and bool fields");
+    expect(() => defineHistory(Runner, ["name" as "x"])).toThrow("runner.name is a string field; a history records only number, bool and quat fields");
     expect(() => defineHistory(Runner, ["z" as "x"])).toThrow('runner has no field "z" to record');
     expect(() => defineHistory(Runner, [])).toThrow("at least one field");
     expect(() => defineHistory(Runner, ["x", "x"])).toThrow("lists x twice");

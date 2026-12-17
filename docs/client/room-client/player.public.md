@@ -17,7 +17,7 @@ A string: the `sub` of the player token passed as `token`, or `guest:` followed 
 
 ## Description
 
-The player ID stays the same across reconnects. A guest keeps its ID across reloads and browser restarts too, since the client keeps the guest's token in `localStorage`; with `guest: "tab"` it's kept per tab instead. See the [Guests](/docs/guides/no-backend#guests) section of Games without a backend.
+The player ID stays the same across reconnects. A guest keeps its ID across reloads of its tab too, since the client keeps the guest's token in `sessionStorage` by default, so each tab is its own guest; with `guest: "browser"` it's kept in `localStorage` instead, so every tab of the browser is one guest, across browser restarts too. See the [Guests](/docs/guides/no-backend#guests) section of Games without a backend.
 
 The room sees the same ID as [`connection.player`](/docs/room/connection/player). Presence entries, [`entities.ownerOf()`](/docs/client/entity-store/ownerof) and the room's messages name players by it too.
 
@@ -31,7 +31,7 @@ A player list marks the local player's own entry.
 // players.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 for (const entry of room.presence) {
   console.log(entry.player === room.player ? `${entry.name} (you)` : entry.name);
 }

@@ -1,6 +1,6 @@
 ---
 title: "Room: clearAlarm() method"
-description: The clearAlarm() method of the Room interface drops the room's alarm, so onAlarm doesn't run for it.
+description: The clearAlarm() method of the Room interface drops one of the room's alarms, so onAlarm doesn't run for it.
 section: Room API
 order: 1
 api: Room API
@@ -9,17 +9,19 @@ kind: method
 since: "5.0"
 ---
 
-The **`clearAlarm()`** method of the [`Room`](/docs/room/room) interface drops the room's alarm, so [`onAlarm()`](/docs/room/room-definition/onalarm) doesn't run for it. A room without an alarm is left as it is.
+The **`clearAlarm()`** method of the [`Room`](/docs/room/room) interface drops one of the room's alarms, so [`onAlarm()`](/docs/room/room-definition/onalarm) doesn't run for it. Clearing an alarm that isn't set changes nothing.
 
 ## Syntax
 
 ```ts nocheck
 clearAlarm()
+clearAlarm(name)
 ```
 
 ### Parameters
 
-None.
+`name` Optional
+: A string, the name of the alarm to drop, as given to [`setAlarm()`](/docs/room/room/setalarm). Defaults to the unnamed alarm, whose name is `""`. The room's other alarms are left as they are.
 
 ### Return value
 
@@ -27,13 +29,17 @@ None (`undefined`).
 
 ### Exceptions
 
-None.
+`TypeError`
+: Thrown if `name` isn't a string.
+
+`RangeError`
+: Thrown if `name` is longer than 100 characters (`MAX_ALARM_NAME`).
 
 ## Description
 
-Afterwards [`room.alarm`](/docs/room/room/alarm) is `undefined`. The alarm is room state, so clearing it is a change to room state too, and holds across hibernation.
+Afterwards the alarm is gone from [`room.alarms`](/docs/room/room/alarms), and for the unnamed alarm [`room.alarm`](/docs/room/room/alarm) is `undefined`. Alarms are room state, so clearing one is a change to room state too, and holds across hibernation.
 
-Clearing the alarm inside `onAlarm()` also stops its retries: an `onAlarm()` that clears the alarm and then throws is logged and doesn't run again.
+Clearing an alarm inside its `onAlarm()` also stops its retries: an `onAlarm()` that clears its alarm and then throws is logged and doesn't run again for it.
 
 ## Examples
 
@@ -68,4 +74,5 @@ export default defineRoom({
 ## See also
 
 - [`Room.setAlarm()`](/docs/room/room/setalarm)
+- [`Room.alarms`](/docs/room/room/alarms)
 - [Alarms](/docs/room/one-page#alarms)

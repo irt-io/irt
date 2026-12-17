@@ -13,11 +13,13 @@ The **`joinCode`** read-only property of the [`Room`](/docs/room/room) interface
 
 ## Value
 
-A string of 6 characters of `A-H`, `J-N`, `P-Z` and `2-9`, or `null`.
+A string of 4 to 8 characters of `A-H`, `J-N`, `P-Z` and `2-9`, or `null`. A random code is 6 characters unless the room's type sets `joinCode.length`.
 
 ## Description
 
-A room gets a join code when it's created with `joinCode: true`, through `createRoom()` or the server API. A room created by connecting to a room that didn't exist has none. The code lasts as long as the room, so `joinCode` is the same after every wake.
+A room gets a join code only when it's created, and only when it's created with `joinCode: true` or a `code` of the game's own: through `createRoom()`, the server API or `irt rooms create --join-code`. `joinCode` is set from the first `onCreate()` on. A room created without it, by a quick join, by a handoff or by connecting to a room that didn't exist has none, and never gets one. The code lasts as long as the room, so `joinCode` is the same after every wake.
+
+A game whose clients create every room with a join code can tell a room created by connecting to an unknown room ID by its `null` code, and refuse its connections; see [Seating two players by join code](/docs/guides/no-backend#seating-two-players-by-join-code).
 
 Players join by code with `joinByCode()`, which ignores case and spaces around the code.
 

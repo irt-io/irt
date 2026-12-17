@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { decodeWav, encodeWav, heard, Segmenter, Speech } from "../src/speech.js";
+import { basename, join } from "node:path";
+import { decodeWav, encodeWav, enginePackages, heard, Segmenter, Speech } from "../src/speech.js";
 import { shellSpeech, until } from "./project.js";
 
 const shell = shellSpeech;
@@ -107,6 +107,135 @@ it("says an engine isn't ready before it has loaded", async () => {
   const speech = new Speech({}, { cache: "/nonexistent" });
   await expect(speech.transcribe(tone(100))).rejects.toThrow("speech recognition is still loading");
   await expect(speech.synthesise("hi")).rejects.toThrow("speech synthesis is still loading");
+});
+
+describe("the built-in engines' packages", () => {
+  it("aren't installed with @irtio/playtest, and load from the cache directory they're installed into on first use", async () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as Record<string, Record<string, string> | undefined>;
+    for (const deps of [pkg.dependencies, pkg.optionalDependencies]) expect(Object.keys(deps ?? {})).not.toContain("kokoro-js");
+    expect(pkg.files).toContain("engines");
+    // The types come from the same versions the lockfile installs.
+    const engines = JSON.parse(readFileSync(new URL("../engines/package.json", import.meta.url), "utf8")) as { dependencies: Record<string, string> };
+    for (const [name, version] of Object.entries(engines.dependencies)) expect(pkg.devDependencies?.[name], name).toBe(version);
+
+    const cache = mkdtempSync(join(tmpdir(), "irt-playtest-engines-"));
+    const { dir } = enginePackages(cache);
+    mkdirSync(dir, { recursive: true });
+    // Stand-ins for transformers.js and kokoro-js, as installed.
+    writeFileSync(
+      join(dir, "engines.mjs"),
+      `const transformers = {
+  env: {},
+  pipeline: async () => async () => ({ text: " heard from the cache " }),
+  StyleTextToSpeech2Model: { from_pretrained: async () => ({}) },
+  AutoTokenizer: { from_pretrained: async () => ({}) },
+};
+const kokoro = {
+  TextSplitterStream: class { push() {} close() {} },
+  KokoroTTS: class { async *stream() { yield { audio: { audio: new Float32Array(240), sampling_rate: 24000 } }; } },
+};
+export const load = async (name) => (name === "kokoro-js" ? kokoro : transformers);
+`,
+    );
+    const speech = new Speech({}, { cache });
+    try {
+      speech.start();
+      await until(() => speech.status().listen.state === "ready" && speech.status().speak.state === "ready", 30_000);
+      expect(await speech.transcribe(tone(500))).toBe("heard from the cache");
+      expect((await speech.synthesise("hi")).samples).toHaveLength(240);
+    } finally {
+      await speech.close();
+      rmSync(cache, { recursive: true, force: true });
+    }
+  });
+});
+
+// npm as the engines' install runs it: logs how it was run, then installs stand-ins for the packages,
+// fails, or hangs, as FAKE_NPM says.
+const FAKE_NPM = `#!/bin/sh
+echo "$$ $* CUDA=$ONNXRUNTIME_NODE_INSTALL_CUDA $(ls package-lock.json)" >> "$FAKE_NPM_LOG"
+if [ "$FAKE_NPM" = fail ]; then echo "npm error code E404" >&2; echo "npm error 404 Not Found - GET https://registry.npmjs.org/kokoro-js" >&2; exit 1; fi
+if [ "$FAKE_NPM" = hang ]; then exec sleep 60; fi
+mkdir -p node_modules/@huggingface/transformers node_modules/kokoro-js
+echo '{"name":"@huggingface/transformers","type":"module","main":"index.js"}' > node_modules/@huggingface/transformers/package.json
+cat > node_modules/@huggingface/transformers/index.js <<'J'
+export const env = {};
+export const pipeline = async () => async () => ({ text: " installed by npm " });
+export const StyleTextToSpeech2Model = { from_pretrained: async () => ({}) };
+export const AutoTokenizer = { from_pretrained: async () => ({}) };
+J
+echo '{"name":"kokoro-js","type":"module","main":"index.js"}' > node_modules/kokoro-js/package.json
+cat > node_modules/kokoro-js/index.js <<'J'
+export class TextSplitterStream { push() {} close() {} }
+export class KokoroTTS { async *stream() { yield { audio: { audio: new Float32Array(240), sampling_rate: 24000 } }; } }
+J
+`;
+
+describe.skipIf(process.platform === "win32")("installing the built-in engines' packages", () => {
+  /** A cache directory, and a Speech whose engines run `FAKE_NPM` as npm in `mode`; returns npm's log. */
+  const withNpm = async (mode: string, test: (speech: Speech, cache: string, log: () => string[]) => Promise<void>) => {
+    const root = mkdtempSync(join(tmpdir(), "irt-playtest-npm-"));
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "npm"), FAKE_NPM, { mode: 0o755 });
+    const cache = join(root, "cache");
+    const env = { PATH: process.env.PATH, FAKE_NPM: process.env.FAKE_NPM, FAKE_NPM_LOG: process.env.FAKE_NPM_LOG };
+    Object.assign(process.env, { PATH: `${bin}:${process.env.PATH}`, FAKE_NPM: mode, FAKE_NPM_LOG: join(root, "npm.log") });
+    const speech = new Speech({}, { cache });
+    try {
+      await test(speech, cache, () => (existsSync(join(root, "npm.log")) ? readFileSync(join(root, "npm.log"), "utf8").trim().split("\n") : []));
+    } finally {
+      for (const [k, v] of Object.entries(env)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+      await speech.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  it("runs npm ci once from the lockfile, without CUDA, and sweeps installs whose process is gone", async () => {
+    await withNpm("ok", async (speech, cache, log) => {
+      const { dir } = enginePackages(cache);
+      const old = join(cache, "engines", "transformers-3.0.0+kokoro-js-1.0.0-00000000");
+      const abandoned = `${dir}.999999999`;
+      const running = `${dir}.${process.pid}`;
+      for (const d of [old, abandoned, running]) mkdirSync(d, { recursive: true });
+      speech.start();
+      expect(speech.status().listen.state).toBe("loading");
+      await until(() => speech.status().listen.state === "ready" && speech.status().speak.state === "ready", 30_000);
+      expect(log()).toEqual([expect.stringMatching(/^\d+ ci --no-audit --no-fund --omit=dev CUDA=skip package-lock\.json$/)]);
+      expect(await speech.transcribe(tone(500))).toBe("installed by npm");
+      // Another process's install stays, as does a set of engines an older version may be loading.
+      expect(readdirSync(join(cache, "engines")).sort()).toEqual([basename(dir), basename(running), basename(old)].sort());
+    });
+  });
+
+  it("fails both engines on one failed install, with npm's last lines, and tries again on the next start", async () => {
+    await withNpm("fail", async (speech, _cache, log) => {
+      speech.start();
+      await until(() => speech.status().listen.state === "failed" && speech.status().speak.state === "failed", 30_000);
+      expect(log()).toHaveLength(1);
+      expect(speech.unready("listen")).toContain("can't install the speech engines: npm ci exited with 1:\nnpm error code E404\nnpm error 404 Not Found");
+      speech.start();
+      await until(() => speech.status().listen.state === "failed" && speech.status().speak.state === "failed" && log().length === 2, 30_000);
+    });
+  });
+
+  it("stops npm and removes its directory when the speech engines stop during the install", async () => {
+    await withNpm("hang", async (speech, cache, log) => {
+      speech.start();
+      await until(() => log().length === 1 && speech.status().listen.state === "installing", 30_000);
+      const pid = Number(log()[0]!.split(" ")[0]);
+      speech.stop();
+      await until(() => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      }, 10_000);
+      await until(() => readdirSync(join(cache, "engines")).length === 0, 10_000);
+    });
+  });
 });
 
 describe("the built-in engines, without models", () => {

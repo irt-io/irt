@@ -21,7 +21,7 @@ export interface Options {
   allowWrites: boolean;
 }
 
-const VERSION = "5.1.0";
+const VERSION = "5.6.0";
 
 const INSTRUCTIONS = `IRT hosts multiplayer rooms for web games: room code written with @irtio/room runs on IRT's machines, clients connect with @irtio/client, and rooms hibernate when empty and wake on connect.
 
@@ -29,9 +29,9 @@ Before writing or changing IRT code, read the docs rather than guessing at the A
 
 The project tools read the IRT project named in irt.config.ts in the directory this server started in, or the one passed as project. They use the irt CLI's login (irt login) or IRT_TOKEN.`;
 
-const WRITES_OFF = `Write tools are off, so you can't create or delete rooms, send rooms messages or requests, make builds live or ban players. If the user wants you to, they can restart this server as irt mcp --allow-writes; otherwise suggest the irt CLI command for them to run.`;
+const WRITES_OFF = `Write tools are off, so you can't create or delete rooms, send rooms messages or requests, make builds live, start build jobs or ban players. If the user wants you to, they can restart this server as irt mcp --allow-writes; otherwise suggest the irt CLI command for them to run.`;
 
-const WRITES_ON = `Write tools are on: create_room, delete_room, send_room_message, fetch_room, make_build_live, ban_player and unban_player change the live project. Confirm with the user before deleting rooms, making a build live or banning a player.`;
+const WRITES_ON = `Write tools are on: create_room, delete_room, send_room_message, fetch_room, make_build_live, start_build_job, ban_player and unban_player change the live project. Confirm with the user before deleting rooms, making a build live, starting a build job, which costs build-minutes and makes its build live, or banning a player.`;
 
 const project = z
   .string()
@@ -79,10 +79,12 @@ function duration(s: string): number {
 
 function logLine(l: unknown): string {
   if (l && typeof l === "object") {
-    const { at, room, roomType, stream, line } = l as Record<string, unknown>;
-    // As `irt logs` prints them: a room's type only when it isn't default, and - for no room.
+    const { at, room, roomType, stream, level, line } = l as Record<string, unknown>;
+    // As `irt logs` prints them: a room's type only when it isn't default, - for no room, and
+    // the level, or the stream for a line from before levels.
     const label = typeof room !== "string" ? "-" : typeof roomType === "string" && roomType !== DEFAULT_ROOM_TYPE ? `${room} (${roomType})` : room;
-    if (typeof line === "string") return [at, label, stream, line].filter((x) => x !== undefined && x !== "").join(" ");
+    const tag = typeof level === "string" ? level : stream;
+    if (typeof line === "string") return [at, label, tag, line].filter((x) => x !== undefined && x !== "").join(" ");
   }
   return JSON.stringify(l);
 }
@@ -174,7 +176,7 @@ export function createServer(opts: Options): McpServer {
     "list_builds",
     {
       description:
-        "List a project's builds, newest first, with which one is live, its SDK version, whether it has a site, the settings it declares, and its room types (types): each type's schema hash (the schema itself is left out), room state version (stateVersion), entry, or native: true for a native type, which has no room code, and its own size, maxPlayers and retention.",
+        "List a project's builds, newest first, with which one is live, its SDK version, whether it has a site, the settings it declares, and its room types (types): each type's schema hash (the schema itself is left out), room state version (stateVersion), entry, or native: true and lobby for a lobby or party type (a party's lobby has stay: true), which has no room code, and its own size, maxPlayers and retention.",
       inputSchema: { project, limit: z.number().int().min(1).max(100).optional().describe("How many builds; default 10.") },
       annotations: READ,
     },
@@ -260,11 +262,12 @@ export function createServer(opts: Options): McpServer {
     "tail_logs",
     {
       description:
-        "Read a project's recent room host output (console.log and errors from room code), oldest first, as `time room stream line`. Use it after a deploy or when a room misbehaves.",
+        "Read a project's recent room host output (console.log and errors from room code), oldest first, as `time room level line`. Use it after a deploy or when a room misbehaves; level warn finds problems without the chatter.",
       inputSchema: {
         project,
         since: z.string().optional().describe("How far back: a duration such as 15m, 2h or 1d, or an ISO 8601 time. Default: what the hosts keep."),
         room: z.string().optional().describe("Only this room's lines."),
+        level: z.enum(["debug", "info", "warn", "error"]).optional().describe("Only lines at this level or above. Default: every line."),
         lines: z.number().int().min(1).max(1000).optional().describe("The most recent lines to return; default 100."),
       },
       annotations: READ,
@@ -279,6 +282,7 @@ export function createServer(opts: Options): McpServer {
         query.set("since", at.toISOString());
       }
       if (args.room) query.set("room", args.room);
+      if (args.level) query.set("level", args.level);
       const r = await call<{ lines?: unknown[] }>("GET", `${p}/logs${query.size ? `?${query}` : ""}`, hint);
       const all = r.lines ?? [];
       const tail = all.slice(-(args.lines ?? 100)).map(logLine);
@@ -334,6 +338,69 @@ export function createServer(opts: Options): McpServer {
     }),
   );
 
+  server.registerTool(
+    "list_build_jobs",
+    {
+      description:
+        "List a project's last 50 build jobs, newest first: each push to its linked GitHub branch, and each pull request's schema check (kind check). A job is queued, running, succeeded, failed or cancelled, with its error, the build it made and whether that went live, and its seconds and cost in USD once it ends. Empty when no repository is linked.",
+      inputSchema: { project },
+      annotations: READ,
+    },
+    guard(async (args) => {
+      const { p, hint } = await projectPath(args.project);
+      const r = await call<{ jobs: unknown[] }>("GET", `${p}/build-jobs`, hint);
+      if (r.jobs.length === 0) return "no build jobs; a GitHub repository is linked in the dashboard's Builds tab, and each push to its branch is built";
+      return fit(json(r.jobs), "the newest jobs are first; read one's log with get_build_job_log");
+    }),
+  );
+
+  server.registerTool(
+    "get_build_job_log",
+    {
+      description:
+        "Read a build job's log, oldest line first, each with its time and step (checkout, install, build, cache): up to 1,000 lines after line `after`. When the job failed, its error from list_build_jobs says why in short; the log's last lines say why in full. Pass the result's next as `after` for more.",
+      inputSchema: {
+        project,
+        id: z.string().min(1).describe("The build job's ID, from list_build_jobs."),
+        after: z.number().int().min(0).optional().describe("The number of the line to read after; 0, the default, reads from the start."),
+      },
+      annotations: READ,
+    },
+    guard(async (args) => {
+      const { slug: s, p } = await projectPath(args.project);
+      const r = await call<{ lines: { at: string; step: string; line: string }[]; next: number; state: string; truncated: boolean }>(
+        "GET",
+        `${p}/build-jobs/${encodeURIComponent(args.id)}/log?after=${args.after ?? 0}`,
+        `check the job ID ${args.id} with list_build_jobs {"project": "${s}"}`,
+      );
+      const lines = r.lines.map((l) => `${l.at} ${l.step} ${l.line}`).join("\n");
+      const end = r.state === "queued" || r.state === "running" ? `the job is ${r.state}, so more lines may come` : `the job ${r.state}`;
+      const footer = `[next: ${r.next}; ${end}${r.truncated ? "; the log reached its 5 MB limit, so later lines were left out" : ""}]`;
+      return fit(`${lines || "no lines"}\n\n${footer}`, `read on with after set to a later line number`);
+    }),
+  );
+
+  server.registerTool(
+    "get_build_job_tests",
+    {
+      description:
+        "Read the tests a build job ran, for a project whose link runs tests on build: each test's file, name, and passed, failed or skipped, failures first with their messages. A job's tests field in list_build_jobs counts them.",
+      inputSchema: { project, id: z.string().min(1).describe("The build job's ID, from list_build_jobs.") },
+      annotations: READ,
+    },
+    guard(async (args) => {
+      const { slug: s, p } = await projectPath(args.project);
+      const r = await call<{ tests: { file: string; name: string; status: string; message: string | null }[] }>(
+        "GET",
+        `${p}/build-jobs/${encodeURIComponent(args.id)}/tests`,
+        `check the job ID ${args.id} with list_build_jobs {"project": "${s}"}`,
+      );
+      if (r.tests.length === 0) return "no test results; the job ran no tests, or its test runner wrote no JUnit report";
+      const lines = r.tests.map((t) => `${t.status === "failed" ? "✗" : t.status === "skipped" ? "-" : "✓"} ${t.file} › ${t.name}${t.message ? `\n    ${t.message.split("\n").join("\n    ")}` : ""}`);
+      return fit(lines.join("\n"), "failed tests are first");
+    }),
+  );
+
   if (!opts.allowWrites) return server;
 
   server.registerTool(
@@ -347,7 +414,7 @@ export function createServer(opts: Options): McpServer {
         public: z.boolean().optional().describe("List the room for clients' public room list; default false."),
         joinCode: z.boolean().optional().describe("Give the room a join code; default false."),
         size: z.enum(["standard", "large", "extra-large"]).optional().describe("The room size; default the room type's size, else the project's rooms.size."),
-        retention: z.string().optional().describe("How long the room is kept after it hibernates, such as none, 12h, 30d or forever; default the project's."),
+        retention: z.string().optional().describe("How long the room is kept after it hibernates, such as none, 12h, 30d or forever; without it the room follows its type's retention in the live build, else the project's."),
         meta: z.record(z.string(), z.unknown()).optional().describe("The room's meta, a JSON object clients can read."),
       },
       annotations: { destructiveHint: false, openWorldHint: true },
@@ -376,7 +443,7 @@ export function createServer(opts: Options): McpServer {
     "send_room_message",
     {
       description:
-        "Send a server message to a native room, as a backend does: the room sends it to every connection. Room code takes requests with fetch_room instead. Wakes a hibernated room.",
+        "Send a server message to a lobby or party room, as a backend does: the room sends it to every connection. Room code takes requests with fetch_room instead. Wakes a hibernated room.",
       inputSchema: { project, id: roomId, message: z.unknown().describe('Any JSON value the room code handles, such as {"type": "reset"}.') },
       annotations: { destructiveHint: true, openWorldHint: true },
     },
@@ -406,6 +473,25 @@ export function createServer(opts: Options): McpServer {
       const method = args.method ?? (args.body === undefined ? "GET" : "POST");
       const r = await call(method, `${p}/rooms/${encodeURIComponent(args.id)}/fetch${args.path}`, roomHint(s, args.id), args.body);
       return fit(json(r ?? null), "the response is too large; have the room answer with less");
+    }),
+  );
+
+  server.registerTool(
+    "start_build_job",
+    {
+      description:
+        "Build the project's linked GitHub branch's newest commit, or one commit of it by SHA, in a build job; its build goes live when it succeeds. Charged by the build-minute from the account's credit. Follow it with list_build_jobs and get_build_job_log, and confirm with the user first.",
+      inputSchema: {
+        project,
+        sha: z.string().regex(/^[0-9a-f]{7,40}$/).optional().describe("The commit's SHA; the branch's newest commit when left out."),
+      },
+      annotations: { destructiveHint: true, openWorldHint: true },
+    },
+    guard(async (args) => {
+      const { slug: s, p, hint } = await projectPath(args.project);
+      const job = await call<{ id: string; sha: string; state: string; error: string | null }>("POST", `${p}/build-jobs`, hint, args.sha ? { sha: args.sha } : {});
+      if (job.state === "failed") return `build job ${job.id} of ${s} failed at once: ${job.error}`;
+      return `build job ${job.id} of ${s} is ${job.state}, building ${job.sha.slice(0, 7)}; follow it with get_build_job_log {"project": "${s}", "id": "${job.id}"}`;
     }),
   );
 

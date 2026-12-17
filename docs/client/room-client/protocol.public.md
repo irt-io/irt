@@ -29,7 +29,7 @@ A client logs the protocol version the room speaks once it's connected.
 // protocol.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 console.log(`room ${room.id} speaks client protocol ${room.protocol}`);
 ```
 

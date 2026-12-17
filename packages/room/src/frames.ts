@@ -1,10 +1,19 @@
 import { PROTOCOL_VERSION, ProtocolError, Reader, type RoomSize, Writer } from "@irtio/protocol";
 
 /** The room host socket version this room SDK speaks. Its parent answers with the version the socket speaks. */
-export const ROOM_HOST_VERSION = 11;
+export const ROOM_HOST_VERSION = 14;
+
+/** The room host socket version whose parent takes `room-refused`; before it, a refused room goes as `room-stopped`. */
+export const REFUSED_VERSION = 14;
 
 /** The room host socket version whose `open` carries the whole 64-bit schema hash. */
 export const WIDE_HASH_VERSION = 11;
+
+/** The room host socket version whose `open` carries a handoff's arrival. */
+export const ARRIVAL_VERSION = 12;
+
+/** The room host socket version whose `open` carries the client's network, and which takes `network-ban`. */
+export const NETWORK_VERSION = 12;
 
 /** Why a room woke: a connection, a server API call, its alarm, or a message to a sleeping room. */
 export type WakeReason = "connect" | "api" | "alarm" | "message";
@@ -38,7 +47,8 @@ export type ParentFrame =
    * room's record. `roomType` is absent for the `default` type. `maxPlayers` is the room's seat
    * limit: its `maxPlayers`, or its room size's. `size` follows it when set. `handoff` is the
    * handoff that created the room as JSON, and needs `size`. `reason` is why the room woke,
-   * absent for a connect, and needs `size` too.
+   * absent for a connect, and needs `size` too. `previous` is how an earlier room with the ID was
+   * deleted, `{deletedAt, reason}` as JSON from the room's record, and needs `size`.
    */
   | {
       type: "start-room";
@@ -54,6 +64,7 @@ export type ParentFrame =
       size?: RoomSize | "small" | null;
       handoff?: string | null;
       reason?: WakeReason | null;
+      previous?: string | null;
     }
   /** With `sleep`, the room saves its presence and connections and runs no leave hooks. */
   | { type: "hibernate-room"; room: RoomAddress; sleep?: boolean }
@@ -64,9 +75,12 @@ export type ParentFrame =
    * `v10` is an `open` in the layout of socket version 10, which carries the hash's low 32 bits.
    * `client` is the client protocol and resume generation; a parent always sends it. `slept`, only
    * with `client`, is a connection the router held while the room slept, which the room restores
-   * rather than joins.
+   * rather than joins. `handoff`, only with `client`, is where a handoff brought the connection
+   * from; with `slept` it's for a connection whose first `open` met the room going to sleep, and
+   * a room that restores the connection ignores it. `network`, only with `client`, is the
+   * client's network as room code sees it.
    */
-  | { type: "open"; room: RoomAddress; connection: number; player: string; meta: string; schemaHash: bigint; client?: ClientHello; slept?: boolean; v10?: boolean }
+  | { type: "open"; room: RoomAddress; connection: number; player: string; meta: string; schemaHash: bigint; client?: ClientHello; slept?: boolean; v10?: boolean; handoff?: Arrival; network?: string }
   /** Every connection held while the room slept has its `open`. */
   | { type: "woken"; room: RoomAddress }
   /** The version the socket speaks, the answer to `room-host-hello`. */
@@ -93,7 +107,14 @@ export type HostFrame =
   | { type: "room-hibernated"; room: RoomAddress; base: Uint8Array }
   | { type: "store-append"; room: RoomAddress; batch: Uint8Array }
   | { type: "store-base"; room: RoomAddress; base: Uint8Array }
-  | { type: "room-stopped"; room: RoomAddress; reason: string }
+  /**
+   * `runtime` is set when the runtime stopped the room for a reason of its own, such as its
+   * size, rather than an error in room code, so the reason can be shown to its players. Only an
+   * in-process parent sees it: the socket encoding drops it.
+   */
+  | { type: "room-stopped"; room: RoomAddress; reason: string; runtime?: boolean }
+  /** onCreate refused the room, with `reason`: it saved nothing, and the parent deletes its record rather than keep it. */
+  | { type: "room-refused"; room: RoomAddress; reason: string }
   /**
    * `idle` asks for the hibernation a room with no connections gets, which a
    * connection opening meanwhile turns into a wake; without it the room hibernates as requested.
@@ -105,6 +126,11 @@ export type HostFrame =
   | { type: "sleep-request"; room: RoomAddress }
   /** The room lists itself for quick join and the public list, or takes itself off them. */
   | { type: "public"; room: RoomAddress; public: boolean }
+  /**
+   * Bans the networks of the player's connections to the room until `until`, in wall-clock
+   * milliseconds, or lifts the player's network ban from the room with 0.
+   */
+  | { type: "network-ban"; room: RoomAddress; player: string; until: number }
   | { type: "stats"; json: string }
   /** Starts a recording, ending any the room had. `header` is the replay header from @irtio/protocol. */
   | { type: "replay-start"; room: RoomAddress; id: string; header: Uint8Array }
@@ -123,6 +149,21 @@ export type HostFrame =
   /** Asks the parent to move people, and a lobby's bots, into another room, as JSON. */
   | { type: "handoff"; room: RoomAddress; request: number; json: string };
 
+/**
+ * The room a handoff brought a connection from, and the person's data from it as JSON, or null.
+ * `id` names the handoff, under 2^53.
+ */
+export interface Arrival {
+  from: string;
+  data: string | null;
+  id: number;
+}
+
+/** Bits of the byte after an `open`'s `client`: held while the room slept, an `Arrival` follows, and the network follows. */
+const OPEN_SLEPT = 1;
+const OPEN_HANDOFF = 2;
+const OPEN_NETWORK = 4;
+
 /** `open`'s type from socket version 11; version 10's is 0x02. */
 const OPEN = 0x28;
 
@@ -130,7 +171,7 @@ const OPEN = 0x28;
 export const FLAG_UNRELIABLE = 1;
 
 const MAX_FRAME = 16 * 1024 * 1024;
-const MAX_LARGE_FRAME = 40 * 1024 * 1024;
+export const MAX_LARGE_FRAME = 40 * 1024 * 1024;
 
 const TYPES = {
   open: 0x02,
@@ -167,6 +208,8 @@ const TYPES = {
   alarm: 0xaf,
   "sleep-request": 0xc0,
   public: 0xc1,
+  "network-ban": 0xc2,
+  "room-refused": 0xc3,
 } as const;
 
 function writeRoom(w: Writer, room: RoomAddress): Writer {
@@ -205,15 +248,16 @@ export function encodeFrame(f: ParentFrame | HostFrame): Uint8Array {
       writeRoom(w, f.room).bytes(f.base).varint(f.log.length);
       for (const b of f.log) w.bytes(b);
     {
-      if ((f.handoff || f.reason) && !f.size) throw new Error("a start-room with a handoff or a wake reason needs the room's size");
+      if ((f.handoff || f.reason || f.previous) && !f.size) throw new Error("a start-room with a handoff, a wake reason or a previous needs the room's size");
       const more = !!(f.maxPlayers || f.size);
       if (f.joinCode !== null || f.maxSpeakers !== null || f.meta || f.creator || f.roomType || more) w.string(f.joinCode ?? "").varint(f.maxSpeakers ?? 0);
       if (f.meta || f.creator || f.roomType || more) w.string(f.meta ?? "").string(f.creator ?? "");
       if (f.roomType || more) w.string(f.roomType ?? "");
       if (more) w.varint(f.maxPlayers ?? 0);
       if (f.size) w.u8(SIZE_CODES[f.size]);
-      if (f.handoff || f.reason) w.string(f.handoff ?? "");
-      if (f.reason) w.u8(WAKE_REASONS.indexOf(f.reason));
+      if (f.handoff || f.reason || f.previous) w.string(f.handoff ?? "");
+      if (f.reason || f.previous) w.u8(WAKE_REASONS.indexOf(f.reason ?? "connect"));
+      if (f.previous) w.string(f.previous);
       break;
     }
     case "parent-hello":
@@ -236,6 +280,9 @@ export function encodeFrame(f: ParentFrame | HostFrame): Uint8Array {
     case "public":
       writeRoom(w, f.room).u8(f.public ? 1 : 0);
       break;
+    case "network-ban":
+      writeRoom(w, f.room).string(f.player).f64(f.until);
+      break;
     case "alarm":
       writeRoom(w, f.room).f64(f.at);
       break;
@@ -247,7 +294,11 @@ export function encodeFrame(f: ParentFrame | HostFrame): Uint8Array {
       if (f.v10) w.u32(Number(BigInt.asUintN(32, f.schemaHash)));
       else w.u64(f.schemaHash);
       if (f.client) w.varint(f.client.protocol).varint(f.client.resume);
-      if (f.client && f.slept) w.u8(1);
+      if (f.client && (f.slept || f.handoff || f.network !== undefined)) {
+        w.u8((f.slept ? OPEN_SLEPT : 0) | (f.handoff ? OPEN_HANDOFF : 0) | (f.network !== undefined ? OPEN_NETWORK : 0));
+      }
+      if (f.client && f.handoff) w.string(f.handoff.from).string(f.handoff.data ?? "").varint(f.handoff.id);
+      if (f.client && f.network !== undefined) w.string(f.network);
       break;
     case "data":
     case "send":
@@ -296,6 +347,7 @@ export function encodeFrame(f: ParentFrame | HostFrame): Uint8Array {
       writeRoom(w, f.room).raw(f.base);
       break;
     case "room-stopped":
+    case "room-refused":
       writeRoom(w, f.room).string(f.reason);
       break;
     case "stats":
@@ -350,6 +402,7 @@ export function decodeFrame(body: Uint8Array): ParentFrame | HostFrame {
         start.reason = WAKE_REASONS[code];
         if (start.reason === undefined) throw new ProtocolError(`unknown wake reason ${code}`);
       }
+      if (r.remaining > 0) start.previous = r.string() || null;
       f = start;
       break;
     }
@@ -383,6 +436,9 @@ export function decodeFrame(body: Uint8Array): ParentFrame | HostFrame {
     case 0xc1:
       f = { type: "public", room: readRoom(r), public: r.u8() === 1 };
       break;
+    case 0xc2:
+      f = { type: "network-ban", room: readRoom(r), player: r.string(), until: r.f64() };
+      break;
     case 0x22:
       f = { type: "stop-room", room: readRoom(r), save: r.u8() === 1 };
       break;
@@ -396,7 +452,11 @@ export function decodeFrame(body: Uint8Array): ParentFrame | HostFrame {
       const open: ParentFrame = { type: "open", room, connection, player, meta, schemaHash: v10 ? BigInt(r.u32()) : r.u64() };
       if (v10) open.v10 = true;
       if (r.remaining > 0) open.client = { protocol: r.varint(), resume: r.varint() };
-      if (r.remaining > 0) open.slept = r.u8() === 1;
+      const flags = r.remaining > 0 ? r.u8() : 0;
+      if (flags & ~(OPEN_SLEPT | OPEN_HANDOFF | OPEN_NETWORK)) throw new ProtocolError(`open has flags ${flags}`);
+      if (flags & OPEN_SLEPT) open.slept = true;
+      if (flags & OPEN_HANDOFF) open.handoff = { from: r.string(), data: r.string() || null, id: r.varint() };
+      if (flags & OPEN_NETWORK) open.network = r.string();
       f = open;
       break;
     }
@@ -443,6 +503,9 @@ export function decodeFrame(body: Uint8Array): ParentFrame | HostFrame {
       return { type: "store-base", room: readRoom(r), base: r.rest() };
     case 0xa5:
       f = { type: "room-stopped", room: readRoom(r), reason: r.string() };
+      break;
+    case 0xc3:
+      f = { type: "room-refused", room: readRoom(r), reason: r.string() };
       break;
     case 0xa6: {
       const req: HostFrame = { type: "hibernate-request", room: readRoom(r) };

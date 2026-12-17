@@ -4,7 +4,7 @@ import { defineRoom, PRESENCE_GRACE } from "@irtio/room";
 import { nativeManifest } from "@irtio/room/host";
 import { afterEach, describe, expect, it } from "vitest";
 import { externalTestHost } from "./external.js";
-import { createTestHost, type TestClient, type TestHost, type TestRoom } from "./index.js";
+import { createTestHost, nativeTestHost, type TestClient, type TestHost, type TestRoom } from "./index.js";
 
 // The native rooms contract for a type whose schema declares entity
 // kinds, at the client: run against the native room core in process, and against a native room
@@ -33,7 +33,7 @@ const room = { native: true, schema: World, tickRate: TICK_RATE, size: SIZE } as
 const manifest = nativeManifest({ default: room });
 
 const targets = [
-  { name: "in the native room core", skip: false, host: () => createTestHost(room) },
+  { name: "in the native room core", skip: false, host: () => nativeTestHost(room) },
   { name: "in the native room host", skip: !external, host: () => externalTestHost(external!, room, { manifest }) },
 ];
 
@@ -158,6 +158,23 @@ for (const target of targets) {
       expect(ownerOf(bob, flag)).toBe("alice");
     });
 
+    it("drops a write sent before the update that moved its entity", async () => {
+      const [alice, bob] = await players("alice", "bob");
+      const flag = await spawn(alice, Flag);
+      const before = alice.client.update;
+      await ok(alice.client.entities.give(flag, "bob"));
+      await ok(bob.client.entities.give(flag, "alice"));
+      await r.host.tick(2);
+      const stale = encodeClient({ type: "write", writes: [{ id: flag.id, changes: encodeChanges(Flag, [{ field: 0, value: 9 }]) }], seq: 100, update: before });
+      alice.client.sendRaw(stale, false);
+      await r.host.tick(2);
+      expect(bob.view(Flag)[0]!.team).toBe(0);
+      const current = encodeClient({ type: "write", writes: [{ id: flag.id, changes: encodeChanges(Flag, [{ field: 0, value: 9 }]) }], seq: 101, update: alice.client.update });
+      alice.client.sendRaw(current, false);
+      await r.host.tick(2);
+      expect(bob.view(Flag)[0]!.team).toBe(9);
+    });
+
     it(`grants own of a free entity except within ${FREE_HOLD} ms of its last change of owner`, async () => {
       const [alice, bob] = await players("alice", "bob");
       const item = await spawn(alice, Item);
@@ -195,6 +212,40 @@ for (const target of targets) {
       expect(me.stamina).toBe(100);
       alice.expectCorrected(me.id, "stamina");
       expect(bob.view(Player).find((p) => p.id === me.id)?.stamina).toBe(100);
+    });
+
+    it("sends the former owner a write clamped in the tick that gives its entity away", async () => {
+      const [alice, bob, carol] = await players("alice", "bob", "carol");
+      const me = alice.mine(Player)[0]!;
+      me.stamina = 150;
+      await ok(alice.client.entities.give(me, "bob"));
+      await r.host.tick(2);
+      for (const c of [alice, bob, carol]) expect(c.view(Player).find((p) => p.id === me.id)?.stamina).toBe(100);
+      expect(ownerOf(alice, me)).toBe("bob");
+    });
+
+    it("sends the former owner the room's values over a write refused in the tick that gives its entity away", async () => {
+      const [alice, bob, carol] = await players("alice", "bob", "carol");
+      const note = await spawn(alice, Note, { text: "hi" });
+      const mine = alice.mine(Note)[0]!;
+      mine.text = "x".repeat(50);
+      await ok(alice.client.entities.give(note, "bob"));
+      await r.host.tick(2);
+      for (const c of [alice, bob, carol]) expect(c.view(Note)).toEqual([{ id: note.id, kind: "note", text: "hi" }]);
+    });
+
+    it("corrects an owner its entity left and came back to in one tick", async () => {
+      const [alice, bob] = await players("alice", "bob");
+      const me = alice.mine(Player)[0]!;
+      me.stamina = 150;
+      const there = alice.client.entities.give(me, "bob");
+      const back = bob.client.entities.give(me, "alice");
+      await ok(there);
+      await ok(back);
+      await r.host.tick(2);
+      for (const c of [alice, bob]) expect(c.view(Player).find((p) => p.id === me.id)?.stamina).toBe(100);
+      expect(ownerOf(alice, me)).toBe("alice");
+      alice.expectCorrected(me.id, "stamina");
     });
 
     it("clamps a move faster than the speed limit along the move, after a first write it lets through", async () => {
@@ -322,10 +373,10 @@ describe("entity rules outside a native room", () => {
 
   it("are refused by defineRoom, and a native type refuses what a native room's schema can't have", () => {
     expect(() => defineRoom({ tickRate: 20, schema: World })).toThrow("only native rooms read");
-    const host = (schema: ReturnType<typeof defineSchema>, tickRate?: number) => createTestHost({ native: true, schema, tickRate });
+    const host = (schema: ReturnType<typeof defineSchema>, tickRate?: number) => nativeTestHost({ native: true, schema, tickRate });
     expect(() => host(defineSchema({ state: entity("state", { round: "u8" }) }))).toThrow("state and private kinds have no fields");
     expect(() => host(defineSchema({ entities: [entity("secret", { a: "u8" }, { hidden: true })] }))).toThrow("hidden");
-    expect(() => host(defineSchema({ entities: [entity("note", { a: "u8" }, { ownerOnly: ["a"] })] }))).toThrow("owner-only");
+    expect(() => host(defineSchema({ entities: [entity("note", { a: "u8" }, { restricted: ["a"] })] }))).toThrow("restricted");
     expect(() => host(defineSchema({ entities: [entity("bad", { a: "u8" }, { spawn: "self" })] }))).toThrow('needs onOwnerLeave "delete"');
     expect(() => host(World, 61)).toThrow("1 to 60");
   });

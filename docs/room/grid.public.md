@@ -25,7 +25,7 @@ grid(options)
   : The size of a cell, in world units.
 
   `dims`
-  : The axes: `"xy"`, `"xz"` or `"xyz"`.
+  : The axes: `"xy"`, `"xz"` or `"xyz"`. A point from `around` or `position` keeps its entries in `[x, y, z]` order whatever `dims` says, and `dims` picks which of them count, so with `"xz"` return `[x, 0, z]` or the real height, not `[x, z]`. An entity whose point lacks a number on one of the axes gets the key `EVERYWHERE`, which every connection sees; a connection whose `around` point lacks one sees only `EVERYWHERE`.
 
   `around(connection, context)`
   : The entity or point `[x, y, z?]` a connection sees around, or `undefined`, in which case it subscribes only to `EVERYWHERE`.
@@ -47,7 +47,7 @@ grid(options)
 
 ### Return value
 
-An interest part with `keysOf`, `subscriptionsOf` and, with `range`, `sees`: an [`Interest`](/docs/room/interest) as it is, or a part to join with [`combine()`](/docs/room/combine).
+An interest part with `keysOf`, as one function, `subscriptionsOf` and, with `range`, `sees`: an [`Interest`](/docs/room/interest) as it is, or a part to join with [`combine()`](/docs/room/combine).
 
 ### Exceptions
 
@@ -60,6 +60,8 @@ An interest part with `keysOf`, `subscriptionsOf` and, with `range`, `sees`: an 
 ## Description
 
 An entity's key is [`cellKey()`](/docs/room/cellkey) of its cell, where a cell coordinate is `Math.floor(position / cellSize)`. Entities with no position on the grid's axes get the key `EVERYWHERE` (`"*"`), which every connection subscribes to.
+
+To send a sound or an effect only to the connections whose grid shows an entity, use [`room.broadcast()`](/docs/room/room/broadcast) with `seeing`, or ask for one connection with [`room.sees()`](/docs/room/room/sees).
 
 ## Examples
 
@@ -85,4 +87,5 @@ export default defineRoom({
 ## See also
 
 - [`combine()`](/docs/room/combine)
+- [`Room.sees()`](/docs/room/room/sees), for whether a connection sees an entity
 - [Grids](/docs/room/guides/state-sync#grids)

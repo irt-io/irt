@@ -13,20 +13,20 @@ The **`quickJoin()`** function finds a public room with space, or creates one, a
 ## Syntax
 
 ```ts nocheck
-quickJoin()
-quickJoin(init)
+quickJoin(project)
+quickJoin(project, init)
 ```
 
 ### Parameters
 
+`project`
+: A string or a `URL`: the [project URL](/docs/guides/concepts#rooms) whose rooms to pick from, such as `"https://rooms.irt.io/my-game/"`. The trailing slash is optional.
+
 `init` Optional
 : An object with any of these properties:
 
-  `project`
-  : A string or a `URL`: the project URL, such as `"https://rooms.irt.io/my-game/"`. Defaults to the page's `irt-project` meta tag.
-
   `token`
-  : A string: a player token. Guests leave it out.
+  : A string: a player token. Or a function that returns one, or a `Promise` of one, called once for the request. Guests leave it out.
 
   `signal`
   : An `AbortSignal` that aborts the request.
@@ -56,7 +56,7 @@ A `Promise` that resolves with an object with these properties:
 ### Exceptions
 
 `TypeError`
-: Rejects with this if there's no project URL, no `project` given and no `irt-project` meta tag; if the project URL's path doesn't end in a project; or if it isn't an `http:`, `https:`, `ws:` or `wss:` URL.
+: Rejects with this if `project` is a relative URL, with a message saying to pass the whole URL; if its path doesn't end in a project; or if it isn't an `http:`, `https:`, `ws:` or `wss:` URL.
 
 [`IrtError`](/docs/client/irt-error)
 : Rejects with this if the router refuses the request, with the HTTP status as its `code`: 403, a `NotAllowedError`, when the project's `players.quickJoin` is off; 400 for `meta` over 1 KB, a `maxPlayers` out of range or no `type` when the build has no type named `default`; 401 for an invalid token; and 429, a `QuotaExceededError`, when the address is rate limited or the project has `limits.maxRooms` rooms. If the request didn't complete, its `code` is 0 and its `name` is `TimeoutError` when `signal` came from `AbortSignal.timeout()` and aborted, `AbortError` when another `signal` aborted, with its reason as `cause`, and `NetworkError` otherwise, with the failed `fetch()`'s error as `cause`.
@@ -67,7 +67,7 @@ A `Promise` that resolves with an object with these properties:
 
 It holds the room's slot for 10 seconds or until the client connects, so players who quick join at once don't overfill a room or each create one. A room whose code called [`room.setPublic(false)`](/docs/room/room/setpublic), such as a game whose seats are taken, isn't picked, active or hibernated, until it sets it back.
 
-The project's `players.quickJoin` setting is off by default, since a game whose rooms aren't open to anyone mustn't let strangers in. Matchmaking by skill, parties and queues belong in your backend.
+The project's `players.quickJoin` setting is off by default, since a game whose rooms aren't open to anyone mustn't let strangers in. To gather players before a match, or keep a party together while it quick joins one, declare lobby and party room types, which need no room code; see [Lobbies and parties](/docs/room/guides/lobbies). Matchmaking by skill or rating belongs in your backend.
 
 ## Examples
 
@@ -79,9 +79,11 @@ The play button puts the player in a room of the mode they picked, and the same 
 // play-button.ts
 import { connect, IrtError, quickJoin } from "@irtio/client";
 
+const PROJECT = "https://rooms.irt.io/my-game/";
+
 export async function play(mode: "duel" | "squad", signal: AbortSignal) {
   try {
-    const { url } = await quickJoin({ meta: { mode }, maxPlayers: mode === "duel" ? 2 : 8, signal });
+    const { url } = await quickJoin(PROJECT, { meta: { mode }, maxPlayers: mode === "duel" ? 2 : 8, signal });
     return await connect(url, { signal });
   } catch (e) {
     if (e instanceof IrtError && e.name === "AbortError") return undefined;
@@ -97,5 +99,6 @@ export async function play(mode: "duel" | "squad", signal: AbortSignal) {
 - [`listPublic()`](/docs/client/listpublic)
 - [`createRoom()`](/docs/client/createroom)
 - [`Room.setPublic()`](/docs/room/room/setpublic)
+- [Lobbies and parties](/docs/room/guides/lobbies)
 - [Games without a backend](/docs/guides/no-backend#creating-and-joining-rooms)
 - [Errors and close codes](/docs/client/errors#room-wide-requests)

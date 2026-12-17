@@ -68,6 +68,9 @@ A room that nobody is connected to hibernates, and the next connection wakes it.
 [`Interest`](/docs/room/interest)
 : Which entities each connection is sent.
 
+[`Audiences`](/docs/room/audiences)
+: Which connections besides an entity's owner are sent its restricted fields.
+
 [`History`](/docs/room/history)
 : The fields of one kind a room records each tick, for lag compensation.
 

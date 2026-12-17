@@ -15,6 +15,7 @@ The **`private()`** method of the [`Room`](/docs/room/room) interface returns a 
 
 ```ts nocheck
 private(connection)
+private(connection, options)
 private(player)
 private(player, options)
 ```
@@ -22,7 +23,7 @@ private(player, options)
 ### Parameters
 
 `connection`
-: An open connection of the room. Returns its player's private state.
+: An open connection of the room. Returns its player's private state, which the player always has: it's created at their first join, and kept while they're connected.
 
 `player`
 : A player ID, as `connection.player` gives. The player doesn't have to be connected.
@@ -31,7 +32,7 @@ private(player, options)
 : An object with this property:
 
   `create`
-  : `true`. Creates the player's private state with the kind's defaults if it has none, as the player's first join would.
+  : `true`. Creates the player's private state with the kind's defaults if it has none, as the player's first join would. With a connection it changes nothing, since the connection's player has it already, so code that takes either can pass it.
 
 ### Return value
 
@@ -45,11 +46,11 @@ With a player ID and no `create`, it's `undefined` for a player who has no priva
 : Thrown if `player` isn't a string of 1 to 256 characters (`MAX_PLAYER_ID`).
 
 `Error`
-: Thrown if `connection`'s player has no private state in the room. An open connection always has it.
+: Thrown if `connection`'s player has no private state in the room. An open connection's player always has it.
 
 ## Description
 
-Private state is kept by player ID, so a player who reconnects or rejoins gets theirs back. It's created with defaults at the player's first join, and for each bot the room adds. It's dropped once the player has been away for the room's [`privateRetention`](/docs/room/room-definition/privateretention) of wall-clock time, hibernated time included, checked on wake and every 30 seconds; `privateRetention` defaults to `PRIVATE_RETENTION`, 24 hours, and `"forever"` keeps it as long as the room.
+Private state is kept by player ID, so a player who reconnects or rejoins gets theirs back. It's created with defaults at the player's first join, and for each bot the room adds. It's dropped once the player has been away for the room's [`privateRetention`](/docs/room/room-definition/privateretention) of wall-clock time, hibernated time included, checked on wake and every 30 seconds, and a player connected when the room [slept](/docs/room/guides/hibernation#sleeping-rooms) counts as connected while it sleeps; `privateRetention` defaults to `PRIVATE_RETENTION`, 24 hours, and `"forever"` keeps it as long as the room.
 
 With a player ID it works whether or not the player is connected: give an item to a teammate who's away, credit loot to a player who dropped or grant one from [`fetch()`](/docs/room/room-definition/fetch). With `{ create: true }`, a backend can grant an item before the player ever joins; the state's retention counts from that moment until the player connects.
 
@@ -113,4 +114,5 @@ export default defineRoom({
 
 - [`Room.privatePlayers()`](/docs/room/room/privateplayers)
 - [State sync and interest](/docs/room/guides/state-sync), for what private state is and who sees it
+- [Hidden entities](/docs/room/guides/state-sync#hidden-entities), for state no player sees, such as a deck
 - [Room state](/docs/room/guides/room-state)

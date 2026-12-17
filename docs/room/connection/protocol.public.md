@@ -17,8 +17,8 @@ A whole number.
 
 ## Description
 
-A room takes clients of protocol 6 or later; an older client is closed
-with close code 4000 before it joins, so `protocol` is always 6 or more.
+A room takes clients of protocol 10 or later; an older client is closed
+with close code 4000 before it joins, so `protocol` is always 10 or more.
 A client and a room built with different SDK versions speak the lower of
 their versions.
 

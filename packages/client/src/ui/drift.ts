@@ -11,6 +11,11 @@ export interface DriftLabels extends BaseLabels {
   peak: string;
   last: string;
   mispredictions: string;
+  /**
+   * The line on the prediction's bubble: its members now and their peak, and `bubbleDrift`'s
+   * verdict, its share of replays that moved a member, and the largest move lately.
+   */
+  bubble: (b: { members: string; membersPeak: string; verdict: string; rate: string; peak: string }) => string;
   verdicts: Record<DriftVerdict, string>;
   /** What a verdict usually means; `matched` has none. */
   hints: Record<Exclude<DriftVerdict, "matched">, string>;
@@ -26,11 +31,12 @@ export const defaultDriftLabels: DriftLabels = {
   peak: "Peak",
   last: "Last",
   mispredictions: "Mispredictions",
+  bubble: (b) => `Bubble: ${b.members} members (peak ${b.membersPeak}), ${b.verdict}, ${b.rate} moved, peak ${b.peak}`,
   verdicts: { matched: "Matched", jitter: "Jitter", diverging: "Diverging" },
   hints: {
-    jitter: "Occasional mispredictions that render smooths: a late input, a remote entity the stepper reads that moved, or a rule the room ran once.",
+    jitter: "Occasional mispredictions that render smooths: a late input, a remote entity the stepper reads that moved, a rule the room ran once or a physics contact.",
     diverging:
-      "Most ticks mispredict, so the stepper and the room disagree: a step that reads something besides world, inputs, dt and tick, room code that moves the entity outside the stepper, or a rule only onTick applies.",
+      "Most ticks mispredict, so the stepper and the room disagree: a step that reads something besides world, inputs, dt and tick, room code that moves the entity outside the stepper, or a rule only onTick applies. Physics bodies pushing or resting against others can mispredict too.",
   },
 };
 
@@ -51,7 +57,8 @@ const style = `
 [data-verdict="matched"] [part~="verdict"] { color: var(--_good); }
 [data-verdict="jitter"] [part~="verdict"] { color: var(--_warn); }
 [data-verdict="diverging"] [part~="verdict"] { color: var(--_danger); }
-[part~="entity"], [part~="hint"] { color: var(--_muted); }
+[part~="entity"], [part~="hint"], [part~="stepper"], [part~="bubble"] { color: var(--_muted); }
+[part~="bubble"][data-verdict="diverging"] { color: var(--_danger); }
 dl { display: grid; grid-template-columns: auto auto; gap: 2px var(--_gap); margin: 0; font-variant-numeric: tabular-nums; }
 dt { color: var(--_muted); }
 dd { margin: 0; text-align: end; }
@@ -67,7 +74,7 @@ const html = `
 
 /**
  * `<irt-drift>`: for development, the drift of each prediction a room client runs, with its
- * verdict and what that usually means. Refreshes four times a second while it's in the page.
+ * verdict, what that usually means, a line on its bubble, and its stepper's status line. Refreshes four times a second while it's in the page.
  */
 export class DriftPanel extends IrtElement<DriftLabels> {
   #client: AnyClient | undefined;
@@ -141,6 +148,28 @@ export class DriftPanel extends IrtElement<DriftLabels> {
           list.append(dt, dd);
         }
         row.append(head, list);
+        const b = p.bubbleDrift;
+        // A game whose prediction never had members has no bubble to report.
+        if (b && (b.membersPeak > 0 || b.peak > 0)) {
+          const line = document.createElement("p");
+          line.setAttribute("part", "bubble");
+          line.dataset.verdict = b.verdict;
+          line.textContent = l.bubble({
+            members: formatNumber(b.members, {}),
+            membersPeak: formatNumber(b.membersPeak, {}),
+            verdict: l.verdicts[b.verdict],
+            rate: formatNumber(b.rate, { style: "percent" }),
+            peak: num(b.peak),
+          });
+          row.append(line);
+        }
+        const status = p.stepperStatus;
+        if (status) {
+          const line = document.createElement("p");
+          line.setAttribute("part", "stepper");
+          line.textContent = status;
+          row.append(line);
+        }
         if (d.verdict !== "matched") {
           const hint = document.createElement("p");
           hint.setAttribute("part", "hint");

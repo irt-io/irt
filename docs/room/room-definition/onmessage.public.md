@@ -50,7 +50,7 @@ A message is handled as it arrives, between ticks. In a room with ticks, what `o
 
 The connection's owner writes that came before the message are applied first, through [`writes`](/docs/room/room-definition/writes), so `onMessage()` sees what the player wrote. A reliable message always comes after the writes the client made before it; an unreliable one can overtake them.
 
-A client may send at most 120 messages a second; past that the router closes it with close code 4005. For a request that needs a reply, use a call instead; see [`calls`](/docs/room/room-definition/calls).
+A client may send at most 240 messages a second; past that the router closes it with close code 4005. For a request that needs a reply, use a call instead; see [`calls`](/docs/room/room-definition/calls).
 
 ## Examples
 

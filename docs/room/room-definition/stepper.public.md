@@ -22,11 +22,11 @@ A `Stepper`, made with [`defineStepper()`](/docs/room/definestepper). It needs a
 
 ## Description
 
-Each tick, after applying owner writes through [`writes`](/docs/room/room-definition/writes), the room runs the stepper's `step()` with the room's entities as its `world`, a map of each player's input for this tick, `dt` and the tick. Then it runs [`onTick()`](/docs/room/room-definition/ontick), sends the state update and acknowledges the inputs it applied. A bot's `tick()` sets its input before the stepper runs.
+Each tick, after applying owner writes through [`writes`](/docs/room/room-definition/writes), the room runs the stepper's `step()` with the room's entities as its `world`, a map of each player's input for this tick, `dt` and the tick. Then it runs the [`events`](/docs/room/room-definition/events) handlers for the events the step emitted, then [`onTick()`](/docs/room/room-definition/ontick), sends the state update and acknowledges the inputs it applied. A bot's `tick()` sets its input before the stepper runs.
 
 The stepper's `parseInput()` runs on the room only, on each input as it arrives; throw there to drop a bad one. Its `save()` and `load()` keep a cache of its own, such as a physics engine's world, in room state: `save()` runs every 30 seconds, on hibernate and on drain, and `load()` on wake, before [`onWake()`](/docs/room/room-definition/onwake). One stepper object serves every room in a room host, so key such caches by `world`.
 
-An error in the stepper stops the room, and its connections close with close code 4007.
+An error in the stepper stops the room; see [Hook errors](/docs/room/room-definition#hook-errors).
 
 ## Examples
 

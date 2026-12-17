@@ -49,7 +49,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Cursor = entity("cursor", { x: "f32", y: "f32", color: "u8" }, { writable: ["x", "y"] });
 const schema = defineSchema({ entities: [Cursor] });
 
-const room = await connect("whiteboard", { schema });
+const room = await connect("https://rooms.irt.io/my-game/whiteboard", { schema });
 
 addEventListener("pointermove", (e) => {
   for (const cursor of room.entities.mine(Cursor)) {

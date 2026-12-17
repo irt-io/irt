@@ -35,6 +35,8 @@ None, or a `Promise`. A joining connection gets the full state as soon as `onJoi
 
 If `onJoin()` throws, or its promise rejects, that connection closes with close code 4006. The room keeps running.
 
+Throw a [`CallRejected`](/docs/room/call-rejected) to turn a player away as an expected outcome: the close event's `reason` is its message, cut to 123 bytes, and the room doesn't log it. Any other error closes the connection with an empty reason and is logged at error level with its stack.
+
 ## Description
 
 A joining connection doesn't wait for a tick, so join time is the round trip plus `onJoin()`, whatever the tick rate.

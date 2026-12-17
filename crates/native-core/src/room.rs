@@ -133,9 +133,7 @@ struct Conn {
     peers_at: Option<Duration>,
     /// When the peers this connection is owed may go, held back by PEERS_INTERVAL.
     peers_due: Option<Duration>,
-    /// The client protocol the connection speaks.
-    protocol: u64,
-    /// The sequence of the last write message the connection sent, from protocol 9.
+    /// The sequence of the last write message the connection sent.
     write_seq: u64,
     /// The sequence of the last write message the room applied, every one before it with it.
     wrote_seq: u64,
@@ -361,7 +359,6 @@ impl Room {
             listeners: Vec::new(),
             peers_at: None,
             peers_due: None,
-            protocol,
             write_seq: 0,
             wrote_seq: 0,
             wrote_sent: 0,
@@ -630,11 +627,29 @@ impl Room {
             // with entity kinds, its next tick serves it.
             self.changed(t, out);
         }
+        // A lobby relays nothing, so a party that never hands off isn't a relay room.
+        if self.lobby.is_some() && matches!(m, ClientMessage::Message { .. }) {
+            return Err(Malformed("a lobby takes no messages"));
+        }
         match m {
             ClientMessage::Message {
                 unreliable,
                 json,
                 to,
+                entity: Some(entity),
+                payload,
+            } => {
+                debug_assert!(
+                    to.is_none(),
+                    "decode_client refuses FLAG_ENTITY with FLAG_TO"
+                );
+                self.relay_to_owner(i, unreliable, json, entity, &payload, out)
+            }
+            ClientMessage::Message {
+                unreliable,
+                json,
+                to,
+                entity: None,
                 payload,
             } => {
                 self.relay_message(i, unreliable, json, to, &payload, out);
@@ -645,9 +660,16 @@ impl Room {
                 self.send(self.conns[i].id, FLAG_UNRELIABLE, payload, out);
                 Ok(())
             }
-            ClientMessage::Write { writes, seq } => {
+            ClientMessage::Write {
+                writes,
+                seq,
+                update,
+            } => {
+                // A connection yet to get its first update names one from before this run, as a
+                // write held while the room slept does, so its writes go unchecked.
+                let update = update.filter(|_| !self.conns[i].fresh);
                 for w in writes {
-                    self.write(i, w)?;
+                    self.write(i, w, update)?;
                 }
                 if let Some(seq) = seq {
                     self.conns[i].write_seq = seq;
@@ -717,7 +739,52 @@ impl Room {
         }
     }
 
-    fn write(&mut self, i: usize, w: protocol::EntityWrite) -> Result<(), Malformed> {
+    /// Sends an entity message on to the entity's owner: to the owner's latest connection, or
+    /// back to the sender when it owns the entity, with the sender and the entity. Dropped when
+    /// the room owns the entity, the entity doesn't exist, or its owner has no connection that
+    /// has had its first update.
+    fn relay_to_owner(
+        &mut self,
+        i: usize,
+        unreliable: bool,
+        json: bool,
+        entity: u64,
+        payload: &[u8],
+        out: &mut Vec<RoomHostFrame>,
+    ) -> Result<(), Malformed> {
+        let sender = &self.conns[i];
+        let Some(s) = &self.ticking else {
+            return Err(Malformed(
+                "an entity message to a room without entity kinds",
+            ));
+        };
+        let Some(owner) = s.world.owner_of(entity) else {
+            return Ok(());
+        };
+        let to = if owner == sender.player {
+            Some(sender.id)
+        } else {
+            self.conns
+                .iter()
+                .rev()
+                .find(|c| c.player == owner && !c.fresh)
+                .map(|c| c.id)
+        };
+        if let Some(to) = to {
+            let message =
+                protocol::entity_message(unreliable, json, &sender.player, entity, payload);
+            let flags = if unreliable { FLAG_UNRELIABLE } else { 0 };
+            self.send(to, flags, message, out);
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        i: usize,
+        w: protocol::EntityWrite,
+        update: Option<u64>,
+    ) -> Result<(), Malformed> {
         let player = &self.conns[i].player;
         if w.id == PRIVATE_ID {
             return protocol::decode_no_changes(w.changes);
@@ -728,7 +795,7 @@ impl Room {
         // Like any room, a write to an entity the player doesn't own is dropped unread.
         if self.presence[p].id != w.id {
             if let Some(s) = &mut self.ticking
-                && let Some(write) = s.world.receive(player, w.id, w.changes)?
+                && let Some(write) = s.world.receive(player, w.id, w.changes, update)?
             {
                 s.actions.push(Action::Write(write));
             }
@@ -948,11 +1015,7 @@ impl Room {
         let wrote: Vec<(ConnectionId, u64)> = self
             .conns
             .iter_mut()
-            .filter(|c| {
-                c.protocol >= protocol::WRITE_SEQ_PROTOCOL
-                    && c.wrote_seq != c.wrote_sent
-                    && c.resume_by.is_none()
-            })
+            .filter(|c| c.wrote_seq != c.wrote_sent && c.resume_by.is_none())
             .map(|c| {
                 c.wrote_sent = c.wrote_seq;
                 (c.id, c.wrote_seq)
@@ -1024,9 +1087,9 @@ impl Room {
         for p in &mut self.presence {
             p.changes.clear();
         }
-        if !world.corrections.is_empty() {
+        if !world.released.is_empty() || !world.corrections.is_empty() {
             let mut own: HashMap<ConnectionId, Vec<Bytes>> = HashMap::new();
-            for (player, op) in &world.corrections {
+            for (player, op) in world.released.iter().chain(&world.corrections) {
                 for c in self
                     .conns
                     .iter()
@@ -1316,7 +1379,9 @@ mod tests {
             }),
             slept: false,
             connected_ms: None,
+            network: None,
             v10: false,
+            handoff: None,
         }
     }
 
@@ -1608,6 +1673,113 @@ mod tests {
             !out.iter()
                 .any(|f| matches!(f, RoomHostFrame::Send(s) if s.payload[0] == 17))
         );
+    }
+
+    fn entity_message(entity: u64, payload: &[u8]) -> Bytes {
+        irt_room_link::encode_with(|w| {
+            w.u8(2)
+                .u8(protocol::FLAG_JSON | protocol::FLAG_ENTITY)
+                .varint(entity)
+                .raw(payload);
+        })
+    }
+
+    /// The messages among `out`, by connection.
+    fn messages(out: &[RoomHostFrame]) -> Vec<(u64, Bytes)> {
+        out.iter()
+            .filter_map(|f| match f {
+                RoomHostFrame::Send(s) if s.payload[0] == 2 => {
+                    Some((s.connection.0, s.payload.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_entity_message_goes_to_the_entity_owner_and_nowhere_else() {
+        let mut room = entity_room(Bytes::new());
+        let mut out = Vec::new();
+        room.open(entity_open(1, "alice"), at(0), &mut out);
+        room.open(entity_open(2, "bob"), at(0), &mut out);
+        room.receive(
+            ConnectionId(1),
+            call_message(1, "spawn", r#"{"kind":"thing"}"#),
+            at(10),
+            &mut out,
+        );
+        room.run_due(at(50), &mut out);
+        out.clear();
+        let hit = |from: u64, room: &mut Room, out: &mut Vec<RoomHostFrame>| {
+            out.clear();
+            room.receive(ConnectionId(from), entity_message(2, b"{}"), at(60), out);
+            messages(out)
+        };
+        assert_eq!(
+            hit(2, &mut room, &mut out),
+            vec![(1, protocol::entity_message(false, true, "bob", 2, b"{}"))]
+        );
+        assert_eq!(
+            hit(1, &mut room, &mut out),
+            vec![(1, protocol::entity_message(false, true, "alice", 2, b"{}"))],
+            "back to a sender who owns it"
+        );
+        out.clear();
+        room.receive(ConnectionId(2), entity_message(99, b"{}"), at(60), &mut out);
+        assert!(messages(&out).is_empty(), "no such entity");
+
+        // An entity the room owns goes to nobody.
+        room.receive(
+            ConnectionId(1),
+            call_message(2, "release", "2"),
+            at(110),
+            &mut out,
+        );
+        room.run_due(at(150), &mut out);
+        assert!(hit(2, &mut room, &mut out).is_empty());
+    }
+
+    #[test]
+    fn a_write_from_a_connection_yet_to_get_its_first_update_goes_unchecked() {
+        let mut room = entity_room(Bytes::new());
+        let mut out = Vec::new();
+        room.open(entity_open(1, "alice"), at(0), &mut out);
+        room.receive(
+            ConnectionId(1),
+            call_message(1, "spawn", r#"{"kind":"thing"}"#),
+            at(0),
+            &mut out,
+        );
+        room.run_due(at(50), &mut out);
+        // Alice connects again, naming update 0, from before the enter: stale on a connection
+        // that has had its first update, unchecked on one that hasn't, as a write held while the
+        // room slept is.
+        room.open(entity_open(2, "alice"), at(60), &mut out);
+        let write = |x: f32| {
+            let changes = irt_room_link::encode_with(|w| {
+                w.varint(1).varint(0).u32(x.to_bits());
+            });
+            irt_room_link::encode_with(|w| {
+                w.u8(6)
+                    .varint(1)
+                    .varint(2)
+                    .bytes(&changes)
+                    .varint(1)
+                    .varint(0);
+            })
+        };
+        let changed = |out: &[RoomHostFrame]| {
+            out.iter()
+                .any(|f| matches!(f, RoomHostFrame::StoreAppend { .. }))
+        };
+        out.clear();
+        room.receive(ConnectionId(2), write(7.0), at(60), &mut out);
+        room.run_due(at(100), &mut out);
+        assert!(changed(&out), "unchecked before its first update");
+        out.clear();
+        room.receive(ConnectionId(2), write(8.0), at(110), &mut out);
+        room.run_due(at(150), &mut out);
+        assert!(!changed(&out), "stale after it");
     }
 
     #[test]

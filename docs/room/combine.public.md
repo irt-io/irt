@@ -21,11 +21,11 @@ combine(part1, part2, /* …, */ partN)
 ### Parameters
 
 `part1`, …, `partN`
-: Interest parts: objects with `keysOf`, `subscriptionsOf` and an optional `sees`, such as [`grid()`](/docs/room/grid) returns.
+: Interest parts: objects with `keysOf`, `subscriptionsOf` and an optional `sees`, such as [`grid()`](/docs/room/grid) returns. A part's `keysOf` is one function, not the object of functions by kind name that an [`Interest`](/docs/room/interest) can take.
 
 ### Return value
 
-An interest part with `keysOf`, `subscriptionsOf` and `sees`. Spread it to add a `limit`: `{ ...combine(a, b), limit }`.
+An interest part with `keysOf`, as one function, `subscriptionsOf` and `sees`. Spread it to add a `limit`: `{ ...combine(a, b), limit }`.
 
 ### Exceptions
 

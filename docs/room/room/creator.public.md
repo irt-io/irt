@@ -17,7 +17,7 @@ A player ID, or `null`.
 
 ## Description
 
-A room has a creator when a player's client created it: through `createRoom()` with a token, a quick join or by connecting to a room that didn't exist. Guests count, with their `guest:` player IDs. A room created through the server API, or by `createRoom()` without a token, has none.
+A room has a creator when a player's client created it: through `createRoom()` or `quickJoin()` with a player token, or by connecting to a room that didn't exist, where guests count, with their `guest:` player IDs. `createRoom()` and `quickJoin()` don't send a guest's token, so a room a guest creates with them has no creator, and neither does a room created through the server API or by a handoff. To know which players belong to such a room, record them in `room.state` as they join; see [Seating two players by join code](/docs/guides/no-backend#seating-two-players-by-join-code).
 
 The creator doesn't have to be connected, or ever join. `creator` is the same after every wake.
 
@@ -47,4 +47,4 @@ export default defineRoom({
 ## See also
 
 - [`Room.meta`](/docs/room/room/meta)
-- [Proximity voice](/docs/room/guides/voice), which lets the creator mute players
+- [Voice chat](/docs/room/guides/voice), which lets the creator mute players

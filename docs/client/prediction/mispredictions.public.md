@@ -9,7 +9,7 @@ kind: property
 since: "5.0"
 ---
 
-The **`mispredictions`** property of the [`Prediction`](/docs/client/prediction) interface is how many replays found the room's state different from the prediction in a field the stepper writes.
+The **`mispredictions`** property of the [`Prediction`](/docs/client/prediction) interface is how many replays found the room's state different from the prediction in a field of a [root](/docs/client/prediction/roots) that the stepper writes, or found an entity the prediction got wrong, as the [`mispredict` event](/docs/client/prediction/mispredict-event) lists in `entities`.
 
 ## Value
 
@@ -17,7 +17,7 @@ A number, 0 when the prediction starts. The prediction adds 1 for each replay th
 
 ## Description
 
-A field no step writes, such as a score only room code sets, is the room's: its changes never count. For the fields and sizes of each misprediction, use the [`mispredict` event](/docs/client/prediction/mispredict-event), and for a summary of recent ones, [`drift`](/docs/client/prediction/drift).
+A replay counts once, however many roots it found different. A field no step writes, such as a score only room code sets, is the room's: its changes never count. Nor does a replay that moved only members of the [bubble](/docs/client/prediction/bubble); [`bubbleDrift`](/docs/client/prediction/bubbledrift) summarizes those. For the fields and sizes of each misprediction, use the `mispredict` event, and for a summary of recent ones, [`drift`](/docs/client/prediction/drift).
 
 ## Examples
 

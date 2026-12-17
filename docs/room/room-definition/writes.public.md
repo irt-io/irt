@@ -36,6 +36,9 @@ defineRoom({
   `entity`
   : The [entity](/docs/room/room-entity) written, typed as that kind's entity, before the write applies.
 
+  `elapsed`
+  : A number: the milliseconds since the room applied this connection's last writes to this entity, such as to bound how fast it moves; see [Bounding speed](/docs/room/guides/ownership#bounding-speed). `undefined` for the first since the entity was created or given to the player, since the room woke, or since the player reconnected.
+
 ### Return value
 
 The fields to apply: `write` to apply it as sent, or other values, such as `write` clamped to the board, for any field of the kind. `undefined` rejects the write, and the owner is corrected.
@@ -58,6 +61,8 @@ When it runs:
 - Earlier, when the writer's connection sends a message or call, or closes, after the write: its writes are applied first, so [`onMessage()`](/docs/room/room-definition/onmessage), the call's handler and [`onLeave()`](/docs/room/room-definition/onleave) see them. Other players' writes still wait for the tick.
 - In a room without ticks, as each write arrives, and the state update that follows sends the result.
 - Before a room goes to sleep, for the writes it holds.
+
+Each time, a connection's writes to one entity since the last time reach the handler as one `write`, the later values winning.
 
 ## Examples
 

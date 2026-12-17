@@ -65,7 +65,7 @@ import { connect } from "@irtio/client";
 import { dialWebSocket, type DevConnectInit } from "@irtio/client/dev";
 
 const init: DevConnectInit = { dial: dialWebSocket };
-const room = await connect("arena", init);
+const room = await connect("https://rooms.irt.io/my-game/arena", init);
 console.log(room.transportKind); // "websocket"
 ```
 
@@ -96,7 +96,7 @@ const loggingDial: Dial = async (url) => {
 };
 
 const init: DevConnectInit = { dial: loggingDial };
-await connect("arena", init);
+await connect("https://rooms.irt.io/my-game/arena", init);
 ```
 
 The inner handlers call the outer ones when the message or close arrives, by which time the client has set them.

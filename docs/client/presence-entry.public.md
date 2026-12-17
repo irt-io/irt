@@ -41,7 +41,7 @@ Each player sets a `ready` flag in their status. The client lists the connected 
 // ready-check.ts
 import { connect, type PresenceEntry } from "@irtio/client";
 
-const room = await connect("lobby");
+const room = await connect("https://rooms.irt.io/my-game/lobby");
 
 function isReady(entry: PresenceEntry): boolean {
   const status = entry.status as { ready?: unknown } | null;

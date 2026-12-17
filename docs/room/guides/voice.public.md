@@ -1,12 +1,13 @@
 ---
-title: Proximity voice
-description: Give rooms voice where each listener hears the closest speakers it can see.
+title: Voice chat
+description: Give rooms voice chat, as one call for the whole room or as proximity voice where each listener hears the closest speakers it can see.
 section: Room API
 order: 16
 ---
 
-Rooms can have **proximity voice**: voice chat in which each listener
-hears the speakers near it. The room decides who hears whom; `@irtio/client/voice` joins the voice
+Rooms can have **voice chat**: the whole room on one call, or
+**proximity voice**, in which each listener hears the speakers near it.
+The room decides who hears whom; `@irtio/client/voice` joins the voice
 server and plays what the room allows.
 
 ## How it works
@@ -19,13 +20,15 @@ Voice works as follows:
   gets a voice token from the router after `welcome`, in a `voice`
   message (type 7) with the voice server's URL. The voice identity is the
   player ID, stable across reconnects.
-- **Who hears whom comes from the room.** With `voice: {}` in
-  `defineRoom()`, a listener hears the players whose entities it can see
-  under the room's [interest](/docs/room/guides/state-sync#interest), ranked by
-  the interest limit's `priority`, capped at `maxSpeakers`.
-  An entity belongs to the player in its `owner` string field, unless you
-  pass `owner`. `audible(listener, { room })` replaces the rule, for teams,
-  radio channels or a whole room on one call.
+- **Who hears whom comes from the room.** With `voice: { everyone: true }`
+  in `defineRoom()`, every listener hears every other player connected
+  to the room. With `voice: {}`, a listener hears the players whose
+  entities it can see under the room's
+  [interest](/docs/room/guides/state-sync#interest), ranked by the
+  interest limit's `priority`, capped at `maxSpeakers`. An entity
+  belongs to the player in its `owner` string field, unless you pass
+  `owner`. `audible(listener, { room })` replaces either rule, for teams
+  or radio channels.
 - With each state update it sends, the room works out every
   connection's **speakers** (who it hears) and **listeners** (who hears
   it) and sends them, only when they change and at most 4 times a
@@ -35,13 +38,36 @@ Voice works as follows:
   can't overhear anyone and can only expose its own voice. A subscribe
   that arrives before a speaker's permission is retried when the
   permission comes.
-- By default each speaker plays through its own `<audio>` element, with
-  volume falling linearly to silence at `range`. `spatial: true` pans
-  speakers in 3D with Web Audio, played through one `<audio>` element,
-  because Chrome's echo cancellation ignores audio played straight from
-  Web Audio.
+- Each speaker plays through Web Audio, its volume set on a gain node,
+  since iOS ignores a media element's volume. Volume falls linearly to
+  silence at `range`, and `spatial: true` also pans speakers in 3D. The
+  graph plays through one `<audio>` element, because Chrome's echo
+  cancellation ignores audio played straight from Web Audio.
 
-## Room
+## Whole room on one call
+
+Party games and calls want everyone to hear everyone, whatever they can
+see. `everyone: true` puts every player connected to the room on one
+call:
+
+```ts
+// call-room.ts
+import { defineRoom, defineSchema } from "@irtio/room";
+
+export const schema = defineSchema({});
+
+export default defineRoom({
+  schema,
+  voice: { everyone: true },
+});
+```
+
+With `everyone` the room's own cap defaults to 256, and the project's
+`voice.maxSpeakers` setting, 64 by default, caps it, so a call of up to
+65 players needs no setting. On the client, leave out `position` so
+every speaker plays at full volume; see [Client](#client).
+
+## Proximity voice
 
 In this plaza, each listener hears the 6 nearest players whose avatars
 it can see:
@@ -79,37 +105,26 @@ Players' avatars move together here, so the room declares a `tickRate`.
 Voice doesn't need one: the [call room](#whole-room-on-one-call)
 leaves it out.
 
+## Options
+
 `Voice` options on `defineRoom({ voice })`:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `maxSpeakers` | `8`, or `256` with `audible` | Speakers each listener hears, at most 256. The project's `voice.maxSpeakers` setting is a ceiling: a room gets the smaller of the two |
+| `everyone` | `false` | Every listener hears every other player connected to the room |
+| `maxSpeakers` | `8`, or `256` with `everyone` or `audible` | Speakers each listener hears, at most 256. The project's `voice.maxSpeakers` setting is a ceiling: a room gets the smaller of the two |
 | `owner(entity)` | its `owner` string field | The player an entity speaks for |
-| `audible(listener, { room })` | speakers it can see | Player IDs the listener hears, replacing the default rule |
+| `audible(listener, { room })` | speakers it can see | Player IDs the listener hears, replacing the default rule and `everyone` |
 
-## Whole room on one call
+`audible` returns any list of players, and the listener's own ID is
+dropped for you. Here each player hears only their own team:
 
-Party games and calls want everyone to hear everyone, whatever they can
-see. Return every connection's player from `audible`; the listener's own
-ID is dropped for you:
-
-```ts
-// call-room.ts
-import { defineRoom, defineSchema } from "@irtio/room";
-
-export const schema = defineSchema({});
-
-export default defineRoom({
-  schema,
-  voice: { audible: (_listener, { room }) => [...room.connections.values()].map((c) => c.player) },
-});
+```ts nocheck
+voice: {
+  audible: (listener, { room }) =>
+    [...room.connections.values()].filter((c) => c.data.team === listener.data.team).map((c) => c.player),
+},
 ```
-
-With `audible` the room's own cap defaults to 256, and the project's
-`voice.maxSpeakers` setting, 64 by default, caps it, so a call of up to
-65 players needs no setting. On the client, leave
-out `position` so every speaker plays at full volume; see
-[Client](#client).
 
 ## Muting a player
 
@@ -151,7 +166,7 @@ import { connect } from "@irtio/client";
 import { joinVoice } from "@irtio/client/voice";
 import { Avatar, schema } from "./room.js";
 
-const room = await connect("plaza", { schema });
+const room = await connect("https://rooms.irt.io/my-game/plaza", { schema });
 
 const voice = joinVoice(room, {
   position(player) {
@@ -176,15 +191,18 @@ interface VoiceOptions {
   range?: number; // default 20
 }
 
-class Voice {
+class Voice extends EventTarget {
   readonly project: string;                      // the room connection's project URL
   readonly muted: boolean;                       // this player's mute, from setMuted
   readonly micOn: boolean;                       // enableMic called and not muted
   readonly participants: ReadonlySet<string>;    // other players on the voice server
   readonly speaking: ReadonlySet<string>;        // players speaking now, this one included
   readonly mutedPlayers: ReadonlySet<string>;    // other players on voice sending no audio
-  on(event: "participants" | "speaking" | "mutedPlayers", fn: (players: ReadonlySet<string>) => void): () => void;
-  on(event: "micError", fn: (error: Error) => void): () => void;
+  readonly canPlayAudio: boolean;                // false while the browser blocks audio until a gesture
+  // Events, each a CustomEvent with its value in detail:
+  // "participants", "speaking" and "mutedPlayers" with the new ReadonlySet<string>,
+  // "micError" with the Error, and "canPlayAudio" with the new boolean.
+  addEventListener(type: "participants" | "speaking" | "mutedPlayers" | "micError" | "canPlayAudio", listener: (e: CustomEvent) => void): void;
   enableMic(): Promise<void>;
   setMuted(muted: boolean): Promise<void>;
   disconnect(): Promise<void>;
@@ -227,14 +245,24 @@ The options and members most games use behave as follows:
   has joined, it turns the microphone on when it does.
 - **`micError`** fires when the microphone fails to start, as when the
   player refuses permission, whether from `enableMic()` or on joining.
-  The microphone is then off again, so `micOn` is false and the next
-  `enableMic()` asks again; `enableMic()` also rejects with the error. An
-  error named `NotAllowedError` is a refusal.
+  The error is the event's `detail`. The microphone is then off again,
+  so `micOn` is false and the next `enableMic()` asks again. An
+  `enableMic()` after voice has joined also rejects with the error;
+  one called before resolves, and a refusal then comes only as
+  `micError`. An error named `NotAllowedError` is a refusal. Since
+  `micError` covers both, handle failures there and drop the rejection
+  with `voice.enableMic().catch(() => {})`, or a refusal is reported
+  twice.
 - **`mutedPlayers`** is the other players on the voice server sending no
   audio: muted with `setMuted()`, or not yet past `enableMic()`. The
   `mutedPlayers` event fires with the new set; `voice.muted` stays this
   player's own mute. A player who isn't on the voice server
   is in neither set.
+- **`canPlayAudio`** is false while the browser blocks audio because
+  the player hasn't clicked, tapped or pressed a key in the page yet, as
+  for a listener who never turned the microphone on. The
+  `canPlayAudio` event fires when it changes, so the page can ask for a
+  tap; voice plays from the next one, wherever in the page it lands.
 - The three sets empty when voice drops and fill again after it rejoins, so
   keep the same listeners across reconnects; there's nothing to rebind.
   `voice.livekit` is replaced on each reconnect, so listeners on it
@@ -247,11 +275,8 @@ the [UI kit](/docs/client/ui-kit)'s `<irt-voice-settings>` and
 `<irt-voice-chat>` are built on them.
 
 - **`setVolume(player, volume)`** sets how loud this player hears
-  another, from 0 to 1, multiplied into the distance attenuation on both
-  the `<audio>` and the `spatial` path. It can't go above 1: an
-  `<audio>` element's volume is capped there, and gain past it would
-  need Web Audio, which Chrome's echo cancellation ignores. With `keep`
-  false it isn't saved, for a slider being dragged; save the value it
+  another, from 0 to 1, multiplied into the distance attenuation, with
+  or without `spatial`. It can't go above 1. With `keep` false it isn't saved, for a slider being dragged; save the value it
   stops at.
 - **`setBlocked(player, true)`** is a local mute: the client never
   subscribes to a blocked player, whatever the room picks, so a blocked
@@ -277,7 +302,7 @@ the [UI kit](/docs/client/ui-kit)'s `<irt-voice-settings>` and
 import { connect } from "@irtio/client";
 import { joinVoice } from "@irtio/client/voice";
 
-const room = await connect("lobby");
+const room = await connect("https://rooms.irt.io/my-game/lobby");
 const voice = joinVoice(room);
 await voice.setPushToTalk(true);
 
@@ -301,7 +326,7 @@ muted:
 import { connect } from "@irtio/client";
 import { joinVoice } from "@irtio/client/voice";
 
-const room = await connect("lobby");
+const room = await connect("https://rooms.irt.io/my-game/lobby");
 const voice = joinVoice(room);
 
 function badge(player: string): string {
@@ -328,25 +353,39 @@ voice don't load `livekit-client`.
 
 `livekit-client` is most of a voice game's bundle, about 570 KB
 minified. Import `@irtio/client/voice` dynamically, once the game has
-connected or when the player opts in, and the scaffold's `build-web.mjs`, which bundles with esbuild's
-`splitting`, puts it in a chunk of its own that loads only then:
+connected or when the player opts in, and a bundler that splits code
+puts it in a chunk of its own that loads only then:
 
 ```ts
 // lazy-voice.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("lobby");
+const room = await connect("https://rooms.irt.io/my-game/lobby");
 
 const { joinVoice } = await import("@irtio/client/voice");
 const voice = joinVoice(room);
 document.querySelector("#talk")!.addEventListener("click", () => void voice.enableMic());
 ```
 
-A build script of your own needs `splitting: true`, `format: "esm"` and
-`outdir` rather than `outfile` for this; without `splitting`, esbuild
-inlines the dynamic import into the main bundle. Keep `enableMic()` in a
-click handler of its own, after the import has resolved, since browsers
-grant the microphone only from a user gesture.
+With esbuild, this needs `splitting: true`, `format: "esm"` and
+`outdir` rather than `outfile`; without `splitting`, esbuild inlines the
+dynamic import into the main bundle. A page with no build, like the one
+`irt init` makes, loads voice from irt.io with one more line in its
+import map, and the dynamic import then loads it only when it runs:
+
+```html
+<script type="importmap">
+  {
+    "imports": {
+      "@irtio/client": "https://irt.io/client/5.js",
+      "@irtio/client/voice": "https://irt.io/client/5/voice.js"
+    }
+  }
+</script>
+```
+
+Keep `enableMic()` in a click handler of its own, after the import has
+resolved, since browsers grant the microphone only from a user gesture.
 
 ## Turning it on
 
@@ -363,9 +402,13 @@ Declare them in [`irt.config.ts`](/docs/tools/cli#irtconfigts):
 settings: { voice: { enabled: true } },
 ```
 
+Voice needs both the setting and `voice` in a room type's
+`defineRoom()`. `irt dev` and `irt deploy` print a warning when only one
+of them is there.
+
 Locally, `irt dev` downloads LiveKit's server the first time and runs
 it for you; on a Mac, install it first with `brew install livekit`. See
-[`irt dev`](/docs/tools/cli#irt-dev---port-7350). If it can't run one,
+[`irt dev`](/docs/tools/cli#irt-dev---port-7350---no-watch---reset). If it can't run one,
 voice is off, but `peers` messages arrive either way, so the room's rule
 can still be checked. To use a LiveKit server of your own instead:
 
@@ -380,7 +423,7 @@ publishing only the microphone, and subscribing.
 
 ## Testing
 
-Test clients expose the room's decision, so proximity voice is testable
+Test clients expose the room's decision, so voice is testable
 without a voice server:
 
 ```ts

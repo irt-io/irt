@@ -12,8 +12,10 @@ import {
   type Schema,
   validateRoomType,
   validateSettings,
+  viewsCollection,
 } from "@irtio/protocol";
-import type { LocalServerOptions } from "./server.js";
+import { isProjectSlug, type LocalServerOptions } from "./server.js";
+import { WEBHOOK_SECRET } from "./webhooks.js";
 
 export const USAGE = `usage: irt-room-host <room module or build directory>
 
@@ -28,17 +30,30 @@ Otherwise serves clients directly, configured by:
   IRT_HOSTNAME               address to listen on, default 127.0.0.1
   IRT_DATA                   directory for room state and join codes, default .irt
   IRT_SIGNING_KEYS           comma-separated HS256 secrets that verify player tokens, at least
-                             32 characters each; without it, the key in IRT_DATA/key does
+                             32 characters each; without it, the key in IRT_DATA/signing-key does
   IRT_GUEST_KEY              HS256 secret that signs guest tokens, at least 32 characters;
                              without it, the key in IRT_DATA/key does
+  IRT_PUBLIC_URL             the address clients reach the room host at, such as
+                             https://game.example.com, for public files' URLs; without it,
+                             the address the room host listens on
   IRT_SETTINGS               project settings as JSON, such as {"players":{"guests":false}}
   IRT_SITE                   directory of a site to serve, for a room module
   IRT_CROSS_ORIGIN_ISOLATED  1 serves the site with COOP and COEP, for a room module
   IRT_LIVEKIT_URL            LiveKit server for voice, such as wss://voice.example.com
   IRT_LIVEKIT_KEY            its API key, default devkey
   IRT_LIVEKIT_SECRET         its API secret, default secret
+  IRT_WEBHOOK_URL            http or https URL to send room and player events to, as webhooks
+  IRT_WEBHOOK_SECRET         whsec_ secret that signs them; without it, the secret in
+                             IRT_DATA/webhook-secret does, printed at startup
   IRT_INSPECTOR              1 serves the inspector at /v1/dev/, which shows every player's
-                             private state; irt dev sets it`;
+                             private state, and the server API's room routes at
+                             /v1/projects/<project>/rooms with no key; irt dev sets it
+  IRT_EXIT_WITH_STDIN        1 drains and exits when stdin closes, as it does when the process
+                             that started the room host dies; irt dev sets it
+  IRT_RESET                  1 deletes every room in IRT_DATA, with its room state and
+                             room-scoped entries, before serving, keeping player data, global
+                             and player collections, replays, clips and keys; irt dev --reset
+                             sets it, and left set it deletes them on every start`;
 
 /** A configuration the room host can't start with; its message lists every problem, one per line. */
 export class ConfigError extends Error {}
@@ -48,8 +63,8 @@ export type HostRoomType = RoomTypeSettings &
   ({ module: string; native?: undefined } | { native: true; schema: Schema; tickRate: number; lobby?: ResolvedLobby; module?: undefined });
 
 export type HostConfig =
-  | { types: Record<string, HostRoomType>; socket: string; build: string }
-  | { types: Record<string, HostRoomType>; socket?: undefined; server: LocalServerOptions };
+  | { types: Record<string, HostRoomType>; socket: string; build: string; views?: string }
+  | { types: Record<string, HostRoomType>; socket?: undefined; server: LocalServerOptions; exitWithStdin: boolean };
 
 /** The shortest secret accepted, as the 32 random bytes of a hosted signing key are 43. */
 const MIN_KEY = 32;
@@ -68,7 +83,7 @@ export function hostConfig(args: readonly string[], env: Record<string, string |
   }
   if (env.IRT_ROOM_HOST_SOCKET) {
     fail(problems);
-    return { types, socket: env.IRT_ROOM_HOST_SOCKET, build: env.IRT_BUILD ?? "" };
+    return { types, socket: env.IRT_ROOM_HOST_SOCKET, build: env.IRT_BUILD ?? "", views: viewsCollection(build?.settings?.data) };
   }
 
   const port = env.IRT_PORT ?? "7350";
@@ -104,6 +119,20 @@ export function hostConfig(args: readonly string[], env: Record<string, string |
   }
   if (build?.settings) settings = mergeSettings(build.settings, settings, problems);
 
+  let publicUrl: string | undefined;
+  if (env.IRT_PUBLIC_URL !== undefined) {
+    let url: URL | undefined;
+    try {
+      url = new URL(env.IRT_PUBLIC_URL);
+    } catch {
+      // Reported below.
+    }
+    // Room URLs are /<project>/<room ID> at the root, so the room host can't sit under a path.
+    if ((url?.protocol !== "http:" && url?.protocol !== "https:") || url.pathname !== "/" || url.search || url.hash) {
+      problems.push(`IRT_PUBLIC_URL is ${JSON.stringify(env.IRT_PUBLIC_URL)}; it must be an http:// or https:// address with no path, such as https://game.example.com`);
+    } else publicUrl = url.origin;
+  }
+
   let site: LocalServerOptions["site"];
   if (build) {
     if (env.IRT_SITE !== undefined) problems.push("IRT_SITE is set, but the build directory serves its own site/; unset IRT_SITE");
@@ -127,9 +156,27 @@ export function hostConfig(args: readonly string[], env: Record<string, string |
     livekit = { url: env.IRT_LIVEKIT_URL, apiKey: env.IRT_LIVEKIT_KEY ?? "devkey", apiSecret: env.IRT_LIVEKIT_SECRET ?? "secret" };
   }
 
+  let webhook: LocalServerOptions["webhook"];
+  const webhookSecret = env.IRT_WEBHOOK_SECRET;
+  if (webhookSecret !== undefined && !WEBHOOK_SECRET.test(webhookSecret)) {
+    problems.push("IRT_WEBHOOK_SECRET isn't whsec_ and standard base64; unset it to use the secret the room host keeps in IRT_DATA/webhook-secret");
+  }
+  if (env.IRT_WEBHOOK_URL !== undefined) {
+    let url: URL | undefined;
+    try {
+      url = new URL(env.IRT_WEBHOOK_URL);
+    } catch {
+      // Reported below.
+    }
+    if (url?.protocol !== "http:" && url?.protocol !== "https:") problems.push(`IRT_WEBHOOK_URL is ${JSON.stringify(env.IRT_WEBHOOK_URL)}; it must be an http:// or https:// URL`);
+    webhook = { url: env.IRT_WEBHOOK_URL, secret: webhookSecret };
+  } else if (webhookSecret !== undefined) problems.push("IRT_WEBHOOK_SECRET is set without IRT_WEBHOOK_URL; set the URL to send webhooks to, or unset the secret");
+
   const inspector = flag(env, "IRT_INSPECTOR", problems);
+  const exitWithStdin = flag(env, "IRT_EXIT_WITH_STDIN", problems);
+  const reset = flag(env, "IRT_RESET", problems);
   fail(problems);
-  return { types, server: { dataDir, port: Number(port), hostname, signingKeys, guestKey, settings, site, livekit, inspector } };
+  return { types, server: { dataDir, port: Number(port), hostname, signingKeys, guestKey, settings, site, livekit, inspector, webhook, project: build?.project, ...(publicUrl && { publicUrl }), ...(reset && { reset }) }, exitWithStdin };
 }
 
 function fail(problems: string[]): void {
@@ -147,13 +194,16 @@ function flag(env: Record<string, string | undefined>, name: string, problems: s
  * The parts of a build directory's irt-build.json the room host uses. Format 1, with one entry,
  * reads as one type named default.
  */
-function readBuild(dir: string, problems: string[]): { types: Record<string, HostRoomType>; site?: string; crossOriginIsolated: boolean | "credentialless"; spa: boolean; settings?: ProjectSettings } | undefined {
+function readBuild(
+  dir: string,
+  problems: string[],
+): { types: Record<string, HostRoomType>; site?: string; crossOriginIsolated: boolean | "credentialless"; spa: boolean; settings?: ProjectSettings; project?: string } | undefined {
   const path = join(dir, "irt-build.json");
   if (!existsSync(path)) {
     problems.push(`${dir} is a directory without an irt-build.json; pass a room module, or a build directory as irt build makes it`);
     return undefined;
   }
-  let manifest: { format?: unknown; entry?: unknown; types?: unknown; site?: { crossOriginIsolated?: unknown; spa?: unknown }; settings?: unknown };
+  let manifest: { format?: unknown; entry?: unknown; types?: unknown; site?: { crossOriginIsolated?: unknown; spa?: unknown }; settings?: unknown; project?: unknown };
   try {
     manifest = JSON.parse(readFileSync(path, "utf8"));
   } catch (e) {
@@ -171,7 +221,12 @@ function readBuild(dir: string, problems: string[]): { types: Record<string, Hos
     const n = typeof declared === "object" && declared !== null ? Object.keys(declared).length : 0;
     if (n < 1 || n > MAX_ROOM_TYPES || Array.isArray(declared)) problems.push(`${path} must declare 1 to ${MAX_ROOM_TYPES} room types in types`);
     for (const [name, t] of Object.entries(n > 0 ? (declared as Record<string, Record<string, unknown>>) : {})) {
-      const settings: RoomTypeSettings = { size: t.size as RoomTypeSettings["size"], maxPlayers: t.maxPlayers as number, retention: t.retention as RoomTypeSettings["retention"] };
+      const settings: RoomTypeSettings = {
+        size: t.size as RoomTypeSettings["size"],
+        maxPlayers: t.maxPlayers as number,
+        retention: t.retention as RoomTypeSettings["retention"],
+        joinCode: t.joinCode as RoomTypeSettings["joinCode"],
+      };
       try {
         validateRoomType(name, settings, t.native === true, `${path} types.${name}`);
       } catch (e) {
@@ -208,6 +263,8 @@ function readBuild(dir: string, problems: string[]): { types: Record<string, Hos
     crossOriginIsolated: manifest.site?.crossOriginIsolated === "credentialless" ? "credentialless" : manifest.site?.crossOriginIsolated === true,
     spa: manifest.site?.spa === true,
     settings,
+    // Builds made before irt build recorded the project don't name it.
+    ...(typeof manifest.project === "string" && isProjectSlug(manifest.project) && { project: manifest.project }),
   };
 }
 

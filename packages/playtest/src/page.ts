@@ -84,11 +84,12 @@ export const CTX_MEMBERS: Record<string, string> = {
   "watchScreen({ region?, every?, test, onMatch, settle? })": "Runs a test on captured pixels of a region; a player's watches share 20 captures a second",
   pixels: "changed(a, b, { threshold? }), brightness(image), meanColour(image), count(image, fn)",
   "emit(name, data)": "Adds an event to the queue without waking the coding agent",
+  "heard(text, from)": "Reports a line of the game's text chat from another player as a speech event, which wakes the coding agent",
   signal: "Aborted when this code stops",
 };
 
 type Origin = "module" | "sent" | "built-in";
-type Role = "command" | "reflex" | "join" | "events";
+type Role = "command" | "reflex" | "join" | "events" | "chat";
 
 interface Run {
   name: string;
@@ -382,6 +383,11 @@ export interface PageRuntime {
   stop(reason: string): void;
   /** Why a line wouldn't be heard now, or undefined. */
   micOff(): string | undefined;
+  /** Whether play_say sends `text` with the module's chat hook, and else why a spoken line wouldn't be heard. */
+  sayRoute(): { chat: boolean; micOff: string | undefined; joinedVoice: boolean; hasChat: boolean };
+  chat(text: string): Promise<void>;
+  /** Ends a chat hook still running, which play_say stopped waiting for. */
+  endChat(reason: string): void;
   /** Plays 16-bit PCM into the game's microphone; resolves when it has played or was cut off. */
   speak(line: { pcm: string; rate: number; agent: boolean }): Promise<{ spoken: boolean; cut?: boolean; reason?: string }>;
 }
@@ -395,6 +401,7 @@ export function startPage(hook: Hook, bridge: Bridge): PageRuntime {
   let command: { run: Run; id: number } | undefined;
   const reflexes = new Map<string, Run>();
   let eventsRun: Run | undefined;
+  const chats = new Set<Run>();
   const nested = new Set<Run>();
   let claim: { owner: Run; done: Promise<void> } | undefined;
   const listeners = new Map<string, Set<(data: unknown) => void>>();
@@ -803,6 +810,12 @@ export function startPage(hook: Hook, bridge: Bridge): PageRuntime {
         send({ type: "emit", name, from: run.owner.name, data });
         dispatch(name, data);
       },
+      heard(text, from) {
+        const line = String(text).trim();
+        // The playtest player's own lines would come back as the coding agent hearing itself.
+        if (run.ended || !line || String(from) === liveRooms().at(-1)?.player) return;
+        send({ type: "speech", player: String(from), text: line, chat: true });
+      },
       get signal() {
         return run.controller.signal;
       },
@@ -837,6 +850,7 @@ export function startPage(hook: Hook, bridge: Bridge): PageRuntime {
         for (const r of [...reflexes.values()]) if (r.origin === "module") stopReflex(r, { stopped: "the module was injected again" });
         for (const r of [...nested]) end(r, "the module was injected again");
         if (eventsRun) end(eventsRun, "the module was injected again");
+        for (const r of [...chats]) end(r, "the module was injected again");
         if (!claim) void bridge("release").catch(() => {});
       }
       definition = next;
@@ -846,12 +860,21 @@ export function startPage(hook: Hook, bridge: Bridge): PageRuntime {
       const run = newRun("join", "join", "module");
       try {
         const ctx = ctxFor(run);
-        if (definition?.join) await definition.join(ctx, { name });
-        await ctx.until(() => liveRooms().length > 0, timeout);
+        if (definition?.join) {
+          try {
+            await definition.join(ctx, { name });
+          } catch (e) {
+            throw new Error(`the module's join failed on ${location.href}: ${message(e)}`);
+          }
+        }
+        try {
+          await ctx.until(() => liveRooms().length > 0, timeout);
+        } catch (e) {
+          const after = definition?.join ? "after the module's join" : "and the module has no join to take it there";
+          throw new Error(`${location.href} didn't connect to a room within ${timeout / 1000} s ${after}: ${message(e)}`);
+        }
         const room = liveRooms().at(-1)!;
         return { player: room.player, room: room.id };
-      } catch (e) {
-        throw new Error(definition?.join ? `the module's join failed: ${message(e)}` : `the page didn't connect to a room within ${timeout} ms, and the module has no join to take it there: ${message(e)}`);
       } finally {
         end(run, "it ended");
       }
@@ -984,6 +1007,28 @@ export function startPage(hook: Hook, bridge: Bridge): PageRuntime {
 
     micOff,
 
+    sayRoute() {
+      const hasChat = Boolean(definition?.chat);
+      const joinedVoice = hook.voices.length > 0;
+      return { chat: hasChat && (definition!.chatAlways === true || !joinedVoice), micOff: micOff(), joinedVoice, hasChat };
+    },
+
+    async chat(text) {
+      if (!definition?.chat) throw new Error("the playtest module has no chat hook");
+      const run = newRun("chat", "chat", "module");
+      chats.add(run);
+      try {
+        await definition.chat(ctxFor(run), text);
+      } finally {
+        chats.delete(run);
+        end(run, "it ended");
+      }
+    },
+
+    endChat(reason) {
+      for (const r of [...chats]) end(r, reason);
+    },
+
     async speak({ pcm, rate, agent }) {
       if (!agent) while (playing?.agent) await playing.done;
       const why = micOff();
@@ -1078,6 +1123,7 @@ export function startPage(hook: Hook, bridge: Bridge): PageRuntime {
       if (command) finishCommand({ aborted: reason });
       for (const r of [...reflexes.values()]) stopReflex(r, { stopped: reason });
       if (eventsRun) end(eventsRun, reason);
+      for (const r of [...chats]) end(r, reason);
     },
   };
   Object.defineProperty(globalThis, "__irtPlaytestPage", { value: runtime, configurable: true });

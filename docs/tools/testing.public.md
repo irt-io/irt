@@ -9,11 +9,13 @@ order: 3
 room host, the router and storage it talks to, and test clients that use
 the real `@irtio/client` over an in-memory transport. Time moves only when
 the test moves it. It works with Vitest and `node:test`; the scaffold's `npm test` runs
-Vitest. [Testing rooms](/docs/guides/testing) shows patterns for
+Vitest. It doesn't depend on Vitest, so any version works: in a project
+that already uses Vite 5, install Vitest 3: Vitest 4 and 5 need Vite 6
+or newer. [Testing rooms](/docs/guides/testing) shows patterns for
 hibernation, crashes, calls, ownership and migrations.
 
 ```ts nocheck
-import { createTestHost, testRoom, RoomStoppedError, DeterminismError, SmoothnessProbe, expectSmooth, Frames, ppm, TestClock, type TestHost, type TestRoom, type TestClient, type TestRoomOf, type TestClientOf } from "@irtio/testing";
+import { createTestHost, testRoom, RoomStoppedError, ClockStalledError, DeterminismError, SmoothnessProbe, expectSmooth, Frames, ppm, TestClock, type TestHost, type TestRoom, type TestClient, type TestRoomOf, type TestClientOf, type LobbyRoom } from "@irtio/testing";
 ```
 
 ## Starting rooms
@@ -21,23 +23,24 @@ import { createTestHost, testRoom, RoomStoppedError, DeterminismError, Smoothnes
 ```ts nocheck
 function testRoom<S, P, D, C>(def: RoomDefinition<S, P, D, C>, opts?: TestHostOptions): TestRoom<S, P, D, C>;
 function createTestHost<S, P, D, C>(def: RoomDefinition<S, P, D, C>, opts?: TestHostOptions): TestHost<S, P, D, C>;
-// A native room type, as irt.config.ts declares it, with the schema itself rather than its module:
-function testRoom(def: NativeRoom, opts?: TestHostOptions): TestRoom;
-function createTestHost(def: NativeRoom, opts?: TestHostOptions): TestHost;
+// A lobby or party type, as irt.config.ts declares it:
+function testRoom(def: LobbyRoom, opts?: TestHostOptions): TestRoom;
+function createTestHost(def: LobbyRoom, opts?: TestHostOptions): TestHost;
 
-type NativeRoom = { native: true; schema?: Schema; tickRate?: number; lobby?: LobbySettings; size?: string; maxPlayers?: number; retention?: string };
+type LobbyRoom = { lobby: LobbySettings; retention?: string } | { party: PartySettings; retention?: string };
 
 interface TestHostOptions {
   project?: string;           // defaults to "test"
   config?: {                  // irt.config.ts's default export
     settings?: ProjectSettings;
-    rooms?: Record<string, string | { size?: string; maxPlayers?: number; retention?: string }>;  // as irt.config.ts declares them
+    rooms?: Record<string, string | { size?: string; maxPlayers?: number; retention?: string } | LobbyRoom>;  // as irt.config.ts declares them
   };
   type?: string;              // def's room type in config.rooms: what lobbies and handoffs name, and what connect, createRoom and quickJoin use when given no type; defaults to "default"
   settings?: ProjectSettings; // as irt.config.ts declares them, instead of config.settings; rooms.retention applies
   startAt?: number;           // the clock's wall time at the start, ms since the epoch; defaults to the real time
-  types?: Record<string, RoomDefinition | NativeRoom>;  // the build's other room types, beside def as default, such as a lobby's target
+  types?: Record<string, RoomDefinition | { room: RoomDefinition; size?: string; maxPlayers?: number; retention?: string } | LobbyRoom>;  // the build's other room types, beside def as default, such as a lobby's target
   env?: Record<string, string>;  // room code's env, the project's secrets by name; empty by default
+  seed?: number;              // seeds Math.random() in room code; unseeded by default
 }
 ```
 
@@ -58,12 +61,21 @@ asks for `default` in a build without one is closed with 4015, as
 deployed. A room type's
 `size`, `maxPlayers` and `retention` in `config.rooms` apply to the
 host's type of the same name: the definition's from `type`, and each
-of `types` by its name. A `type` that `config.rooms` doesn't name, or
-one given without `config`, throws.
+of `types` by its name. A type's own `size` wins over
+`settings.rooms.size`, as deployed, even when `settings` is given: to
+test a room at another size, change the type's `size` in a copy of
+`config` rather than passing `settings`. A `type` that `config.rooms`
+doesn't name, or one given without `config`, throws.
 
 A test that checks absolute times, such as `onWake()`'s `savedAt`,
 `room.now()` or a schedule on the UTC clock, should pass `startAt`, since
 the default changes from run to run.
+
+With `seed`, `Math.random()` in room code gives the same numbers on
+every run, as `irt simulate --seed` does, so a test that failed on a
+room's random roll fails again when run again. Only room code's calls
+take from the seed: the test's own `Math.random()` doesn't change what
+the room gets.
 
 ```ts nocheck
 // For typing helpers that take a test room or client of a room definition:
@@ -74,12 +86,15 @@ type TestClientOf<typeof room> = TestClient<S, P, C>;
 `settings.rooms.retention` applies: a room that stays hibernated for its
 retention is deleted, and its `status` becomes `"not created"`. The test
 host deletes it the moment the retention passes; deployed, the sweeper
-does it up to an hour later.
+does it up to an hour later. A room created with its ID within a day
+gets `previous` in [`onCreate()`](/docs/room/room-definition/oncreate),
+as deployed; `room.expire()` deletes a room this way without moving the
+clock.
 
-A native type runs on the same native room code IRT hosts, so its rules,
-limits and error messages are the deployed ones. It has no room code to
-read, so `room.live` and the checks that read the room's entities, such
-as `expectConverged()`, are for room definitions only.
+A lobby or party type runs on the same code IRT runs it with, so its
+rules, limits and error messages are the deployed ones. It has no room
+code to read, so `room.live` and the checks that read the room's
+entities, such as `expectConverged()`, are for room definitions only.
 
 `testRoom(def)` is a host with one room called `"room"` in project
 `"test"`. Use `createTestHost()` for several rooms of the same build in one
@@ -91,7 +106,12 @@ running.
 test room or client, use `TestRoomOf<typeof room>` and
 `TestClientOf<typeof room>` rather than writing the parameters out:
 `TestClient<S, P>` leaves out `C`, which then defaults to no calls, so
-`client.call()` takes `never`.
+`client.call()` takes `never`. `ReturnType<typeof testRoom>` gives a
+test room with no schema types, so don't use it either.
+
+A test client's `client` is a
+[`RoomClientOf<typeof schema>`](/docs/client/room-client#description),
+so a helper written for the page's client takes it too.
 
 ```ts
 // helpers.test.ts
@@ -131,10 +151,13 @@ test("a fifth seat is refused", async () => {
 The reply to a call that changed room state waits until the change is
 saved, which in a room with a `tickRate` is the next tick, so `sit`
 passes the call to `settle()`, which moves the clock until the reply
-arrives and resolves or rejects as the call does. A helper that starts
-a call, moves the clock, and only then awaits it leaves a rejected call
-without a handler meanwhile, and Vitest reports an unhandled rejection;
-`settle()` handles the call while the clock moves.
+arrives and resolves or rejects as the call does. A test client's call
+that fails while the clock moves, before the test has awaited it, isn't
+reported as an unhandled rejection: it rejects when the test awaits it,
+or passes it to `settle()` or `expectRejected()`, so a test can start
+calls that race and settle them one at a time. The other side of this
+is that a call the test never awaits fails silently: await every call,
+or check it with `expectRejected()`, so a failure fails the test.
 
 ## TestHost
 
@@ -151,7 +174,7 @@ class TestHost<S, P, D, C> {
   createRoom(opts?: { id?: string; type?: string; public?: boolean; joinCode?: boolean; meta?: unknown; maxPlayers?: number }): Promise<{ id: string; joinCode: string | null }>;
   joinByCode(code: string): Promise<string>;
   listPublic(): Promise<{ id: string; players: number; meta: unknown }[]>;
-  quickJoin(opts?: { type?: string; meta?: Record<string, unknown>; maxPlayers?: number }): Promise<{ id: string; joinCode: string | null }>;
+  quickJoin(opts?: { type?: string; meta?: Record<string, unknown>; maxPlayers?: number; address?: string }): Promise<{ id: string; joinCode: string | null }>;  // address: the client's, as connect takes it; a room that banned its network isn't picked
   // Player data, collections and leaderboards, kept in memory for the host:
   playerData(player: string): PlayerData;   // as the server API, to seed and assert; nothing cached
   collection(name: string): Collection;
@@ -172,7 +195,10 @@ running room runs exactly `n` ticks in it, so `room.live.tick` grows by
 exactly `n`. A room without a `tickRate` has no ticks, and `tick()` throws
 for it: "the room has no tickRate, so it has no ticks to run". Move its
 clock with `advance(ms)`, or wait for what's pending with its
-`settle()`. Inside `onTick()`, `room.tick` is the number of the tick
+`settle()`. Since the test's clock moves only when the test moves it, a
+room without ticks sends every change as soon as its code yields; a
+deployed room holds a change made within 16 ms of its last update for
+the rest of those 16 ms. Inside `onTick()`, `room.tick` is the number of the tick
 running: 1 for a new room's first tick (see
 [Ticks](/docs/room/one-page#ticks)). `connect()` moves the clock too,
 until the client holds its first state update, so it may run a tick of
@@ -264,7 +290,7 @@ test("each join counts a visit and ranks the player", async () => {
 `tick()` and `advance()` throw a `RoomStoppedError` when a room stopped
 meanwhile, from an error in `onCreate()`, `onWake()`, `onTick()`,
 `onHibernate()`, the stepper, interest or a migration, or from room state
-over 32 MB:
+over its size's limit, 8 MB for a standard room:
 
 ```text
 Room test/duel stopped at tick 12:
@@ -272,6 +298,11 @@ Error: score overflow
     at onTick (src/room.ts:20:11)
 Other rooms in the room host keep running. If the test expects this, catch it, for example `await expect(host.tick()).rejects.toThrow(RoomStoppedError)`.
 ```
+
+They throw a `ClockStalledError` when the clock's timers keep falling
+due at one instant, 10,000 of them without the clock moving, so time
+could never pass: a timer, the room's or a client's, keeps setting
+another due at once. Its `setAt` is the stack that set the last one.
 
 Errors in `onMessage()` and `onLeave()` don't stop the room; they're
 logged to stderr and the message is dropped. An error in `fetch()` is
@@ -299,11 +330,12 @@ class TestRoom<S, P, D, C> {
   readonly status: "starting" | "waking" | "active" | "hibernating" | "hibernated" | "stopped" | "not created";
   readonly live: Room<S, P, D>;            // the running room; read and write its entities from the test
   stored(): RoomState;                  // the room state a wake would start from, decoded
-  connect(opts?: { player?: string; meta?: unknown; type?: string; network?: NetworkConditions; random?: () => number; clockRate?: number }): Promise<TestClient<S, P, C>>;  // type: one of the host's types; network as simulateNetwork's, on the test clock, read for each message so a test can change it; random: for the network's jitter and loss and the reconnect backoff; clockRate: how fast the client's clock runs against the room's, 1 by default; ppm(n) makes one
+  connect(opts?: { player?: string; meta?: unknown; type?: string; schemas?: Record<string, Schema>; network?: NetworkConditions; random?: () => number; clockRate?: number; address?: string }): Promise<TestClient<S, P, C>>;  // type: one of the host's types; schemas: as connect()'s, for a page that doesn't know the room's type; network as simulateNetwork's, on the test clock, read for each message so a test can change it; random: for the network's jitter and loss and the reconnect backoff; clockRate: how fast the client's clock runs against the room's, 1 by default; ppm(n) makes one; address: the client's IP address, which its connection.network is made from, "127.0.0.1" by default, so clients share one network unless given others
   settle(): Promise<void>;              // moves the clock until the host's clients have no calls in flight or writes to send, and hold the state that followed
   settle<T>(pending: Promise<T>): Promise<T>;  // the same, waiting for pending too, such as a call, and resolving or rejecting as it does
   wake(): Promise<void>;                // starts or wakes the room with no connection
   hibernate(): Promise<void>;           // hibernates now; connected clients close with 4011
+  expire(): Promise<void>;              // deletes the room for its retention now, hibernating it first
   fetch(input: Request | string, init?: RequestInit): Promise<Response>;  // sends the room's fetch a request, as the server API's /fetch/* does
   // Assertions over every client of the room, described in Assertions:
   expectNoVisibilityLeaks(): void;
@@ -342,11 +374,19 @@ class TestRoom<S, P, D, C> {
   slowness doesn't end `settle()` early. It throws after 100 steps, listing what is still pending, such
   as a call whose handler never returns; use `tick()` or `advance()` to move
   the clock past a call's timeout instead.
-- `hibernate()` waits for an async `onHibernate()` in real time, up to 10
-  seconds, so one that waits on real I/O, such as a `fetch()` to a backend
+- `hibernate()` waits for async `onLeave()`, `onPlayerLeave()` and
+  `onHibernate()` hooks in real time, up to 10 seconds, so one that waits
+  on real I/O, such as a `fetch()` to a backend
   the test runs, finishes first. The test clock doesn't move meanwhile.
   If it hasn't finished by then, `hibernate()` rejects, saying the room
   is still hibernating.
+- `expire()` deletes the room as IRT does once it has stayed hibernated
+  past its retention, without moving the clock: its `status` becomes
+  `"not created"`, and a room created with its ID within 30 days, by the
+  test clock, gets `previous` in
+  [`onCreate()`](/docs/room/room-definition/oncreate). It hibernates an
+  active room first, and rejects for a room that sleeps or doesn't
+  exist.
 - `fetch()` wakes the room first if it isn't active, as a server API
   request does. A string is the path below `/fetch` with its query, such
   as `t.fetch("/scores?top=3")`, and the room gets it as
@@ -374,7 +414,7 @@ class TestClient<S, P, C> {
   readonly private: ClientEntity<P>;   // this player's private state as the client holds it
   readonly messages: { message: unknown; unreliable: boolean; tick: number }[];  // tick is the client's, 0 in a room without ticks
   readonly events: string[];           // "waking", "reconnecting 1006", "open" after a reconnect, "close 4011", "handoff <room>", ...
-  readonly handoffs: Handoff[];        // each handoff that moved the player: the new room and its client, or the error
+  readonly handoffs: TestHandoff[];    // each handoff that moved the player: the new room and its test client, or the error
   reconnects: number;                  // reconnects that completed, each an open with reconnected true
   closedWith: number | undefined;      // the close code once the connection ended for good
   readonly inputs: { seq: number; tick: number; arrived: number }[];  // each input the room took in, once, with its last run tick when it arrived
@@ -402,6 +442,18 @@ class TestClient<S, P, C> {
 }
 ```
 
+```ts nocheck
+type TestHandoff =
+  | { room: string; url: string; type: string; client: TestClient; as(schema): TestClient<S, P, C> }  // as() throws when the room's schema isn't `schema`
+  | { room: string; url: string; type: string; error: IrtError; as(schema): never };            // as() throws `error`
+```
+
+- A handoff's `client` is a `TestClient` connected to the new room and
+  listed in that room's `clients`, so `view()`, `send()`, `close()`
+  and the rest work on it, and the host's checks count it. That test
+  client's `client` is the `RoomClient` the handoff event of
+  `@irtio/client` gives. A handoff the new room refuses lists no client
+  there.
 - `speakers` and `listeners` are the client's `room.peers`, empty until
   the room's [voice](/docs/room/guides/voice) rule first tells it.
 - `lastUpdate` is `client.stats.lastUpdate`, the last whole state
@@ -493,7 +545,10 @@ with the same code.
 - `expectConverged()` fails when an open client doesn't hold what the
   room sends its connection now: the shared state, its private state,
   and the fields of each entity its interest admits, leaving out hidden
-  kinds and other players' owner-only fields. Call it after `settle()`,
+  kinds, the entities left out past the
+  [16,384 a connection sees](/docs/hosting/limits#state-sync), and the
+  restricted fields of entities its connection has no access to. Call
+  it after `settle()`,
   so owner writes have been applied or corrected. In a room whose
   entities change every tick, such as one with projectiles or enemies
   that move on their own, a client on a simulated `network` holds the
@@ -569,8 +624,9 @@ Expected client "alice" (connection 1) in room test/room to see entity 99 at tic
 `checkDeterminism()` runs `ticks` ticks. Before each, it steps every
 client's prediction world from the state the client holds, with that
 player's `input()` for the tick, then sends the same input to the room
-and runs the tick. It compares each client's predicted entity, which
-`find()` picks as `predict()`'s does, with the room's right after its
+and runs the tick. It compares each client's roots, which `find()`
+picks as `predict()`'s does, and the entities the stepper's
+`attached()` and `pulled()` list, with the room's right after its
 stepper and again at the end of the tick, field by field and exactly:
 the prediction library counts any difference as a misprediction.
 
@@ -629,7 +685,7 @@ The causes it names:
   found entities in the room that the client doesn't see: outside its
   interest, or of a hidden kind.
 - **A field the client holds differently.** The step read another
-  entity's owner-only or restricted field, which the client holds as
+  entity's restricted field, which the client holds as
   its default.
 - **The input.** The room's `parseInput()` changed the input, and the
   client steps with it as sampled.
@@ -657,8 +713,9 @@ Limits:
   the like may round differently in other browsers' engines by the last
   bit of an `f64`, which an `f32` field rarely shows and `render()`
   smooths.
-- The clients mustn't run `predict()` during the check, which sends
-  inputs of its own. The room needs a `tickRate` and a stepper.
+- The check sends the clients' inputs itself, so it stops a prediction
+  a client is running before it starts; call `predict()` again after it
+  if the test goes on. The room needs a `tickRate` and a stepper.
 
 ## Smoothness
 
@@ -680,7 +737,7 @@ and call `frame(now)` once per drawn frame, with the time in ms. Each
 | Member | Meaning |
 |---|---|
 | `new SmoothnessProbe({ tickRate, snapDistance?, slideSpeed?, minStep? })` | A probe. `snapDistance` is what the game passes to `render()`: a step that long is a snap. A drawn speed above `slideSpeed`, in units a second, is a slide. A step shorter than `minStep` is standing still, and so is a velocity that moves less than it in a tick, as a body about to fall asleep: 0.05 by default, for a game in pixels; about 0.002 for one in metres |
-| `predicted(label, prediction, { fields, velocity, input?, snapDistance? })` | Watches a prediction, drawn with `render(fields, { snapDistance })`. `velocity(entity)` returns the simulation's velocity from the predicted entity, as `{ x, y }` for `fields` `["x", "y"]`, in units a second. `input()` returns the direction the player holds in the same fields; a change to a new direction is a press |
+| `predicted(label, prediction, { fields, velocity, input?, throttle?, snapDistance? })` | Watches a prediction, drawn with `render(fields, { snapDistance })`. `velocity(entity)` returns the simulation's velocity from the predicted entity, as `{ x, y }` for `fields` `["x", "y"]`, in units a second. `input()` returns the direction the player holds in the same fields; a change to a new direction is a press. For an input that speeds up or slows down rather than moves, such as a throttle or a brake, give `throttle()` instead: the direction it pushes in the same fields, as `{ z: 1 }` on the throttle and `{ z: -1 }` on the brake. Any change to another vector is a press, except letting go to `{ z: 0 }` |
 | `interpolated(label, client, interpolator, { velocity?, filter? })` | Watches every entity of the interpolator's kind that `filter` passes, drawn with `get()`. `velocity` reads a state the room sent; without it, the change since the last state is the velocity |
 | `reckoned(label, client, reckoner, { velocity?, filter? })` | The same for a reckoner |
 | `frame(now)` | Draws every source and measures the frame |
@@ -693,7 +750,14 @@ What it counts:
 
 - **Start delay**, for predictions: the time from a press to the first
   frame drawn moving that way, counted from the frame before the press
-  was seen.
+  was seen. For a `throttle`, it's the first frame drawn further that
+  way than the prediction's steps would have gone without the press,
+  on from the two before it at the same change of speed each tick, so
+  braking counts though the car never moves back. A throttle's press
+  waits until it's drawn or the next press, so don't script one the
+  game ignores, such as the throttle at top speed: it's counted when
+  the car next goes that way off its course. A press while the page is
+  hidden, or not drawn before it was hidden, isn't counted.
 - **Rubber bands**: frames drawn moving against the simulation's
   direction, once that direction has held longer than drawing trails
   the simulation.

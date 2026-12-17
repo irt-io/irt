@@ -3,7 +3,7 @@ import { PRESENCE_GRACE } from "@irtio/room";
 import { type ClientHello, type HostFrame, NativeHost, nativeManifest, type ParentedHost, type ParentFrame } from "@irtio/room/host";
 import { afterEach, describe, expect, it } from "vitest";
 import { externalTestHost, RealClock, SocketHost } from "./external.js";
-import { createTestHost, type TestClient, TestClock, type TestHost } from "./index.js";
+import { nativeTestHost, type TestClient, TestClock, type TestHost } from "./index.js";
 
 // The native rooms contract for a type without a schema, at the client:
 // run against the native room core in process, and against a native room host binary named by
@@ -20,7 +20,7 @@ const targets = [
   {
     name: "in the native room core",
     skip: false,
-    host: (settings?: ProjectSettings) => createTestHost(native, { settings }),
+    host: (settings?: ProjectSettings) => nativeTestHost(native, { settings }),
     frames: (out: (f: HostFrame) => void) => {
       const clock = new TestClock();
       return { clock, host: new NativeHost({ default: native }, out, clock) as ParentedHost };
@@ -146,7 +146,7 @@ for (const target of targets) {
     it("sends a message with to only to the listed players who are connected", async () => {
       const room = start();
       const [alice, bob, carol] = [await room.connect({ player: "alice" }), await room.connect({ player: "bob" }), await room.connect({ player: "carol" })];
-      alice.send("psst", { to: ["bob", "dave", "alice"] });
+      alice.client.sendRaw(encodeClient({ type: "message", flags: FLAG_JSON, to: ["bob", "dave", "alice"], payload: json("psst") }), false);
       await room.host.tick(2);
       expect(bob.messages.map((m) => [m.message, m.from])).toEqual([["psst", "alice"]]);
       expect(alice.messages).toEqual([]);
@@ -308,3 +308,27 @@ for (const target of targets) {
     });
   });
 }
+
+describe("the native room core's timers", () => {
+  it("are never set for a time already past, which Node warns of", async () => {
+    const delays: number[] = [];
+    let reads = 0;
+    // Time passes while the core works, as it does on a real clock; here two presence
+    // graces, so the deadline a close sets is past once the room host schedules it.
+    const clock = new (class extends TestClock {
+      override now(): number {
+        return super.now() + PRESENCE_GRACE * 2 * reads++;
+      }
+      override setTimeout(fn: () => void, ms: number): unknown {
+        delays.push(ms);
+        return super.setTimeout(fn, ms);
+      }
+    })();
+    const host = new NativeHost({ default: native }, () => {}, clock);
+    host.handle({ type: "start-room", room: ROOM, base: new Uint8Array(0), log: [], joinCode: null, maxSpeakers: null });
+    host.handle({ type: "open", room: ROOM, connection: 1, player: "alice", meta: "", schemaHash: defineSchema({}).hash, client: { protocol: PROTOCOL_VERSION, resume: 0 } });
+    host.handle({ type: "close", room: ROOM, connection: 1, code: 1006 });
+    host.close();
+    expect(delays.filter((ms) => ms < 0)).toEqual([]);
+  });
+});

@@ -1,9 +1,10 @@
-import { CloseCode, DataError, type DataOp, type DataReply, DEFAULT_ROOM_TYPE, type Handoff, HANDOFF_DEADLINE, type HandoffReply, replyResult } from "@irtio/protocol";
+import { type BucketFetch, bucketFiles, CloseCode, DataError, type DataOp, type DataReply, DEFAULT_ROOM_TYPE, type Handoff, HANDOFF_DEADLINE, type HandoffReply, replyResult, ROOM_STATE_LIMITS, type Schema } from "@irtio/protocol";
 import type { HostFrame, ParentFrame, RoomAddress } from "./frames.js";
-import { CLIENT_PROTOCOL, ROOM_HOST_VERSION } from "./frames.js";
-import { type RoomOutput, roomOutput } from "./output.js";
-import type { ProfileSummary } from "./profile.js";
-import { type RoomDefinition, RoomRuntime, type RoomStart, WOKEN_WAIT } from "./room.js";
+import { CLIENT_PROTOCOL, NETWORK_VERSION, REFUSED_VERSION, ROOM_HOST_VERSION } from "./frames.js";
+import { type RoomOutput, roomOutput, routeRandom, runningHook, runningRoom } from "./output.js";
+import type { KeptProfile, ProfileSummary } from "./profile.js";
+import { LEAVE_DEADLINE, type PreviousRoom, type RoomDefinition, RoomRuntime, type RoomStart, RoomStopError, WOKEN_WAIT } from "./room.js";
+import { MAX_ROOM_STATE } from "./store.js";
 
 /** Time and timers, so tests can drive the room host's scheduler. */
 export interface Clock {
@@ -13,9 +14,18 @@ export interface Clock {
   wall(): number;
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(timer: unknown): void;
+  /**
+   * Whether the clock moves by itself. A test's clock moves only when the test moves it, so a
+   * room host on one flushes a room without ticks as soon as its code yields, never holding a
+   * flush for FLUSH_WINDOW to pass.
+   */
+  readonly moves?: boolean;
+  /** Room code's `Math.random`, for a room host in a test; the platform's own when left out. */
+  readonly random?: () => number;
 }
 
 export const systemClock: Clock = {
+  moves: true,
   now: () => performance.now(),
   wall: () => Date.now(),
   setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -40,9 +50,16 @@ export const STATS_INTERVAL = 1000;
 export interface HostStats {
   /** Milliseconds the frame covers. */
   window: number;
-  rooms: { project: string; id: string; generation: number; tickRate?: number; profile: ProfileSummary }[];
+  /**
+   * `cpu` is the room's share of the room host's CPU time over the window, in milliseconds,
+   * split by the time each room's code took. Under a CPU quota that time stretches past the
+   * CPU it used, so CPU, not time, says how much of its reservation a room needs.
+   */
+  rooms: { project: string; id: string; generation: number; tickRate?: number; profile: ProfileSummary; cpu?: number }[];
   /** The room host's heap in bytes, shared by all its rooms, when its runtime can say. */
   heap?: HeapUse;
+  /** The room host process's CPU time over the window in milliseconds, all its threads. */
+  cpu?: number;
 }
 
 export interface HeapUse {
@@ -52,8 +69,21 @@ export interface HeapUse {
 
 const GOLDEN = 0.6180339887498949;
 
+/**
+ * The least time between two flushes of a room without ticks. A change after a quiet spell goes
+ * out as soon as its code yields; under a stream of writes, each update gathers this long's.
+ */
+export const FLUSH_WINDOW = 16;
+
 /** How long a data call waits for its `query-reply`; the parent answers within 6 seconds. */
 export const QUERY_TIMEOUT = 7000;
+
+/**
+ * How long a room host gives a hibernation, from `hibernate-room` to `room-hibernated`, before it
+ * stops the room instead: under the parent's 10 seconds, past which it treats the whole room host
+ * as gone.
+ */
+export const HIBERNATE_BUDGET = 8000;
 
 interface PendingQuery {
   resolve(result: unknown): void;
@@ -84,6 +114,18 @@ function parseHandoff(json: string | null | undefined): Handoff | null {
   }
 }
 
+/** A start-room's previous, which the parent took from the room record; one it can't read is none. */
+function parsePrevious(json: string | null | undefined): PreviousRoom | null {
+  if (!json) return null;
+  try {
+    const p = JSON.parse(json) as PreviousRoom;
+    if (typeof p?.deletedAt !== "number" || typeof p?.reason !== "string") return null;
+    return { deletedAt: p.deletedAt, reason: p.reason };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Whether an `open`'s schema hash is the room's. A version 10 parent, which a rollback of the
  * platform brings back, passes on only the low 32 bits.
@@ -92,10 +134,15 @@ function sameSchema(f: { schemaHash: bigint; v10?: boolean }, hash: bigint): boo
   return f.v10 ? f.schemaHash === BigInt.asUintN(32, hash) : f.schemaHash === hash;
 }
 
-/** The close reason for a client whose schema hash isn't the room's, naming both. */
-export function schemaMismatch(client: bigint, room: bigint): string {
+/**
+ * The close reason for a client whose schema hash isn't that of `room`, the room build's schema:
+ * both hashes, and the SDK version that made the room's schema, which is the one the build
+ * bundles rather than this room host's.
+ */
+export function schemaMismatch(client: bigint, room: Pick<Schema, "hash" | "sdk">): string {
   const hex = (n: bigint) => n.toString(16).padStart(16, "0");
-  return `hash ${hex(client)} vs ${hex(room)}`;
+  // Schemas name their SDK from the release after 5.5.1.
+  return `hash ${hex(client)} vs ${hex(room.hash)}; the room build's SDK is ${room.sdk ?? "5.5.1 or earlier"}`;
 }
 
 /**
@@ -104,12 +151,17 @@ export function schemaMismatch(client: bigint, room: bigint): string {
  */
 export type RoomTypes = Record<string, RoomDefinition<any, any, any, any> | (() => Promise<RoomDefinition<any, any, any, any>>)>;
 
-/** A running room's place in the scheduler: its next tick, Infinity without ticks, and its next housekeeping. */
+/**
+ * A running room's place in the scheduler: its next tick, or without ticks its next held-back
+ * flush, Infinity when none is due; and its next housekeeping.
+ */
 interface Slot {
   room: RoomRuntime;
   next: number;
   interval: number;
   wake: number;
+  /** When a room without ticks last flushed. */
+  flushedAt: number;
 }
 
 function key(project: string, id: string): string {
@@ -124,6 +176,7 @@ export class RoomHost {
   private readonly rooms = new Map<string, RoomRuntime>();
   private readonly outputs = new Map<RoomRuntime, RoomOutput>();
   private readonly slots = new Map<RoomRuntime, Slot>();
+  private readonly flushWindow: number;
   /** Server API calls each room hasn't answered yet, by request, each settled once answered. */
   private readonly calls = new Map<RoomRuntime, Map<number, Promise<void>>>();
   /** Data calls each room is waiting on, by request. */
@@ -135,7 +188,10 @@ export class RoomHost {
   private timerAt = Infinity;
   private phases = 0;
   private closed = false;
+  /** The socket version the parent speaks, from its `parent-hello`. */
+  private parentVersion = 0;
   private statsFrom: number;
+  private cpuFrom: number;
   private readonly types: Map<string, RoomDefinition<any, any, any, any> | Promise<RoomDefinition<any, any, any, any>> | (() => Promise<RoomDefinition<any, any, any, any>>)>;
   /**
    * Rooms whose type's entry is loading, by room, with the generation that asked and whether the
@@ -158,11 +214,24 @@ export class RoomHost {
     /** The room code's `env`. */
     private readonly env: Readonly<Record<string, string | undefined>> = projectEnv(globalThis.process?.env ?? {}),
     private readonly heap?: () => HeapUse,
+    /** How room code's files reach the data bucket: `fetch`, or a local bucket standing in. */
+    private readonly bucket: BucketFetch = (url, init) => globalThis.fetch(url, init as RequestInit),
+    /** The process's CPU time so far in milliseconds, when its runtime can say. */
+    private readonly cpu?: () => number,
   ) {
     this.types = new Map(Object.entries(types));
+    if (clock.random) routeRandom();
     this.statsFrom = clock.now();
+    this.flushWindow = clock.moves ? FLUSH_WINDOW : 0;
+    this.cpuFrom = cpu?.() ?? 0;
     out({ type: "room-host-hello", version: ROOM_HOST_VERSION, build, clientProtocol: CLIENT_PROTOCOL });
   }
+
+  /** Gives each room started the profile its parent keeps through its hibernations, as `irt dev` does. */
+  keptProfile: ((project: string, id: string) => KeptProfile) | undefined;
+
+  /** The collection the project's data settings flag with `views`, which rooms' views are written to. */
+  views: string | undefined;
 
   /** The running room with this address, for inspection in tests. */
   room(project: string, id: string): RoomRuntime | undefined {
@@ -181,12 +250,16 @@ export class RoomHost {
    * don't carry the context of the room that happened to make them.
    */
   private enter<T>(rt: RoomRuntime, fn: () => T): T {
-    return roomOutput.run(this.outputs.get(rt)!, fn);
+    const output = this.outputs.get(rt)!;
+    return roomOutput.run(output, () => runningRoom(output, fn));
   }
 
   handle(f: ParentFrame): void {
     if (this.closed) return;
-    if (f.type === "parent-hello") return;
+    if (f.type === "parent-hello") {
+      this.parentVersion = f.version;
+      return;
+    }
     if (f.type === "start-room") {
       const opts: RoomStart = {
         joinCode: f.joinCode,
@@ -196,10 +269,12 @@ export class RoomHost {
         maxPlayers: f.maxPlayers ?? null,
         from: parseHandoff(f.handoff),
         reason: f.reason ?? "connect",
+        previous: parsePrevious(f.previous),
+        maxRoomState: f.size ? ROOM_STATE_LIMITS[f.size] : MAX_ROOM_STATE,
       };
       const type = f.roomType ?? DEFAULT_ROOM_TYPE;
-      const output = { room: f.room.id, type };
-      roomOutput.run(output, () => this.startOfType(output, f.room, f.base, f.log, opts));
+      const output: RoomOutput = { room: f.room.id, type, ...(this.clock.random && { random: this.clock.random }) };
+      roomOutput.run(output, () => runningRoom(output, () => this.startOfType(output, f.room, f.base, f.log, opts)));
       return;
     }
     const loading = this.loading.get(key(f.room.project, f.room.id));
@@ -239,13 +314,13 @@ export class RoomHost {
         // The router only knows the live build's schema hashes, so a room still on an older build
         // is the one to refuse a client built for another.
         if (!sameSchema(f, rt.schema.hash)) {
-          const reason = schemaMismatch(f.schemaHash, rt.schema.hash);
+          const reason = schemaMismatch(f.schemaHash, rt.schema);
           this.out({ type: "kick", room: rt.address, connection: f.connection, code: CloseCode.SchemaMismatch, reason });
           break;
         }
         const meta = parseMeta(f.meta);
         // Another router's held connection, after the wake, still resumes in the grace.
-        if (!(f.slept && rt.restore(f.connection, f.player, meta, f.client))) rt.open(f.connection, f.player, meta, f.client);
+        if (!(f.slept && rt.restore(f.connection, f.player, meta, f.client, f.network))) rt.open(f.connection, f.player, meta, f.client, f.handoff, f.network);
         break;
       }
       case "data":
@@ -375,20 +450,24 @@ export class RoomHost {
       },
       now: () => this.clock.now(),
       wall: () => this.clock.wall(),
-      failed: (r, reason) => this.failed(r, reason),
+      failed: (r, reason, runtime, hook) => this.failed(r, reason, runtime, hook),
       query: (op): Promise<unknown> => this.query(rt, op),
+      files: bucketFiles((op) => this.query(rt, op), this.bucket),
       handoff: (json) => this.handoff(rt, json),
       trace: this.trace,
       build: this.build,
       flushSoon: () => this.flushSoon(rt),
       wake: (at) => this.wake(rt, at),
       env: this.env,
+      views: this.views,
+      running: runningHook,
     });
+    if (this.keptProfile) rt.profile.kept = this.keptProfile(room.project, room.id);
     this.rooms.set(key(room.project, room.id), rt);
     this.outputs.set(rt, output);
     if (!(await rt.start(base, log))) return;
     if (this.rooms.get(key(room.project, room.id)) !== rt) return;
-    if (rt.alarm !== undefined) this.send({ type: "alarm", room, at: rt.alarm });
+    if (rt.nextAlarm !== undefined) this.send({ type: "alarm", room, at: rt.nextAlarm });
     // A room waking from sleep doesn't tick or send state until its connections are back.
     if (rt.awaitingWoken) {
       const timer = this.clock.setTimeout(() => void this.woke(rt), WOKEN_WAIT);
@@ -405,20 +484,36 @@ export class RoomHost {
     if (rt.ticks) {
       const interval = 1000 / rt.tickRate;
       const phase = ((++this.phases * GOLDEN) % 1) * interval;
-      this.slots.set(rt, { room: rt, next: now + phase, interval, wake: rt.wakeAt });
+      this.slots.set(rt, { room: rt, next: now + phase, interval, wake: rt.wakeAt, flushedAt: -Infinity });
     } else {
-      this.slots.set(rt, { room: rt, next: Infinity, interval: 0, wake: rt.wakeAt });
+      this.slots.set(rt, { room: rt, next: Infinity, interval: 0, wake: rt.wakeAt, flushedAt: -Infinity });
     }
     this.schedule();
     // Changes made while it waited to run, such as a slept room's before its connections came back.
     if (rt.flushPending) this.flushSoon(rt);
   }
 
-  /** Runs a room without ticks' flush once the task that changed something is done. */
+  /**
+   * Runs a room without ticks' flush once the task that changed something is done, or, within
+   * FLUSH_WINDOW of its last one, when the window ends.
+   */
   private flushSoon(rt: RoomRuntime): void {
-    queueMicrotask(() => {
-      if (this.slots.has(rt)) this.enter(rt, () => rt.flushNow());
-    });
+    const slot = this.slots.get(rt);
+    if (!slot) return;
+    const at = slot.flushedAt + this.flushWindow;
+    if (this.clock.now() >= at) {
+      queueMicrotask(() => this.flush(slot));
+      return;
+    }
+    slot.next = at;
+    if (at < this.timerAt) this.arm(at);
+  }
+
+  private flush(slot: Slot): void {
+    if (this.slots.get(slot.room) !== slot) return;
+    slot.next = Infinity;
+    const at = this.clock.now();
+    if (this.enter(slot.room, () => slot.room.flushNow())) slot.flushedAt = at;
   }
 
   /** A room has housekeeping due sooner than it said. */
@@ -454,6 +549,8 @@ export class RoomHost {
   }
 
   private send(f: HostFrame): void {
+    // A parent before it would take the frame for a protocol error and restart the room host.
+    if (f.type === "network-ban" && this.parentVersion < NETWORK_VERSION) return;
     this.out(f);
   }
 
@@ -517,11 +614,25 @@ export class RoomHost {
    */
   private async hibernate(rt: RoomRuntime, sleep = false): Promise<void> {
     if (!this.slots.has(rt)) return;
+    const by = this.clock.now() + HIBERNATE_BUDGET;
+    // A flush held for the window would never run once the room leaves the scheduler, and the
+    // call replies it holds would keep a sleep waiting.
+    const slot = this.slots.get(rt)!;
+    if (!rt.ticks) this.flush(slot);
+    if (rt.stopped) return;
     this.unschedule(rt);
     // A fetch that asked for this hibernation, or is still running, answers before the room
     // saves, so its reply reaches the parent and its writes are in the room state.
-    await Promise.all(this.calls.get(rt)?.values() ?? []);
-    if (sleep) await rt.settled();
+    const answered = await this.within(
+      Promise.all([...(this.calls.get(rt)?.values() ?? []), ...(sleep ? [rt.settled()] : [])]).then(() => true),
+      by - this.clock.now(),
+    );
+    if (!answered) return this.overran(rt, "the calls it was answering");
+    if (rt.stopped || this.rooms.get(key(rt.project, rt.id)) !== rt) return;
+    // Leave hooks and the data calls the room started, awaited or not, get up to LEAVE_DEADLINE
+    // to finish, so what they save isn't abandoned when the room leaves.
+    // A sleep was already put off for work up to LEAVE_DEADLINE old, so it waits only on newer work.
+    await this.within(sleep ? rt.quiet(this.clock.now() - LEAVE_DEADLINE) : rt.closeAll(), Math.min(LEAVE_DEADLINE, by - this.clock.now()));
     if (rt.stopped || this.rooms.get(key(rt.project, rt.id)) !== rt) return;
     if (sleep) {
       try {
@@ -531,8 +642,11 @@ export class RoomHost {
         rt.fail(e);
         return;
       }
-    } else rt.closeAll();
-    if (!(await rt.run(rt.def.onHibernate, rt.context))) return;
+    }
+    const ran = await this.within(Promise.resolve(rt.runHook("onHibernate", rt.def.onHibernate, rt.context)), by - this.clock.now());
+    if (ran === undefined) return this.overran(rt, "onHibernate");
+    if (!ran) return;
+    rt.lastView();
     rt.stopRecording();
     let base: Uint8Array;
     try {
@@ -545,12 +659,31 @@ export class RoomHost {
     this.remove(rt);
   }
 
-  private failed(rt: RoomRuntime, reason: string): void {
-    console.error(JSON.stringify({ level: "error", project: rt.project, room: rt.id, tick: rt.tick, msg: "room stopped", reason }));
+  private overran(rt: RoomRuntime, what: string): void {
+    rt.fail(new RoomStopError(`the room hadn't hibernated ${HIBERNATE_BUDGET / 1000} s after it began, waiting on ${what}`));
+  }
+
+  /** Resolves with what `work` resolves with, or undefined once `ms` have passed. */
+  private async within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+    let timer: unknown;
+    const late = new Promise<undefined>((resolve) => {
+      timer = this.clock.setTimeout(() => resolve(undefined), Math.max(0, ms));
+    });
+    try {
+      return await Promise.race([work, late]);
+    } finally {
+      this.clock.clearTimeout(timer);
+    }
+  }
+
+  private failed(rt: RoomRuntime, reason: string, runtime: boolean, hook?: string): void {
+    const refusal = rt.refusal;
+    if (refusal === undefined) console.error(JSON.stringify({ level: "error", project: rt.project, room: rt.id, tick: rt.tick, msg: "room stopped", hook, reason }));
     this.unschedule(rt);
     if (this.rooms.get(key(rt.project, rt.id)) === rt) {
       this.abandonCalls(rt, "the room stopped before answering");
-      this.out({ type: "room-stopped", room: rt.address, reason });
+      if (refusal === undefined) this.out({ type: "room-stopped", room: rt.address, reason, ...(runtime && { runtime }) });
+      else this.out({ type: this.parentVersion >= REFUSED_VERSION ? "room-refused" : "room-stopped", room: rt.address, reason: refusal });
       this.remove(rt);
     }
   }
@@ -597,15 +730,25 @@ export class RoomHost {
     this.timer = undefined;
     this.timerAt = Infinity;
     for (const s of [...this.slots.values()].sort((a, b) => Math.min(a.next, a.wake) - Math.min(b.next, b.wake))) {
-      if (s.wake <= now && this.slots.has(s.room)) {
-        this.enter(s.room, () => s.room.housekeep());
-        s.wake = s.room.wakeAt;
-      }
-      let steps = 0;
-      while (s.next <= now && steps < MAX_CATCH_UP && this.slots.has(s.room)) {
-        this.enter(s.room, () => s.room.step());
-        s.next += s.interval;
-        steps++;
+      // A throw that a step's own guards miss stops that room, not every room of the room host.
+      try {
+        if (s.wake <= now && this.slots.has(s.room)) {
+          this.enter(s.room, () => s.room.housekeep());
+          s.wake = s.room.wakeAt;
+        }
+        if (!s.room.ticks) {
+          if (s.next <= now) this.flush(s);
+          continue;
+        }
+        let steps = 0;
+        while (s.next <= now && steps < MAX_CATCH_UP && this.slots.has(s.room)) {
+          this.enter(s.room, () => s.room.step());
+          s.next += s.interval;
+          steps++;
+        }
+      } catch (e) {
+        s.room.fail(e);
+        continue;
       }
       if (s.next <= now) s.next = now + s.interval;
     }
@@ -616,11 +759,24 @@ export class RoomHost {
   private sendStats(now: number): void {
     const stats: HostStats = { window: Math.round(now - this.statsFrom), rooms: [], ...(this.heap && { heap: this.heap() }) };
     this.statsFrom = now;
-    for (const rt of this.slots.keys()) {
+    const own: number[] = [];
+    const runtimes = [...this.slots.keys()];
+    for (const rt of runtimes) {
       const profile = rt.profile.take();
-      rt.lastProfile = { window: stats.window, profile };
       stats.rooms.push({ project: rt.project, id: rt.id, generation: rt.address.generation, ...(rt.ticks && { tickRate: rt.tickRate }), profile });
+      own.push(Object.values(profile).reduce((n, p) => n + p.self, 0));
     }
+    if (this.cpu) {
+      const cpu = this.cpu();
+      stats.cpu = Math.round(cpu - this.cpuFrom);
+      this.cpuFrom = cpu;
+      const total = own.reduce((a, b) => a + b, 0);
+      stats.rooms.forEach((r, i) => (r.cpu = total > 0 ? Math.round((stats.cpu! * own[i]!) / total) : 0));
+    }
+    runtimes.forEach((rt, i) => {
+      const { tickRate, profile, cpu } = stats.rooms[i]!;
+      rt.lastProfile = { window: stats.window, ...(tickRate !== undefined && { tickRate }), ...(cpu !== undefined && { cpu }), profile };
+    });
     this.out({ type: "stats", json: JSON.stringify(stats) });
   }
 

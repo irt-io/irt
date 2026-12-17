@@ -1,6 +1,6 @@
 ---
 title: State sync and interest
-description: Declare entities, sync them as binary deltas, look them up by ID, and send each connection only what it should see.
+description: Declare entities, sync them as binary deltas, look them up by ID, and send each connection only the entities and fields it should see.
 section: Room API
 order: 3
 ---
@@ -56,14 +56,21 @@ schema hash covers it the same way for every room.
 | `bool` | `true` or `false` | 1 byte |
 | `u8`, `u16`, `u32` | unsigned integers | 1, 2, 4 bytes |
 | `i8`, `i16`, `i32` | signed integers | 1, 2, 4 bytes |
-| `f32` | numbers, rounded with `Math.fround()` | 4 bytes |
-| `f64` | numbers | 8 bytes |
+| `f32` | finite numbers, rounded with `Math.fround()` | 4 bytes |
+| `f64` | finite numbers | 8 bytes |
 | `angle` | an angle in radians, as an `f32`, which `interpolate()` turns the short way round | 4 bytes |
 | `quat` | a rotation, read as a frozen `{ x, y, z, w }` and kept at length 1; a write takes any object with those numbers, such as a `THREE.Quaternion` | 16 bytes |
 | `string` | UTF-8 text | at most 16 KB |
 | `string(max)` | a `string` of at most `max` characters, counted as `value.length` counts them | at most 16 KB |
 | `bytes` | `Uint8Array` | at most 48 KB |
 | `json` | anything JSON can encode, replaced whole when set | at most 16 KB serialized |
+
+An `f32` or `angle` field is rounded when it's set, in room code as on
+clients, so it reads back as the nearest 32-bit float: after
+`tank.power = 0.1`, `tank.power` is `0.10000000149011612`, and
+`tank.power === 0.1` is `false`. Compare it with a number rounded the
+same way, such as `tank.power >= Math.fround(target)`, or declare the
+field `f64` if code compares it exactly with other numbers.
 
 A `json` field declared as `"json"` reads as `unknown`. Declare it with
 `json<T>(initial)` to give it a type and the value every new record
@@ -108,6 +115,17 @@ export function addPoint(state: { scores: Record<string, number> }, player: stri
   with its initial value.
 - The type isn't checked when the field is set.
 
+Each change to a `json` field sends its whole value to every connection
+that sees the entity, however little of it changed, and setting a value
+over 16 KB serialized throws a `RangeError`. So don't keep a list that
+grows an item at a time, such as a game log, a chat history or a game's
+moves, in one `json` field: each item sends every item before it again,
+and the field stops taking items at 16 KB. Make each item an entity of
+its own, which a connection is sent once, when it first sees it. Each
+item counts toward the 16,384 entities a connection sees, and a full
+update, as after a reconnect, sends every item again, so delete old
+items from a list that would otherwise grow without end.
+
 `string(max)` declares a string with a bound, such as a player's chosen
 name:
 
@@ -120,10 +138,10 @@ export const schema = defineSchema({ entities: [Player] });
 ```
 
 It counts characters as `value.length` and `<input maxlength="16">` do,
-so an emoji outside the Basic Multilingual Plane counts as 2. Setting a
-longer value throws a `RangeError` naming the field, on the room and on
-the owner's client alike, and the 16 KB of UTF-8 every string has still
-applies. The bound is part of the schema hash, and native rooms check it.
+so an emoji outside the Basic Multilingual Plane counts as 2. The room
+refuses and logs a longer value, like any value its field can't hold,
+and on the owner's client setting one throws a `RangeError` naming the
+field. The 16 KB of UTF-8 every string has still applies. The bound is part of the schema hash.
 
 An entity with every field encoded must fit in 61,376 bytes (60 KB minus
 64), so it can enter a view within one state update part. A write that
@@ -202,6 +220,9 @@ How writes are tracked:
   the old, shorter one; on the client every change is a new array.
 - Writes to `f32` fields go through `Math.fround()` in the room and on the
   client, so both hold the same number.
+- A write of a value the field can't hold, such as `1.5` to a `u8` or
+  `NaN` to an `f32`, is refused and logged with the line that wrote it,
+  and the field keeps its value. The room keeps running.
 - Writing a deleted entity throws.
 
 ## Where player data lives
@@ -242,7 +263,9 @@ hibernates, whatever the reason, and neither when a room host crashes.
   It's created empty at a player's first join, comes back when they
   rejoin, and is dropped once the player has been away for the room's
   `privateRetention` of wall-clock time, hibernated time included: 24
-  hours by default, so it can expire before the room does. Set
+  hours by default, so it can expire before the room does. A player
+  connected when the room [slept](/docs/room/guides/hibernation#sleeping-rooms)
+  counts as connected while it sleeps. Set
   `privateRetention` in `defineRoom()`, in milliseconds or `"forever"`,
   when players come back over days; see
   [Room state and the managed store](/docs/room/guides/room-state#whats-saved). Keep a player's own data
@@ -396,7 +419,7 @@ export default defineRoom({
 
 - The key is one of the kind's `string` fields, named by `key` in
   `entity()`. It's synced like any field and isn't in the schema hash.
-  It can't be `writable` or `ownerOnly`, and the shared state, private
+  It can't be `writable` or `restricted`, and the shared state, private
   state and input kinds can't have one.
 - `room.entities.get(kind, key)` finds the live entity with that key. On
   the client, `room.entities.get(kind, key)` finds it while it's in the
@@ -408,15 +431,14 @@ export default defineRoom({
   a room host crash. Room state with two live entities of a kind with one
   key, or one with an empty key, stops the room on wake; a migration
   that adds a key to a kind fills it in for the entities already there.
-- A native room ignores keys, so two of its entities can share one. A
-  client then finds the one that entered its view last, and none once
-  that one leaves.
 
-An entity's ID is assigned from 2 by default. Pass `{ id }` to choose
+An entity's ID is assigned from 2 by default; ID 0 is the shared
+state, which a stepper reads as `world.get(SHARED_ID)`, and ID 1 the
+private state. Pass `{ id }` to choose
 it, so the room and its clients can compute it: a chunk's ID from its
 chunk coordinates, a tile's from its row and column. Then a stepper, a
 hook or a client finds static data with `world.get(id)` instead of
-searching. A stepper's world looks entities up by ID only.
+searching. A stepper's world looks entities up by ID only. An explicit ID is at most `MAX_ENTITY_ID`, `0xFFEF_FFFF`; the IDs above it are kept for clients' [predicted spawns](/docs/client/guides/prediction#predicted-spawns).
 
 ```ts
 // voxel-room.ts
@@ -507,7 +529,10 @@ these functions:
 
 ```ts nocheck
 interface Interest<R = Room> {
-  keysOf(entity: RoomEntity, context: HookContext<R>): Iterable<InterestKey>;
+  // One function, or one for each entity kind by kind name
+  keysOf:
+    | ((entity: RoomEntity, context: HookContext<R>) => Iterable<InterestKey>)
+    | { [kind: string]: (entity: RoomEntity<Kind>, context: HookContext<R>) => Iterable<InterestKey> };
   subscriptionsOf(connection: Connection, context: HookContext<R>): Iterable<InterestKey>;
   sees?(connection: Connection, entity: RoomEntity, context: HookContext<R>): boolean;
   limit?: { max: number; priority(connection: Connection, entity: RoomEntity, context: HookContext<R>): number };
@@ -524,6 +549,13 @@ further: it runs each tick for every connection and entity that share a
 key, and the connection sees the entity only when it returns `true`.
 `limit` applies last.
 
+`keysOf` is one function for every entity, or an object with a function
+for each entity kind, by its name. Each function gets entities of its
+kind, with their fields typed, so `{ unit: (unit) => [unit.team] }`
+needs no cast. An entity of a kind the object leaves out has no keys, so
+only its owner's connections see it. `defineRoom()` throws for a name
+that isn't one of the schema's entity kinds.
+
 ### Grids
 
 `grid()` makes the keys from positions, so entities near a connection
@@ -539,12 +571,17 @@ function grid(opts: {
   kinds?: Kind[];
 } & ({ range: number } | { radius: number })): InterestPart;
 
-type InterestPart = Pick<Interest, "keysOf" | "subscriptionsOf" | "sees">;
+type InterestPart = Pick<Interest, "subscriptionsOf" | "sees"> & {
+  keysOf(entity: RoomEntity, context: HookContext): Iterable<InterestKey>;
+};
 ```
 
 - An entity's key is the cell at `position(entity)`; by default its `x`,
   `y` and `z` fields. `dims` picks the axes: `"xz"` for a 3D world split
   on the ground plane.
+- `position` and `around` return `[x, y, z]` whatever `dims` is, and the
+  grid reads only the axes `dims` names. With `"xz"` it reads elements 0
+  and 2, so return `[x, 0, z]` or the real height.
 - When `around` returns an entity, the grid places it with `position`
   too. A `position` written for chunk fields gives a player no position,
   and its connection then subscribes only to `EVERYWHERE`; have `around`
@@ -580,11 +617,12 @@ Give the grid either a `range` or a `radius`:
   undefined. Use it when cells, such as voxel chunks, are what matters.
 
 What it costs: each tick the room works out every connection's view,
-which takes time in proportion to the entities in the cells it
-subscribes to, and a `range` grid adds a distance check for each of
-them. So the work grows with connections × entities in view: smaller
-cells fit a `range` circle more closely but give more cells to walk, so
-measure both. The tick
+which takes time in proportion to its candidates, the entities in the
+cells it subscribes to, and a `range` grid adds a distance check for
+each of them. So the work grows with connections × candidates: smaller
+cells fit a `range` circle more closely but give more cells to walk.
+Cells of a quarter to a half of `range` cost about the same; measure
+before going further. The tick
 profile in the [inspector](/docs/tools/dev-tools) shows this as `interest`,
 part of `flush()`.
 
@@ -697,22 +735,67 @@ to every entity, so it must let through what other keys show:
 ### Custom keys
 
 Interest isn't tied to coordinates. Teams, zones and levels are keys too. Here each connection sees its own
-team's units:
+team's units, and every flag on the map. `keysOf` has a function for
+each kind, so `unit.team` and `flag.color` are typed:
 
 ```ts
 // team-room.ts
 import { defineRoom, defineSchema, entity } from "@irtio/room";
 
 const Unit = entity("unit", { team: "string", level: "u8" });
+const Flag = entity("flag", { color: "string" });
 
 export default defineRoom({
-  schema: defineSchema({ entities: [Unit] }),
+  schema: defineSchema({ entities: [Unit, Flag] }),
   interest: {
-    keysOf: (e) => [`team:${e.team as string}`, `level:${e.level as number}`],
-    subscriptionsOf: (conn) => [`team:${(conn.meta as { team: string }).team}`],
+    keysOf: {
+      unit: (unit) => [`team:${unit.team}`, `level:${unit.level}`],
+      flag: (flag) => ["flags", `flag:${flag.color}`],
+    },
+    subscriptionsOf: (conn) => [`team:${(conn.meta as { team: string }).team}`, "flags"],
   },
 });
 ```
+
+### Messages at an entity
+
+A one-shot event, such as a gunshot or a spark, suits a message better
+than a field. With interest, send it only to the connections that see
+where it happens: `room.broadcast(message, { seeing: entity })` sends it
+to the connections whose last state update showed them `entity`, and
+[`room.sees(connection, entity)`](/docs/room/room/sees) asks the same
+for one connection. Both read the views the room kept from that update,
+so they run none of the interest's functions and cost nothing in a room
+that doesn't call them.
+
+```ts
+// shots-room.ts
+import { defineRoom, defineSchema, entity, grid, type RoomEntity } from "@irtio/room";
+
+const Soldier = entity("soldier", { x: "f32", y: "f32" });
+
+export default defineRoom({
+  tickRate: 30,
+  schema: defineSchema({ entities: [Soldier] }),
+  interest: grid({ cellSize: 100, range: 400, dims: "xy", around: (conn) => conn.data.soldier }),
+  onJoin(conn, { room }) {
+    conn.data.soldier = room.entities.create(Soldier);
+  },
+  onMessage(message, { room, connection }) {
+    if (message !== "fire") return;
+    const soldier = connection.data.soldier as RoomEntity<typeof Soldier>;
+    // The shooter plays its own shot when it fires, so it's left out
+    room.broadcast({ sound: "shot", at: soldier.id }, { seeing: soldier, except: connection });
+  },
+});
+```
+
+Who sees an entity is what the last state update sent, not what the
+next one will: an entity created since then is seen by no one, and one
+deleted since is still seen by those it was shown to, so a message about
+its end reaches them before the update that removes it. Without
+`interest`, every connection sees every entity that isn't hidden, from
+its first state update on.
 
 ### Limits and hysteresis
 
@@ -726,7 +809,104 @@ leave every tick.
 | Cap | Value | Over it |
 |---|---|---|
 | Interest keys a connection subscribes to | 4096 | an error in the room's log; the extra keys are left out |
-| Entities a connection sees | 16,384 | an error in the room's log; the extra entities are left out |
+| Entities a connection sees, presence entries included | 16,384 | an error in the room's log; the newest entities are left out, keeping a player's own first |
+
+## Restricted fields
+
+Interest decides which entities a connection sees at all. **Restricted
+fields** decide, for an entity a connection sees, whether it gets some of
+its fields: an enemy unit's health, the next pieces in an opponent's
+well, a card's face. A kind lists them in `restricted`, and a connection
+gets them when it has **access** to the entity: its player owns the
+entity, or it shares an **audience key** with it. Every other connection
+holds their defaults and gets no changes to them.
+
+### Giving out audience keys
+
+`audiences` on the room definition gives entities and connections their
+audience keys, as `interest` gives interest keys:
+
+```ts nocheck
+interface Audiences<R = Room> {
+  // One function, or one for each entity kind by kind name, as interest's
+  keysOf:
+    | ((entity: RoomEntity, context: HookContext<R>) => Iterable<AudienceKey>)
+    | { [kind: string]: (entity: RoomEntity<Kind>, context: HookContext<R>) => Iterable<AudienceKey> };
+  subscriptionsOf(connection: Connection, context: HookContext<R>): Iterable<AudienceKey>;
+}
+```
+
+The room calls `keysOf` when an entity of a kind with restricted fields
+is created, restored, changed or given to another owner, and
+`subscriptionsOf` for every connection each tick. Keys are strings or
+numbers, and a room can use the same ones as its interest, such as a
+team's. Without `audiences`, only an owner's connections get an
+entity's restricted fields. A room whose schema has no restricted
+fields never calls it.
+
+Here teammates and spectators get a unit's health, ammo and plan, and
+enemies see the unit move but hold `0`, `0` and `""`:
+
+```ts
+// skirmish.ts
+import { defineRoom, defineSchema, entity } from "@irtio/room";
+
+const Unit = entity(
+  "unit",
+  { team: "u8", x: "f32", y: "f32", hp: "u8", ammo: "u8", plan: "string" },
+  { restricted: ["hp", "ammo", "plan"] },
+);
+const teamOf = (meta: unknown) => (meta as { team?: number } | null)?.team;
+
+export default defineRoom({
+  schema: defineSchema({ entities: [Unit] }),
+  audiences: {
+    keysOf: {
+      unit: (unit) => [`team:${unit.team}`, "spectators"],
+    },
+    subscriptionsOf: (connection) => {
+      const team = teamOf(connection.meta);
+      return team === undefined ? ["spectators"] : [`team:${team}`];
+    },
+  },
+  onJoin(connection, { room }) {
+    const team = teamOf(connection.meta);
+    if (team !== undefined) room.entities.create(Unit, { team, hp: 100, ammo: 30 }, { owner: connection.player });
+  },
+});
+```
+
+An entity has one audience: a connection gets all of its restricted
+fields or none of them. A kind that needs two, such as a player's
+private aim beside its team-visible health, is two kinds.
+
+### Gaining and losing access
+
+Access changes when a connection's keys change, when an entity's keys
+change, or when an entity gets another owner:
+
+- A connection that gains access gets the restricted fields in the same
+  state update.
+- A connection that loses access is sent their defaults. A previous
+  owner is sent the change of owner first, so its client holds the
+  defaults even of writable fields.
+- A connection that resumes after a reconnect gets every entity of a
+  kind with restricted fields again, with the values its access gives
+  it then.
+
+A key that depends on something other than the entity, such as a team
+table in `room.data`, takes effect when the entity next changes, as an
+interest key does.
+
+A client can't tell a restricted field at its default from one it has no
+access to. Decide what to show from a field every connection gets, such
+as the unit's `team` against the player's, not from the restricted
+values.
+
+Room code, hooks and the room's stepper read every field. A client's
+[prediction](/docs/client/guides/prediction) reads what the client holds,
+so a stepper that reads another entity's restricted fields predicts with
+the defaults on a client without access.
 
 ## On the client
 
@@ -738,7 +918,7 @@ interpolates players:
 import { connect } from "@irtio/client";
 import { Chunk, Player, schema } from "./schema.js";
 
-const room = await connect("forest-7", { schema });
+const room = await connect("https://rooms.irt.io/my-game/forest-7", { schema });
 
 room.entities.onEnter(Chunk, (chunk) => console.log("mesh chunk", chunk.cx, chunk.blocks.length));
 room.entities.onChange(Chunk, (chunk, changed) => {
@@ -789,10 +969,16 @@ for (const p of room.entities.all(Player)) console.log(p.owner, players.get(p));
 
 ## Common mistakes
 
+- **Duplicating an entity to show some of its fields to fewer
+  connections.** Mark those fields `restricted` and give the
+  connections that should get them an audience key; see
+  [Restricted fields](#restricted-fields).
+
 - **Expecting `room.state` changes to be seen at once.** Changes go out
   at the end of the tick, or in a room without ticks once the handler
-  yields. Messages sent with `room.send()` in the same handler arrive
-  before the state update.
+  yields. Reliable messages sent with `room.send()` or
+  `room.broadcast()` in the same tick or handler arrive before the
+  state update.
 - **Mutating a `json` field in place.** Set the field again after
   changing the value, or the change isn't sent.
 - **Keeping a score on an entity `onLeave()` deletes.** It's gone when the
@@ -815,6 +1001,13 @@ for (const p of room.entities.all(Player)) console.log(p.owner, players.get(p));
 - **A `position` for chunks with an `around` that returns the player.**
   The grid places that entity with `position` too; return a point
   instead.
+- **Reading `all(kind)` as an array.** It returns an iterator, so
+  `room.entities.all(Car).length` is `undefined` and arithmetic with it
+  gives `NaN`, with no error at run time. Spread it,
+  `[...room.entities.all(Car)]`, to count, sort or index the entities,
+  or loop over it with `for...of`. TypeScript reports the mistake, so
+  run `npm run typecheck` as well as your tests; see
+  [`Entities.all()`](/docs/room/entities/all).
 - **Searching `all(kind)` in a stepper for static data.** It visits every
   entity of the kind on every call. Give the data computed IDs and use
   `world.get()`; see [Entity IDs and lookups](#entity-ids-and-lookups).

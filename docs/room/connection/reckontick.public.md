@@ -17,7 +17,6 @@ A number, with a fraction, from two ticks before the input's tick up to the tick
 
 - When the connection opens, it's the room's tick then.
 - Each input carries how far past the tick two before its own the client last drew reckoned entities, in 256ths of a tick, and 0 when it reckons none. When the room applies the input for tick `T`, `reckonTick` becomes `T - 2` plus that.
-- A client older than client protocol 9 draws reckoned entities a tick later and says how far past the tick before its input's, so for it `reckonTick` is `T - 1` plus that.
 
 ## Description
 

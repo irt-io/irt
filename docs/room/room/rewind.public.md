@@ -29,7 +29,7 @@ rewind(history, tick)
 
 A `ReadonlyMap` from entity ID to a frozen object holding the entity's `id` and the history's fields as they were at `tick`.
 
-- Between two ticks, number fields are interpolated linearly and `angle` fields the short way round, as the client's `room.interpolate()` draws them, and `bool` fields take the earlier tick's value. An entity at only one of the two ticks, because it was created or deleted between them, gives its values there.
+- Between two ticks, number fields are interpolated linearly and `angle` and `quat` fields the short way round, as the client's `room.interpolate()` draws them, and `bool` fields take the earlier tick's value. An entity at only one of the two ticks, because it was created or deleted between them, gives its values there.
 - An entity that didn't exist at `tick` is absent. An ID that was deleted and created again gives whichever entity had it at `tick`.
 - A tick older than the oldest the room kept is clamped to the oldest.
 - A tick the room hasn't recorded yet gives the entities as they are now. In [`onTick()`](/docs/room/room-definition/ontick) that includes `room.tick` itself, since a tick is recorded once its state update goes out. A fraction past the newest recorded tick interpolates toward the entities as they are now, as for [`connection.reckonTick`](/docs/room/connection/reckontick).

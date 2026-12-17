@@ -31,7 +31,7 @@ The client counts the player's finished games in one step, which needs `gamesPla
 // games-played.ts
 import { dataClient } from "@irtio/client";
 
-const data = dataClient();
+const data = dataClient("https://rooms.irt.io/my-game/");
 
 export async function finishGame() {
   const played = await data.playerData.increment("gamesPlayed");

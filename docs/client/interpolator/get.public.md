@@ -55,7 +55,7 @@ import { connect, defineSchema, entity, type Quat } from "@irtio/client";
 const Asteroid = entity("asteroid", { x: "f32", y: "f32", z: "f32", spin: "quat" });
 const schema = defineSchema({ entities: [Asteroid] });
 
-const room = await connect("belt", { schema });
+const room = await connect("https://rooms.irt.io/my-game/belt", { schema });
 const asteroids = room.interpolate(Asteroid, ["x", "y", "z", "spin"]);
 
 function place(id: number, x: number, y: number, z: number, spin: Quat) {

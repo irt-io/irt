@@ -11,7 +11,10 @@ simulation step on the client for the local player, sends the input it
 used and reconciles when the room's state arrives. Everything else on
 screen is [interpolated](/docs/room/guides/state-sync#on-the-client) or,
 for things that move on their own such as projectiles,
-[reckoned](#reckoning-remote-entities) ahead with the same step.
+[reckoned](#reckoning-remote-entities) ahead with the same step. In a
+room that shares its players' inputs, other players are reckoned too,
+stepped with the input they last held; see
+[Predicting other players](#predicting-other-players).
 
 ## Writing the stepper
 
@@ -25,6 +28,7 @@ function defineStepper<I>(stepper: {
   save?(world: World): unknown;
   load?(saved: unknown, world: World): void;
   release?(world: World): void;
+  status?(world: World): string | undefined;   // a line for <irt-drift>
 }): Stepper<I>;
 
 interface World {
@@ -33,6 +37,7 @@ interface World {
   readonly predicted?: WorldEntity;   // on a client's prediction world only
   readonly stateTick?: number;        // on a client's prediction world only
   readonly live?: boolean;            // on a client's prediction world only
+  readonly held?: ReadonlySet<string>; // on a client's prediction world in a room whose schema declares held
   emit<K extends Kind>(event: K, values: Partial<ValuesOf<K>>, opts: { by: string }): void;
 }
 
@@ -50,11 +55,13 @@ type BytesField<K> = /* the names of K's bytes fields */;
   reach static data, such as voxel chunks, by computed IDs; see
   [Entity IDs and lookups](/docs/room/guides/state-sync#entity-ids-and-lookups).
   The shared state is in it on both sides, as `world.get(SHARED_ID)`
-  (0) and in `world.all(schema.state)`, so a stepper can read a race's
+  (0, exported by `@irtio/room` and `@irtio/client`) and in
+  `world.all(schema.state)`, so a stepper can read a race's
   start tick from it. Private state isn't: the room has one per player.
 - `inputs` maps player IDs to this tick's input. On the room it holds
-  every player that sent one for this tick; on the client only the local
-  player's.
+  every player that sent one for this tick. On the client it holds the
+  local player's, and in a room whose schema declares `held`, each other
+  player's held input.
 - `dt` is the fixed timestep in seconds, `1 / tickRate`. A room with a
   stepper needs a `tickRate`; `client.predict()` throws in a room without one.
 - `tick` is the room tick being stepped: `room.tick` on the room, and
@@ -71,13 +78,20 @@ type BytesField<K> = /* the names of K's bytes fields */;
   it for an effect the room has no say in, such as camera shake:
   `if (world.live && landed) shake()`. For sounds and hit markers that
   the room should confirm, emit an event; see [Predicted events](#predicted-events).
+- `world.held` is the set of other players whose held inputs `inputs`
+  carries, on a client's prediction world in a room whose schema
+  declares `held`, and undefined otherwise.
 - `world.emit(event, values, { by })` emits an event of a kind in the
   schema's `events` for player `by`; see [Predicted events](#predicted-events).
 - `parseInput()` runs on the room only. Inputs arrive as JSON from the
   client, or as the schema's input kind's fields (see
   [Compact inputs](#compact-inputs)); without `parseInput()` the room
   passes the decoded input as is, so validate it here and throw to drop
-  a bad one.
+  a bad one. It must only validate: the room steps with what it returns
+  and the prediction with the input as sent, so transform input inside
+  `step()`, which both sides run. Against a room under `irt dev` or
+  `@irtio/testing`, the client warns once if `parseInput()` changes an
+  input it sends.
 - `save()` and `load()` are for caches of the stepper's own, such as a
   physics engine's world. They run on the room only, on hibernate, at
   checkpoints and on wake, never per tick. One stepper serves every room
@@ -160,8 +174,9 @@ reconnect keep it, and before every
 hibernation; see [State sync](/docs/room/guides/state-sync).
 
 Each tick the room runs the stepper with each player's input for that
-tick, then `onTick()`, then sends the state update, then acknowledges the
-inputs it applied.
+tick, then the handlers for the [events](#hearing-events-in-the-room) the
+step emitted, then `onTick()`, then sends the state update, then
+acknowledges the inputs it applied.
 
 ## Predicting on the client
 
@@ -172,18 +187,28 @@ The client predicts its own runner and interpolates the others:
 import { connect } from "@irtio/client";
 import { type Input, Runner, schema, stepper } from "./shared.js";
 
-const room = await connect("track-1", { schema });
+const room = await connect("https://rooms.irt.io/my-game/track-1", { schema });
 
 const keys = new Set<string>();
-addEventListener("keydown", (e) => keys.add(e.key));
+// A tap released between two samples is never held at one, so presses wait for the next sample.
+const pressed = new Set<string>();
+addEventListener("keydown", (e) => {
+  keys.add(e.key);
+  pressed.add(e.key);
+});
 addEventListener("keyup", (e) => keys.delete(e.key));
+const held = (key: string) => keys.has(key) || pressed.has(key);
 
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
-  sample: (): Input => ({
-    dx: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
-    dy: (keys.has("ArrowDown") ? 1 : 0) - (keys.has("ArrowUp") ? 1 : 0),
-  }),
+  sample: (): Input => {
+    const input: Input = {
+      dx: (held("ArrowRight") ? 1 : 0) - (held("ArrowLeft") ? 1 : 0),
+      dy: (held("ArrowDown") ? 1 : 0) - (held("ArrowUp") ? 1 : 0),
+    };
+    pressed.clear();
+    return input;
+  },
 });
 const others = room.interpolate(Runner, ["x", "y"]);
 
@@ -213,6 +238,7 @@ by the kind `find` returns:
 | `onEvent(event, handlers)` | Handles an event kind for the local player: `predict` when the step first emits it, then `confirm`, `reject` or `unpredicted` as the room's state shows; see [Predicted events](#predicted-events). Returns an unsubscribe |
 | `mispredict` event | A `CustomEvent` fired after each such replay, with `{ tick, fields, delta }` in `detail`: the room tick it replayed from, the fields that differed and for numeric ones the prediction's value less the replayed one, which `render()` smooths away. A prediction is an `EventTarget`, so `prediction.addEventListener("mispredict", fn, { signal })` |
 | `drift` | A summary of recent mispredictions and a verdict on them: `matched`, `jitter` or `diverging`. See [Drift](#drift) |
+| `stepperStatus` | The stepper's `status(world)` line for this prediction, such as a physics stepper's contacts, or `undefined` when it has none |
 | `reckon(kind, fields)` | A `Reckoner` whose `get(entity)` draws remote entities of the kind where the stepper moves them on the local player's timeline; see [Reckoning remote entities](#reckoning-remote-entities) |
 | `push(input)` | Sends an input for the next tick and steps the prediction. Only without `sample` |
 | `stop()` | Stops sampling and pushing |
@@ -244,6 +270,10 @@ How it works:
    [the lead](#the-lead) ahead of the room's clock, so they arrive in
    time. Each message repeats the last 4 inputs, so a lost one costs
    nothing; see [Compact inputs](#compact-inputs) for what that costs.
+   While the connection is backed up, as in a stall that leaves it open,
+   the client holds input messages back rather than queue them to
+   arrive together too late, and the next carries every input held back
+   for a tick the room hasn't run.
 2. The room holds each input until the tick it names and applies it
    then. An input for a tick that already ran is dropped, and so is one
    more than 32 ticks ahead (`INPUT_WINDOW`). One input per player per
@@ -344,8 +374,13 @@ That shooter's input is then 56 bytes a message, about 1.7 KB/s. `sample`
 returns the same object as before. Fields it returns that the kind
 doesn't declare are dropped, on the client as on the room. An input
 that isn't an object, or with a field missing or of the wrong type,
-throws a `TypeError` naming the field and stops the prediction, as
-`stop()` does; call `predict()` again once `sample` is fixed. `f32` fields are
+throws a `TypeError` naming the input kind, the field, its value and
+whether `sample()` or `push()` gave it. From `sample()` it also stops
+the prediction, as `stop()` does; call `predict()` again once `sample`
+is fixed. A missing
+field isn't read as its zero value: a `bool` field is `true` or `false`,
+so `locked && keys.has("Space")` throws while `locked` is `undefined`,
+and `!!` makes it a boolean. `f32` fields are
 rounded with `Math.fround()` before the client steps with them, as the
 room will see them, so the prediction stays exact. `parseInput()` gets an
 object of the kind's fields with their types, so check ranges and
@@ -372,6 +407,23 @@ idle inputs are still sent, so the repeats in each message carry the
 inputs from right before the player stopped past a lost message. A
 standing player then sends only pings.
 
+### Hidden tabs
+
+Browsers run a hidden tab's timers about once a second, or less often,
+and a prediction samples on a timer, so a predicting client in a
+background tab samples and sends about once a second too. Each time it
+runs, it samples the last 4 ticks it missed and steps the ticks before
+them with no input. The room applies the sampled inputs that arrive
+before their ticks and steps the player with no input for every other
+tick, as it does for any input that doesn't arrive in time. So a player
+who switches to another tab mid-match acts for a few ticks a second and
+otherwise does what the stepper does with no input, such as standing
+still. State updates keep arriving and are applied, so the prediction
+is up to date when the tab is shown again. To drive a game from a
+script or a test page, keep its tab in front, and to test two players
+by hand, open them in two windows side by side rather than two tabs of
+one window.
+
 ### Timers on the player's timeline
 
 A rule the stepper times by `tick`, such as a bomb's fuse that ends at
@@ -393,6 +445,34 @@ fuse.
 Don't use `room.tick + me.pending` for it. `room.tick` is the tick of
 the last state update, and a room where nothing changes sends none, so
 it stops while `pending` stops at 64.
+
+### Synchronized starts
+
+A race or a round that starts for everyone at once keeps its start tick
+in the shared state, and the stepper holds every player until `tick`
+reaches it, so the start predicts exactly. The client steps the start
+tick [the lead](#the-lead) ahead of the room, a few ticks before
+`serverTick()` reaches it. So draw the countdown on `prediction.tick`,
+as a timer on the player's timeline:
+
+```ts nocheck
+const now = me.tick || Math.floor(room.serverTick());
+const left = Math.max(0, (room.state.startTick - now) / room.tickRate);
+```
+
+Then the countdown ends on the tick the player's kart is released, and
+a key pressed as it ends is in the input for the start tick, for every
+player alike. Keep sampling input through the countdown, so a key held
+through it counts from the start tick too.
+
+Drawn on `room.serverTick()` instead, the countdown ends at the same
+moment on every screen, within about a tick, but the player's own kart
+moves a few ticks before it shows zero, and a key pressed at zero is
+stepped a few ticks after the start, more on a slower link.
+
+A countdown that ends at a time rather than a tick, such as a lobby's
+`startsAt`, is drawn on [`serverTime()`](/docs/client/room-client/servertime),
+the room's wall clock, which a room without ticks has too.
 
 ### Respawns and teleports
 
@@ -431,6 +511,15 @@ room's state has the effect, or doesn't if the room rejected it. Don't
 mutate a `bytes` value in place in a stepper; on the client it's the
 client's own copy of room state. Use `entity.patch(field, offset,
 bytes)`, which works on both sides.
+
+The prediction world holds what the client holds. That includes the
+[restricted fields](/docs/room/guides/state-sync#restricted-fields) of
+the predicted entity, which the player owns, but another entity's
+restricted fields only where the client has access to them; elsewhere
+they're at their defaults. A step that reads another entity's restricted
+fields predicts with the defaults on a client without access, and
+mispredicts when the result matters. Read restricted fields only of
+entities the player owns or has access to.
 
 The prediction world is one object for the life of the `Prediction`,
 so a cache a stepper keys by `world` lasts across its steps and replays.
@@ -491,9 +580,9 @@ player. It takes the fields `interpolate()` takes: numeric, `angle` and
   `render()` eases a misprediction.
 - **What the stepper doesn't move.** A field no step wrote is the
   room's last state of it, as `entity` holds it. Other players move only
-  by their inputs, which the client doesn't have, so reckoning them
-  shows the room's latest state with each update's jump; interpolate
-  them.
+  by their inputs, so in a room without held inputs, which the client
+  doesn't have, reckoning them shows the room's latest state with each
+  update's jump; interpolate them. With held inputs, reckon them.
 - **Before the prediction steps,** and for an entity that entered the
   client's view since its last step, `get()` gives the room's state.
   Once the prediction steps the entity, it eases from where it was
@@ -503,8 +592,8 @@ player. It takes the fields `interpolate()` takes: numeric, `angle` and
   bodies other than the predicted one are carried on by the steps, so
   reckoning draws them falling and bouncing as Rapier steps them.
   Kinematic bodies with no player, such as platforms, run their
-  `control` on the client; characters and other kinematic bodies don't
-  move there.
+  `control` on the client, and so do other players' bodies with a held
+  input; other characters and kinematic bodies don't move there.
 - **When [the lead](#the-lead) changes,** as right after connecting or
   when the round trip grows, reckoned entities are drawn on the lead
   `render()` eases toward it, so they speed up or slow down a little
@@ -553,9 +642,11 @@ state arrives, then eased onto the new one. Draw ledges with
 local player with `render()`. Both draw a tick behind the newest step,
 so the player is drawn standing where it stands on the ledge.
 
-Other players are interpolated, behind the room's clock, while the
-ledge is reckoned ahead of it, so drawn plainly they slide along it by
-the ledge's movement over the round trip. Move a player who stands on a
+In a schema that [holds their inputs](#predicting-other-players),
+reckon other players too, and they ride the ledge as the room has them.
+Interpolated, they're drawn behind the room's clock while the ledge is
+reckoned ahead of it, so drawn plainly they slide along it by the
+ledge's movement over the round trip. Move a player who stands on a
 ledge by how far the reckoned ledge is ahead of the interpolated one,
 easing that in and out as it lands and leaves, since the room's latest
 state says it stands there a little before the interpolated player gets
@@ -689,17 +780,495 @@ holds.
 `by` is the player the event is for, and the room sends it to that
 player's connections only. It needn't be in `inputs`: an event such as
 landing can come from a tick with no input, including an [idle](#idle-inputs)
-one. On the client, an event by another player does nothing, since
-only the local player is predicted; to tell other players, send a
-message from room code. `world.emit()` works only in a step: room code that
+one. On the client, an event by another player does nothing, held
+input or not; to tell other players, send a message from the event's
+[handler in the room](#hearing-events-in-the-room). `world.emit()` works only in a step: room code that
 calls it throws. Events are dropped, with no handler called, on a
 reconnect.
 
 An event kind is never created as an entity, so it can't have
-writable, owner-only or key fields, and its `json` fields can't have
+writable, restricted or key fields, and its `json` fields can't have
 initial values. Listing events changes the schema hash, as any schema
-change does. Native rooms can't declare events. Each event costs its
+change does. Each event costs its
 fields plus 2 bytes, to one player.
+
+## Hearing events in the room
+
+The room can act on an event too, such as to score a goal, tell the
+other players about a shot or log a lap. Give the room definition's
+[`events`](/docs/room/room-definition/events) a handler for the event's
+kind, by its name. The room runs it once for each event its step emits,
+with the event's values and the player it's for:
+
+```ts
+// gun-room.ts
+import { defineRoom } from "@irtio/room";
+import { Gunner, gunSchema, gunStepper } from "./events.js";
+
+export default defineRoom({
+  schema: gunSchema,
+  tickRate: 30,
+  stepper: gunStepper,
+  onJoin(connection, { room }) {
+    room.entities.create(Gunner, { owner: connection.player });
+  },
+  events: {
+    shot(shot, { room, player, connection }) {
+      // The shooter's client predicted the shot; everyone else hears it from the room
+      room.broadcast({ type: "shot", by: player, x: shot.x }, { except: connection });
+    },
+  },
+});
+```
+
+The room steps every player at once, then runs the handlers in the
+order the step emitted the events, then `onTick()`. So a handler sees
+every player's state after the whole step, and the stepper sees what a
+handler writes on the next tick. The room steps each tick once, so each
+event runs its handler once, however many times a client replays the
+step. Physics bodies' `emit()` in `control` reaches the handlers too.
+A handler that writes what the player's prediction steps, such as their
+own position, causes a misprediction, as `onTick()` would.
+
+`connection` is the player's [`Connection`](/docs/room/connection): the
+one whose input the room stepped for them this tick, or their open
+connection for an event from a tick they sent no input for, such as
+landing while idle. It's `undefined` for a bot and for a player with no
+open connection; `player` is always set. A handler that throws stops
+the room, as `onTick()` does.
+
+## Acting on inputs in `onTick()`
+
+Not every rule belongs in the stepper. `onTick()` can read each
+player's input for the tick from
+[`connection.input`](/docs/room/connection/input), which is set from the
+stepper until `onTick()` returns, and act on it there. That's fine for a
+result the client doesn't predict:
+
+- rules only the room knows, such as ammo, damage, a pickup's reward or
+  a score
+- writes to the shared state, private state or entities outside the
+  player's prediction, which the player sees with the state update
+- checks against the past with [lag compensation](/docs/room/guides/lag-compensation),
+  which `onTick()` runs after the stepper has moved everything
+
+Keep in the stepper whatever the player's prediction steps: moving the
+predicted entity in `onTick()` mispredicts every tick. When a rule
+depends on what the step did, such as whether a shot fired after its
+cooldown, emit an event from the step and act on it in its handler
+rather than working it out again from `connection.input`. A handler
+also hears bots' events, whose inputs no connection carries.
+
+## Predicted spawns
+
+Dropping a bomb, placing a block or firing a projectile should show the
+moment the player acts, not a round trip later. Create the entity in
+the step with `world.create()`, naming the player whose input made it
+as `by`, and delete entities with `world.delete()`. The room and the
+client's prediction both run it:
+
+```ts
+// bombs.ts
+import { defineSchema, defineStepper, entity, type World } from "@irtio/room";
+
+export const Bomber = entity("bomber", { owner: "string", cx: "u8", cy: "u8", bombs: "u8" });
+export const Bomb = entity("bomb", { cx: "u8", cy: "u8", explodeAt: "u32" });
+export const bombSchema = defineSchema({ entities: [Bomber, Bomb] });
+
+const FUSE = 60;
+const bombAt = (world: World, cx: number, cy: number) => [...world.all(Bomb)].some((b) => b.cx === cx && b.cy === cy);
+
+export const bombStepper = defineStepper<{ drop: boolean }>({
+  step(world, inputs, _dt, tick) {
+    for (const p of world.all(Bomber)) {
+      if (inputs.get(p.owner)?.drop && p.bombs > 0 && !bombAt(world, p.cx, p.cy)) {
+        world.create(Bomb, { cx: p.cx, cy: p.cy, explodeAt: tick + FUSE }, { by: p.owner });
+        p.bombs--;
+      }
+      // Movement goes here, and sees the bomb.
+    }
+  },
+});
+```
+
+On the client the new bomb is a predicted spawn: an entity in the
+prediction world with a stand-in ID, from `FIRST_PROVISIONAL_ID`
+(`0xFFF0_0000`) up, until the room's state shows the bomb the room made
+from the same input. Draw what the prediction has, each frame, rather
+than the room's entities:
+
+```ts nocheck
+const me = room.predict(bombStepper, { find, sample });
+me.onSpawnResolved(({ predicted, id }) => moveSprite(predicted, id));
+
+function frame() {
+  for (const bomb of me.all(Bomb)) drawBomb(bomb.id, bomb.cx, bomb.cy);
+  requestAnimationFrame(frame);
+}
+```
+
+- **`prediction.all(kind)`** lists the room's entities of the kind, less
+  those a step deleted, then predicted spawns, with the steps' writes.
+  Other players' bombs come through it too, from the room's state.
+  `prediction.get(id)` finds one by ID or stand-in ID.
+- **Replays** make a spawn again with the same stand-in ID and the
+  same object, so a sprite keyed by it stays put.
+- **`onSpawnResolved`** runs once the room's state shows what became of
+  a spawn: `predicted` is its stand-in ID, `id` the room's entity's,
+  and `entity` the room's entity when the client sees it. The spawn
+  leaves the prediction world and the room's entity takes its place in
+  the same update, so the two are never listed together. With no `id`,
+  the room made none, as when it saw a wall or a cooldown the client
+  didn't, and the spawn disappears.
+- **Events**: `client.entities.onEnter` fires for the room's entity when
+  it arrives, at resolution, not when the prediction made the spawn.
+  Play effects from `onEvent`, or when the spawn first appears in
+  `prediction.all`.
+
+The room and the client match a spawn by the input's sequence number,
+its kind and its number among that input's creations of that kind in
+the step. A spawn of one kind still matches when the two sides disagree
+about another kind in the same step.
+
+Refer to a spawn by something both sides compute, such as its cell,
+not by its ID: a step that writes a spawn's ID into a field writes the
+stand-in ID on the client and the room's on the room, a
+misprediction of that field at every ack. `client.entities.get()` of a
+stand-in ID is `undefined`.
+
+A spawn the player should keep seeing after resolution should be one it
+owns, `world.create(Shot, values, { by, owner: by })`, since a player
+always sees what it owns. Otherwise, with [interest](/docs/room/guides/state-sync#interest),
+it disappears at resolution if it's out of view, and `onSpawnResolved`
+says so with an `id` and no `entity`.
+
+A [reckoner](#reckoning-remote-entities) of the spawn's kind reckons it
+like any remote entity: pass it the spawn from `prediction.all`, and at
+resolution it carries the spawn's track over to the room's entity, so a
+moving shot doesn't jump. `render()` smooths only the predicted entity.
+
+A step's `world.delete()` of a room entity hides it from the prediction
+world until the next replay, which deletes it again while its input is
+unacknowledged. Once the room acknowledges the input, the entity is gone
+from the room's state, or it's back and the misprediction lists it.
+Deleting `world.predicted` makes `prediction.entity` undefined until a
+replay finds it again.
+
+`by` must be in the step's `inputs`, or `create` throws: on the room
+the error stops the room, as any stepper error does, and on the client
+the prediction stops. So create only in answer to an input, by looping
+over `inputs` or looking a player's input up, and create from timers,
+which nothing predicts, in `onTick()`. Both sides also refuse an `id`,
+a [hidden kind](/docs/room/guides/state-sync#hidden-entities), which no
+client holds, and a 65th creation by one input in a step. Room code
+outside a step can't pass `by`. An [idle](#idle-inputs) input that
+wasn't sent has no sequence number, so both sides step that tick with
+no input for the player and nothing can be created by it.
+
+A predicted spawn is a misprediction when the room didn't make it: the
+`mispredict` event lists its stand-in ID in `entities`, with `fields`
+empty when nothing else differed. So are an entity the room made from
+the player's input that the prediction didn't, listed by the room's ID,
+and an entity a step deleted that the room kept. `settled` is false
+while any spawn is unresolved. On a reconnect, pending spawns resolve
+with no `id` and no misprediction, and the room's entities come in the
+full update.
+
+Each spawn costs the room a record and 5 to 8 bytes to its player, and
+the client a lookup per replay. The room sends spawns only to clients of
+client protocol 10 or later, which any `@irtio/client` with
+`onSpawnResolved` speaks.
+
+## Prediction bubble
+
+The **prediction bubble** is what a prediction steps and draws on the
+local player's timeline: its **roots**, the entities the local player's
+input drives, and its **members**, the entities the roots touched
+lately. A crate the player pushes is in the bubble, so it moves on
+screen the moment the player reaches it, rather than a round trip later
+as `interpolate()` would draw it. Everything else stays on the room's
+timeline, where other players' pushes are right.
+
+### Driving several roots
+
+`find` returns the entity the player's input drives, or several of them,
+such as a tank's hull and its turret. The first is the primary root,
+which `prediction.entity` and `render()` give:
+
+```ts nocheck
+const tank = room.predict(stepper, {
+  find: (r) => [r.entities.get(Hull, r.player), r.entities.get(Turret, r.player)],
+  sample,
+});
+
+function frame() {
+  drawHull(tank.render(["x", "y", "angle"]));
+  const turret = tank.roots[1];
+  if (turret) drawTurret(tank.render(["angle"], { root: turret }));
+}
+```
+
+An entity the client doesn't hold yet, `undefined` in the list, is left
+out until it arrives. Every root runs the stepper's code for the local
+input on the client, has its own smoothing and counts in `drift` and
+`mispredictions`; [`mispredict`](/docs/client/prediction/mispredict-event)
+names the roots other than the primary that differed. In a stepper,
+`world.roots` lists their IDs, primary first.
+
+With [`@irtio/physics`](/docs/room/guides/physics), a body whose `player`
+is the local player and which isn't a root runs its `control` only on
+the room, so it mispredicts; the physics stepper warns once in the
+console, naming the body, so you can return it from `find`.
+
+### Joining and leaving
+
+After each live step, the prediction asks the stepper's `touching()`
+what the roots touched. The physics stepper answers with the bodies in
+contact with a root, hit by a character's `move()`, pushed or pulled by
+a root's `control` or joined to a root, and the bodies those touched in
+turn, never another player's. A stepper without `touching()` gets the
+entities the live step wrote. Bodies attached to a root and the local
+input's [predicted spawns](#predicted-spawns) are always members.
+
+A member leaves the bubble:
+
+- a second after the roots last touched it, once it rests in the same
+  place on both timelines, so leaving changes nothing drawn
+- at once, if it touches something the client doesn't predict, such as
+  another player's body, which `disturbed()` on the stepper reports,
+  unless the roots touched it in the same step
+- at the latest after `memberTime`, 5 seconds by default, even while it
+  moves
+
+At most `memberLimit` entities are members, 32 by default; past it, a
+body that would join stays on the room's timeline, and no member is
+made to leave for another. Bodies attached to a root and spawns don't
+count. `members` in `predict()`'s options changes the set after each
+live step: it gets the IDs the rules chose and returns the IDs to have,
+so it can add the player's own rockets or remove a body the game wants
+drawn on the room's timeline:
+
+```ts nocheck
+const me = room.predict(stepper, {
+  find,
+  sample,
+  members: (auto, p) => auto.filter((id) => !drawnByRoom(id)),
+});
+```
+
+Add only what the stepper moves: an entity no step moves is drawn where
+the room last sent it.
+
+### Drawing members
+
+`prediction.draw(kind, fields)` draws each entity of a kind on its own
+timeline: a root as `render()` draws it, a member as `reckon()` would,
+and everything else as `interpolate()` would. With
+[`@irtio/physics`](/docs/room/guides/physics), other players' bodies
+never join the bubble, so `draw()` draws them interpolated, a round trip
+and more behind; draw them with `reckon()`, as in
+[Predicting other players](#predicting-other-players). In a room whose
+schema declares `held`, `draw()` warns once in the console when it draws
+an entity of a root's kind on the room's timeline. With a stepper
+without `touching()`, another player's entity that a live step moved,
+such as by their held input, is a member like any other.
+
+```ts nocheck
+const crates = me.draw(Crate, ["x", "y", "z", "q"]);
+
+function frame() {
+  for (const c of room.entities.all(Crate)) meshOf(c.id).set(crates.get(c));
+}
+```
+
+Each entity has one history: the room's states up to the room's tick,
+then the prediction's steps from there on, since every replay starts
+from the room's state for that tick. A member that leaves at rest is in
+the same place on both timelines. One that leaves while moving, such as
+a ball kicked away that hits another player, slides back along that
+history at half speed, over about half a second at a 100 ms round
+trip: it's drawn at half speed, never jumping or going backwards.
+`reckon()` and `interpolate()` stay for kinds you want on one timeline.
+
+### Counting members' mispredictions
+
+Members are counted apart from the roots. A crate the player pushes
+mispredicts a few times a second by millimetres whenever another player
+or a moving body touches it, which this client can't foresee, so it isn't
+counted in `drift` or `mispredictions`, and a replay that moved only
+members fires no `mispredict` event.
+[`bubbleDrift`](/docs/client/prediction/bubbledrift) summarizes them,
+with the bubble's size and a verdict by size: `diverging` when a member
+was drawn more than `bubbleTolerance` off lately, 0.05 by default. Physics
+fields are in metres, so that's 5 cm; a game whose stepper works in
+pixels sets it in its pixels, such as 1.6 at 32 pixels a metre:
+
+```ts nocheck
+const me = room.predict(stepper, { find, sample, bubbleTolerance: 1.6 });
+```
+
+`<irt-drift>` shows a line on the bubble under each prediction that has
+had members.
+
+## Predicting other players
+
+Without more, a client steps other players with no input: their bodies
+coast from the room's last state, and are drawn short of where the room
+will have them, the further the longer the round trip. List the input
+fields a player keeps holding, such as a throttle and steering, in the
+schema's [`held`](/docs/room/defineschema), and every client's
+prediction steps other players as if still holding them:
+
+```ts
+// karts.ts
+import { defineSchema, defineStepper, entity, type ValuesOf } from "@irtio/room";
+
+export const Kart = entity("kart", { owner: "string", x: "f32", y: "f32", heading: "f32" });
+export const Drive = entity("drive", { throttle: "f32", steer: "f32", horn: "bool" });
+type Drive = ValuesOf<typeof Drive>;
+// The horn is a one-shot, so it isn't held
+export const kartSchema = defineSchema({ entities: [Kart], input: Drive, held: ["throttle", "steer"] });
+
+export const kartStepper = defineStepper<Drive>({
+  parseInput(raw) {
+    const i = raw as Drive;
+    if (Math.abs(i.throttle) > 1 || Math.abs(i.steer) > 1) throw new RangeError("throttle and steer are from -1 to 1");
+    return i;
+  },
+  step(world, inputs, dt) {
+    for (const k of world.all(Kart)) {
+      const input = inputs.get(k.owner);
+      if (!input) continue;
+      k.heading += input.steer * 2 * dt;
+      k.x += Math.cos(k.heading) * input.throttle * 8 * dt;
+      k.y += Math.sin(k.heading) * input.throttle * 8 * dt;
+    }
+  },
+});
+```
+
+After each tick, the room sends every client each player's held fields
+whenever they change. A client's prediction keeps each other player's
+newest held input and passes it in `inputs` with the local player's, on
+every step and replay, from the tick of the room's state on. Draw other
+players with [`reckon()`](#reckoning-remote-entities), on the local
+player's timeline, where the room will have them rather than where it
+last had them. Not with [`draw()`](#drawing-members): with the physics
+stepper, or any stepper whose `touching()` leaves them out, other
+players never join the bubble, so `draw()` draws them interpolated, and
+contact with them mispredicts on screen.
+
+```ts nocheck
+const me = room.predict(kartStepper, { find, sample });
+const karts = me.reckon(Kart, ["x", "y", "heading"]);
+const local = me.render(["x", "y", "heading"]);
+// Draw your own kart from local, and every other kart from karts.get(kart)
+```
+
+What's left is the ticks after a player changes their input, which no
+client can know in time: the room's next state shows the change, and
+the reckoner eases the kart onto its new path. Measured with another
+player roaming at 3.3 m/s and a 200 ms round trip, they're drawn 0.23 m
+off on average without held inputs, and 0.045 m off with them.
+
+### Held fields
+
+A held input is the listed fields, with every other field at its type's
+zero value: `0`, `false` or `""`. Hold what a player keeps doing from
+tick to tick, such as moving, steering or aiming. Leave out:
+
+- one-shots, such as a jump, a shot or a horn, which would repeat on
+  every tick another client predicts
+- anything other players mustn't see, such as a cursor over a hidden
+  unit, since the room sends held fields to every client
+
+A stepper reads a held input as it reads any input, so a held jump
+field reads `false` for other players, and they don't jump in the
+prediction until the room's state shows it.
+
+### Late, idle and leaving players
+
+A held input lasts until the room sends another:
+
+- **Late inputs.** A tick a player sends no input for keeps their last
+  held input, so a late input doesn't stop them on other clients.
+- **Idle players.** A player whose client goes idle with
+  [`idle`](#idle-inputs) still has idle inputs run before their inputs
+  stop, so their held input becomes the idle one.
+- **Leaving players.** A player who leaves holds nothing, and other
+  clients step them with no input.
+
+### Held players in the stepper
+
+Only the local player's input makes predicted spawns and events. On a
+client, `world.create(kind, values, { by })` for a held player returns
+an entity outside the world, which the step may write and nothing
+draws; the spawn shows when the room's state does. `world.emit()` for a
+held player does nothing. A stepper that wants to tell held players
+from the local one, such as to skip work only the local player needs,
+checks `world.held`:
+
+```ts nocheck
+for (const [player, input] of inputs) {
+  if (world.held?.has(player)) continue;
+  // Aim assist for the local player only
+}
+```
+
+With [`@irtio/physics`](/docs/room/guides/physics), other players'
+bodies run `control` with their held input, and a pull in `control`,
+such as a drag's spring, is predicted by every client when the input
+fields it reads are held; see
+[Dragging with a spring](/docs/room/guides/physics#dragging-with-a-spring).
+
+### Sudden actions by other players
+
+A one-shot, such as a dash, a burst or a knockback, isn't held, so no
+other client can predict it. Another client learns of it from the
+room's state, half its round trip after the room ran it, and draws on
+its own timeline, its lead ahead of the room, so the action first shows
+there already its round trip and 2 ticks under way: 217 ms at 30 Hz on
+a 150 ms link. The reckoner eases the body there, so a fast dash looks
+late and jumpy.
+
+Make the action start with a fixed wind-up that the step counts down in
+a field, and act when it reaches zero. The wind-up reaches other
+clients in the room's state while it still has ticks to run, and their
+predictions step the rest, so the action itself is drawn on time on
+every client whose round trip and 2 ticks are shorter than the wind-up,
+and the wind-up is the tell other players react to:
+
+```ts
+// dash.ts
+import { defineSchema, defineStepper, entity, type ValuesOf } from "@irtio/room";
+
+export const Fighter = entity("fighter", { owner: "string", x: "f32", vx: "f32", facing: "i8", windup: "u8" });
+export const Move = entity("move", { dx: "f32", dash: "bool" });
+type Move = ValuesOf<typeof Move>;
+export const fighterSchema = defineSchema({ entities: [Fighter], input: Move, held: ["dx"] });
+
+// 267 ms at 30 Hz, covering round trips up to 200 ms; draw the fighter crouching while it runs.
+const WINDUP = 8;
+
+export const fighterStepper = defineStepper<Move>({
+  step(world, inputs, dt) {
+    for (const f of world.all(Fighter)) {
+      const input = inputs.get(f.owner);
+      if (input?.dx) f.facing = Math.sign(input.dx);
+      if (input?.dash && f.windup === 0 && f.vx === 0) f.windup = WINDUP;
+      else if (f.windup > 0 && --f.windup === 0) f.vx = 20 * f.facing;
+      f.x += ((input?.dx ?? 0) * 4 + f.vx) * dt;
+      f.vx *= 0.8;
+      if (Math.abs(f.vx) < 0.1) f.vx = 0;
+    }
+  },
+});
+```
+
+Keep the wind-up fixed rather than scaling it by players' round trips:
+everyone learns one timing, and [`rtt`](/docs/client/room-client/rtt)
+includes how late the page's main thread answered, so a busy page reads
+a round trip several times the network's.
 
 ## Drift
 
@@ -716,15 +1285,22 @@ few late inputs:
 | `fields` | The fields of the last misprediction |
 | `verdict` | `matched`, `jitter` or `diverging`, from `rate` |
 
+A replay of an ordinary stepper is exact, so any misprediction is a
+real disagreement with the room. [Physics](/docs/room/guides/physics#accurate-contacts)
+is the exception: Rapier's contact state isn't in the entities, so
+replays around contacts can mispredict, less so with
+`contacts: "accurate"`.
+
 A misprediction's size is the largest of its numeric fields' deltas,
 as the `mispredict` event reports them, and the angle in radians a `quat` field
-was off by. Fields of other types count toward `rate` with no size.
+was off by. Fields of other types, and [entities](#predicted-spawns) the
+prediction got wrong, count toward `rate` with no size.
 
 | Verdict | When | What it usually means |
 |---|---|---|
 | `matched` | `rate` under 1% | The prediction ran what the room ran. |
-| `jitter` | `rate` from 1% to under 50% | Occasional mispredictions, which `render()` smooths: an input that reached the room after its tick, a remote entity the stepper reads that moved, or a rule the room ran once. |
-| `diverging` | `rate` 50% or more | Most ticks mispredict, so the stepper and the room disagree: a step that reads something besides `world`, `inputs`, `dt` and `tick`, room code that moves the predicted entity outside the stepper, or a rule only `onTick()` applies. |
+| `jitter` | `rate` from 1% to under 50% | Occasional mispredictions, which `render()` smooths: an input that reached the room after its tick, a remote entity the stepper reads that moved, a rule the room ran once or a physics body's contact. |
+| `diverging` | `rate` 50% or more | Most ticks mispredict, so the stepper and the room disagree: a step that reads something besides `world`, `inputs`, `dt` and `tick`, room code that moves the predicted entity outside the stepper, or a rule only `onTick()` applies. A physics body pushing or resting against others can read `diverging` too. |
 
 The averages are kept per room tick with a half-second time constant,
 whatever the tick rate, so they settle in the same time at 10 ticks a
@@ -800,6 +1376,12 @@ anything that moves. Rewind the targets to what the shooter saw, as
 - Don't rewind targets drawn with [`reckon()`](#reckoning-remote-entities)
   to `viewTick`. They're drawn on the shooter's own timeline: rewind
   them to `conn.reckonTick`, or check them against the room's present.
+- A kind drawn with [`draw()`](#drawing-members) is on two timelines:
+  its members on the shooter's, the rest on the room's. The room
+  rewinds a kind one way, so choose by which a shot at that kind
+  usually hits. Rewound to `viewTick`, a member is off by about a round
+  trip; rewound to `reckonTick`, an entity outside the bubble is. Most
+  games shoot what the player isn't touching, so `viewTick` suits them.
 - On a link slower one way than the other, the client's estimate of
   the room's tick is off by half the difference, so `viewTick` is too.
   See [`RoomClient`](/docs/client/one-page#roomclient) for how accurate `serverTick()` is.
@@ -852,7 +1434,11 @@ test("sample can steer by the prediction it belongs to", async () => {
 To find where a stepper's prediction differs from the room, run
 [`checkDeterminism()`](/docs/tools/testing#determinism-check), which
 steps the client and the room with the same inputs and names the first
-tick and field that differ, and the likely cause.
+tick and field that differ, and the likely cause. It compares every
+root, and every entity the stepper's `attached()` or `pulled()` lists,
+such as a body attached to a root or a crate only the player drags;
+members that touch the roots can differ around contacts, so they aren't
+compared.
 
 ## Common mistakes
 
@@ -876,9 +1462,22 @@ tick and field that differ, and the likely cause.
 - **Trusting inputs in the room.** Without `parseInput()`, `step()` receives
   whatever the client sent: any JSON, or with an input kind any value
   its field types hold.
-- **Predicting or reckoning other players.** Interpolate them; only the
-  local player's entity is predicted, and the client steps without other
-  players' inputs. Reckon things that move without input.
+- **Reckoning other players without held inputs.** Without `held`, the
+  client steps without other players' inputs, so reckoning them shows
+  each update's jump. Interpolate them, or list the input fields they
+  keep holding in the schema's `held` and reckon them.
+- **Holding a one-shot.** A jump or a shot listed in `held` repeats on
+  every tick other clients predict; leave it out.
+- **Drawing other players with `draw()` in a physics game.** Their
+  bodies never join the bubble, so `draw()` interpolates them and
+  contact with them mispredicts on screen; reckon them.
+- **Leaving a body the player drives out of `find`.** A second body the
+  same input drives, such as a turret, runs its `control` only on the
+  room and mispredicts; return every such body from `find`.
+- **Letting every moved entity into the bubble.** With a stepper
+  without `touching()`, every entity a live step writes joins, such as
+  each rocket in flight, up to `memberLimit`. Give the stepper
+  `touching()`, or filter with `members`.
 - **Drawing other players plainly on a reckoned platform.** They're
   interpolated behind the room's clock and the platform is reckoned
   ahead of it, so they slide along it. Move them with the platform; see

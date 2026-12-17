@@ -8,18 +8,22 @@ description: Build, test and deploy multiplayer rooms and web clients on IRT (ir
 IRT hosts a web game's multiplayer. Every room has a URL,
 `https://rooms.irt.io/<project>/<room ID>`. The smallest game is a static
 page, hosted anywhere, whose module script imports `connect` from
-`https://irt.io/client/5.js` and joins a room relative to the page's
-`<meta name="irt-project">` tag; a project with no build runs native rooms
-that pass messages and keep presence, with no room code. Room code
-(`defineRoom` from `@irtio/room`) adds rules: it runs in Node on IRT's
-machines, many rooms per process, syncs typed entities to clients as
-binary deltas, hibernates when empty and wakes on connect. A build carries
-the room code and the site together, and the CLI below deploys it. Don't
-add the CLI to a page that only needs the script tag.
+`https://irt.io/client/5.js` and joins a room by its whole URL, under
+the project URL `https://rooms.irt.io/<project>/`. The rooms it joins are the project's
+live build's room types, so a project has none until its first deploy,
+and a connection before then closes with 4015. Room code (`defineRoom`
+from `@irtio/room`) runs in Node on IRT's machines, many rooms per
+process, syncs typed entities to clients as binary deltas, hibernates
+when empty and wakes on connect; lobby and party types gather players
+and hand them off to it with no code of yours. A build carries the room
+code and the site together, and the CLI below deploys it.
 
 Before writing code, read the integration guide: https://irt.io/llms-small.txt
-(one page). The full docs are indexed at https://irt.io/llms.txt. The
-guide is the reference; these are the rules that matter most.
+(one page). The full docs are indexed at https://irt.io/llms.txt, and
+every page is Markdown at its URL plus `.md`. Fetch them whole with
+`curl`, not with a tool that summarizes, which drops tables and
+signatures. The guide is the reference; these are the rules that matter
+most.
 
 ## Commands
 
@@ -30,25 +34,30 @@ Run from the project directory, the one with `irt.config.ts`.
 | Do | Run |
 |---|---|
 | Scaffold a new project | `npx @irtio/cli init <dir> --project <slug>`, then `npm install` |
+| Scaffold a physics game (Rapier 2D, a predicted character, no bundler: the page's import map loads `@irtio/physics/rapier2d` from irt.io) | `npx @irtio/cli init <dir> --project <slug> --template physics`, then `npm install` |
 | Run tests (Vitest) | `npm test` |
 | Run the room locally with simulated players and check invariants (visibility leaks, lost owned writes, room errors, limits, reconnects, convergence, cheats, bandwidth); exits 1 on a failure | `npx irt simulate --players 20`, with `--drops 4` for reconnects, `--rtt 120 --loss 0.02` for a slow network, `--cheaters 2` to check write handlers refuse illegal writes and `--max-tick-bytes 2000` for a bandwidth budget; the scenario and custom invariants go in `irt.sim.ts` |
 | Run the room host and site locally on http://127.0.0.1:7350 | `npx irt dev` |
 | See a local room's connections, state, private state, entities, recent messages and calls, and tick profile | While `npx irt dev` runs, open http://127.0.0.1:7350/v1/dev/, or `curl -s http://127.0.0.1:7350/v1/dev/rooms/<project>/<room>` for JSON |
 | Typecheck, check that the room bundles, and get its schema hash | `npx irt build` |
+| Turn a 3D level exported as `.glb` into a collision file for `trimesh()` in `@irtio/physics/rapier3d`, with its named empty nodes as `points`; room code imports the `.bin`, the client fetches it, and the level's body takes `shapeKey: () => level.hash` | `npx irt physics bake level.glb`, with `--simplify 0.05` to merge vertices within 5 cm |
 | Typecheck only (`npm test` doesn't) | `npm run typecheck` |
 | Deploy: build, upload, make live | `npx irt deploy` |
 | Upload without going live | `npx irt deploy --no-live` |
+| With a GitHub repository linked in the dashboard, each push to its branch is built and made live, and each pull request's schema is checked: list the build jobs, or read one's log | `npx irt builds`, `npx irt builds logs <id>` |
 | Read room host logs, such as a stopped room's error | `npx irt logs`, `npx irt logs --follow`, or one room's with `--room <id>` |
 | See each deployed build's players, errors and tick cost (average and longest tick) | `npx irt stats`, or `npx irt stats --build <id>` by minute |
 | List, create, delete rooms | `npx irt rooms list`, `npx irt rooms create <id>`, `npx irt rooms delete <id>` |
 | Send a room's `fetch` handler an HTTP request, as a backend does | `npx irt rooms fetch <id> /path --method POST --data '<json>'` |
+| Work on local or deployed rooms | While `npx irt dev` runs in the project, `irt rooms list`, `show`, `profile`, `send` and `fetch` use its rooms, saying so on stderr; add `--remote` for the deployed project's, and `--local` in a script that means local rooms. `create` and `delete` refuse under `irt dev`: a local room is created when a client first connects |
 | Set a secret, seen by room code as `env` on each hook's context | `npx irt secrets set <name> <value>` |
 | Create the project in the account | `npx irt projects create <slug>` |
 | Reinstall or update this skill | `npx irt skill install --force` |
 
 If the IRT MCP server is connected (the user adds it with
 `claude mcp add irt -- npx -y @irtio/cli mcp`), use its `project_status`,
-`list_rooms`, `get_room_state` and `tail_logs` to see what's deployed and running. Its
+`list_rooms`, `get_room_state`, `tail_logs`, and for a linked GitHub repository
+`list_build_jobs` and `get_build_job_log`, to see what's deployed and running. Its
 tools that change rooms, builds or bans exist only when the user started
 it with `npx irt mcp --allow-writes`; don't ask for that unless the task
 needs it.
@@ -64,11 +73,23 @@ user installs it with `npm install -D @irtio/playtest playwright` and
 (`definePlaytest`), named by `playtest.module` in `irt.config.ts` and
 never inside the site's files. See https://irt.io/docs/tools/playtest.
 
-`irt login` needs a person at a browser; ask the user to run it. CI uses
-`IRT_TOKEN` set to a project API key instead. Run `npm test` after
+`irt login` needs a person at a browser, and its code expires 10 minutes
+after it's printed. Don't run plain `irt login` in the background: run
+`npx irt login --no-wait`, give the user the link it prints and when it
+expires, and once they say they approved it, run `npx irt login --finish`.
+A user without an account signs up at the link first; if the code
+expires meanwhile, start again. CI uses `IRT_TOKEN` set to a project API
+key instead. Run `npm test` after
 every change to room code, `npx irt simulate` after changes to interest,
 ownership or prediction, and `npx irt build` before saying a change is
 ready to deploy. Don't deploy unless the user asked.
+
+Every account can deploy. A Hobby account with no credit, as a new one
+is, runs on free usage: 1 room awake at a time, 4 connections in a room
+and 2 room-hours a day. Any credit, a gift link's included, lifts those
+limits: a `standard` room then takes 64 connections, and usage past 2
+room-hours a day is paid from credit. `npx irt whoami` prints the
+balance; check it before telling the user how many can play.
 
 ## Hook shapes
 
@@ -80,7 +101,10 @@ handlers do: `onCreate({ room })`, `onWake(wake, { room })`,
 `onTick({ room, dt })`, `onHibernate({ room })`, write handlers
 `(write, { room, connection, entity })`, bot `start(bot, { room })` and
 `tick(bot, { room, dt })`, and interest `keysOf(entity, { room })` and
-`around(conn, { room })`. Destructure only what you use. Every context
+`around(conn, { room })`. `keysOf`, of interest and audiences, can be one
+function per entity kind, `{ hero: (hero) => [...], monster: (m) => [...] }`,
+each typed with its kind's entity, since `e.kind === Hero` doesn't narrow;
+a kind left out has no keys. Destructure only what you use. Every context
 has `env`, the project's secrets, and `signal`, which aborts once the room
 has hibernated or stopped. A backend reaches a room with an HTTP request
 that `fetch(request, { room })` answers with a `Response`, such as
@@ -102,14 +126,20 @@ that `fetch(request, { room })` answers with a `Response`, such as
    trusted IDs. `room.privatePlayers()` lists who has one. State no client
    may see, such as a deck's order, goes in entities of a kind declared
    `entity(..., { hidden: true })`, which are saved but never sent to any
-   connection; don't hide data with `interest`. `conn.data`, `room.data`
+   connection; don't hide data with `interest`. Fields only some players
+   may get, such as an enemy's health, are `restricted` in `entity()`:
+   the owner gets them, and `audiences` on `defineRoom` gives them to
+   connections that share a key with the entity, such as teammates and
+   spectators; the rest hold defaults. `conn.data`, `room.data`
    and module variables are not saved. Module variables are shared by
    every room in the process: keep only constants and code there.
 3. **`onJoin` must reuse the player's existing entity.** After a crash the
    room restarts from room state and `onJoin` runs again with no `onLeave`
-   first. Look it up by an `owner` field or `room.entities.ownedBy`.
+   first. Look it up by a `player` key field or `room.entities.ownedBy`.
 4. **`onLeave`, then `onPlayerLeave` for every present player, run before
-   every hibernation.** Delete a player's avatar in `onPlayerLeave`, or
+   every hibernation**, which waits up to 5 s for their promises and the
+   data calls they start, so saving player data there is kept. Delete a
+   player's avatar in `onPlayerLeave`, or
    give an owned avatar's kind `onOwnerLeave: "delete"`. Otherwise
    `onPlayerLeave` runs at the next tick after `client.close()`, or 10 s
    after a dropped connection with no new one, so a dropped network
@@ -132,7 +162,10 @@ that `fetch(request, { room })` answers with a `Response`, such as
    `defineCalls({ buy: call({ item: "string" }) })` so the room checks
    them (or a `parse` per call), inputs in the stepper's `parseInput`,
    owner writes in a handler per kind in `writes`. Return early to
-   reject; don't throw from `onMessage`.
+   reject; don't throw from `onMessage`. A call whose handler returns a
+   value needs `.returns<Reply>()`; in a JavaScript schema such as
+   `web/schema.js`, cast it in JSDoc instead:
+   `/** @type {import("@irtio/client").CallDeclaration<{ ms: number }, { rank: number }>} */ (call({ ms: "u32" }).returns())`.
 7. **Pick the right channel.** State sync for anything continuous;
    `room.send`/`broadcast` and `client.send` for events; `client.calls.name(args)`
    and handlers `name(args, { room, connection })` in `calls` for request and reply; ownership (`entity(..., { writable })`
@@ -147,7 +180,7 @@ that `fetch(request, { room })` answers with a `Response`, such as
    arguments: no `Math.random`, `Date.now` or module state. Time rules use
    `tick`, and the shared state is `world.get(0)` on both sides. Pass
    `predict({ idle })` so a standing player sends no inputs. Declare fields only
-   the owner's prediction reads, such as a car's velocity, `ownerOnly`. Don't move the
+   the owner's prediction reads, such as a car's velocity, `restricted`. Don't move the
    predicted entity in `onTick`. Don't make stepper-driven fields writable.
    On the client, draw timers the stepper times by `tick` against
    `prediction.tick`, the local player's timeline; `client.tick` stops in
@@ -155,7 +188,12 @@ that `fetch(request, { room })` answers with a `Response`, such as
    `step`, since replays run it again: list a kind in the schema's
    `events`, `world.emit(Shot, { x }, { by: player })` in the step, and
    handle it with `prediction.onEvent(Shot, { predict, confirm, reject,
-   unpredicted })`; `world.live` is false on replays.
+   unpredicted })`; `world.live` is false on replays. Create and delete
+   entities an input makes, such as a dropped bomb, in the step with
+   `world.create(Bomb, values, { by: player })` and `world.delete(e)`, and
+   draw them from `prediction.all(Bomb)` each frame, so the player sees
+   them at once; `prediction.onSpawnResolved` gives the room's ID. Create
+   from timers in `onTick`, and never store a spawn's ID in a field.
 9. **Calls aren't retried.** A call that fails by timeout or disconnect may
    have run. Make state-changing calls safe to repeat. Reject a call for a
    game rule with `throw new CallRejected(message)` from `@irtio/room`; any
@@ -165,8 +203,14 @@ that `fetch(request, { room })` answers with a `Response`, such as
    In the client's `handoff` event, `e.detail.as(matchSchema)` gives the
    new room's client typed for its schema; it throws if the hash differs,
    or the handoff's error if the client couldn't connect.
-   A handoff moves each player at most 6 times a minute; a `HandoffFailed`
-   with `reason` `limit` lists who was over in `players`.
+   `to: { type, room: id }` hands people into the room of that ID,
+   creating it if it doesn't exist, for a world of zones; a person given
+   as `{ player, data }` brings `data` to the next room's
+   `connection.handoff` in `onJoin`. A handoff that creates or wakes a
+   room moves each player at most 3 times a minute, while one into an
+   active room counts apart, 60 times a minute;
+   a `HandoffFailed` with `reason` `limit` lists who was over in
+   `players`.
 10. **Time in ticks.** Store `endsAt = room.tick + seconds * tickRate` in
     room state and compare in `onTick`. Room code's timers don't survive
     hibernation and don't follow the test clock. Ticks run for 30 s after
@@ -176,7 +220,8 @@ that `fetch(request, { room })` answers with a `Response`, such as
     For a deadline that must pass with no one connected, such as a turn
     that times out after a day, store it as `room.now()` milliseconds and
     `room.setAlarm` it: `onAlarm` runs then, waking the room if it's
-    hibernated. One alarm a room; set it to the earliest deadline.
+    hibernated. Give each deadline its own alarm with
+    `room.setAlarm(at, { name })`; `onAlarm({ name })` runs once for each.
     A room whose players stay connected but rarely act, such as a turn-based
     game or a chat, can set `sleep: { after: 30_000 }` on its definition:
     it hibernates while the router holds its connections, and the next
@@ -190,7 +235,9 @@ that `fetch(request, { room })` answers with a `Response`, such as
     `migrations[version]` converting plain `RoomState`. Adding fields or
     kinds doesn't. Never edit a released migration.
     `npx irt migrate create <name>` compares the schema with the live
-    build's and prints the next step, with each change it needs to handle.
+    build's and prints the next step, with each change it needs to handle;
+    `--against <room ID>` compares with a room's room state under
+    `irt dev` instead, and `--against <file>` with a saved state's file.
 13. **Check shots where the shooter saw the target.** Record the fields a
     hit check reads with `defineHistory(Kind, ["x", "y"])` listed in
     `defineRoom({ history })`, send the shot in the input, and check it
@@ -216,13 +263,18 @@ that `fetch(request, { room })` answers with a `Response`, such as
 
 ## Client rules
 
-- `await connect("forest-7", { schema })` before using `room.state`,
-  `send` or `room.calls`. `"forest-7"` is a room URL relative to the
-  page's project URL, from its `<meta name="irt-project">`, which `irt
-  dev` and the project's site add to every page; `irt deploy` prints the
-  project URL, `https://rooms.irt.io/<project>/`. A page hosted
-  elsewhere adds the tag itself or passes a full room URL. Never
-  hard-code a router, region or `location.origin`.
+- `` await connect(`${PROJECT}forest-7`, { schema }) `` before using
+  `room.state`, `send` or `room.calls`. `connect` takes the whole room
+  URL, and `createRoom`, `joinByCode`, `listPublic`, `quickJoin` and
+  `dataClient` take the project URL first, as
+  `createRoom(PROJECT, { joinCode: true })`; a relative URL such as
+  `"forest-7"` is a `TypeError`. `PROJECT` comes from `web/project.js`, which `irt init`
+  writes: `irt dev`'s, `http://<host>:7350/<project>/`, while the page is
+  served from this machine or the local network, and the deployed
+  project URL, which `irt deploy` prints, otherwise. Build a room URL
+  from an ID in a link with `new URL(id, PROJECT)`, which escapes it. The
+  UI kit's elements that find rooms need `project="<project URL>"`.
+  Never hard-code a router, region or `location.origin`.
 - The SDK reconnects by itself. Don't reconnect on `close`. Reload only
   on 4004. Show a message on 4012 (the player connected elsewhere) and
   offer a rejoin on 4011.
@@ -259,15 +311,17 @@ that `fetch(request, { room })` answers with a `Response`, such as
 - `room.stats` counts messages and bytes in and out by message type
   (`received.state`, `sent.input`, ...) and has `lastUpdate`, the last
   state update's size; use it to measure a deployed game's traffic.
-- `dataClient()`, or `room.playerData`,
+- `dataClient(PROJECT)`, or `room.playerData`,
   `room.collection` and `room.leaderboard` on a connected client, reach
   the same data over HTTP for the client's own player, with no room
   needed. A guest is the same player there and in rooms. For a
-  leaderboard on a start screen, turn on
-  `players.readLeaderboardsWithoutToken`: `top()` then needs no guest.
+  leaderboard on a start screen, `top()` needs no guest while
+  `players.guests` is on; with guests off, turn on
+  `players.readLeaderboardsWithoutToken` for the same.
 - To show players a clip without a backend, make it with
   `room.clip({ seconds, share: true })`, broadcast `{ room: room.id,
-  clip }`, and load it with `loadClip({ room, clip, token })` from
+  clip }`, and load it with
+  `loadClip({ room: new URL(message.room, room.project), clip, token })` from
   `@irtio/client/replay`, which tries a 404 again for
   about 4 seconds while the clip is written. A recording with
   `private: true` can't share clips.
@@ -309,7 +363,7 @@ test("a move reaches the other player", async () => {
   const bob = await t.connect({ player: "bob" });
   alice.send({ type: "move", x: 1 });
   await t.host.tick();
-  expect(bob.view(Player)).toContainEqual(expect.objectContaining({ owner: "alice", x: 1 }));
+  expect(bob.view(Player)).toContainEqual(expect.objectContaining({ player: "alice", x: 1 }));
 });
 ```
 
@@ -339,10 +393,11 @@ functions, `{ buy(args): Promise<reply> }`, instead of the whole client.
 | 4001 | Token expired or invalid, or guests off | New token; check `players.guests` |
 | 4002 | Room never created, or deleted, and `players.createRooms` off | Create it first |
 | 4004 | Client schema differs from the room's build | Rebuild the client from the same schema module; call `reloadForNewBuild()`, which reloads once, never in a loop |
-| 4005 | Over 120 messages a second or 64 KB | Send less; use state sync |
+| 4005 | Over 240 messages a second or 64 KB | Send less; use state sync |
 | 4006 | `onJoin` threw, or `kick` | `npx irt logs` |
 | 4007 | Room code threw and the room stopped | `npx irt logs`; fix, test, deploy |
 | 4012 | Same player connected again | Expected with two tabs with `guest: "browser"` |
 | 4013 | Player banned from the project | Tell the player |
-| 4014 | Room code banned the player with `room.ban` | Show `reason`; other rooms still take them |
-| 4015 | Room is of another type than the client's `type`, as a match a lobby or `createRoom({ type })` made, or the build has no such type | `reason` says which; for a room of another type it names the type to pass, as `connect({ ..., type: "match" })` |
+| 4014 | Room code banned the player with `room.ban`, or their network with `network: true` | Show `reason`; other rooms still take them |
+| 4015 | Room is of another type than the client's `type`, as a match a lobby or `createRoom(project, { type })` made, or the build has no such type | `reason` says which; for a room of another type it names the type to pass, as `connect({ ..., type: "match" })` |
+| 4016 | The account is on free usage and at one of its limits | `reason` names the limit; adding credit lifts it |

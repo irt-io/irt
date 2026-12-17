@@ -60,7 +60,7 @@ A daily puzzle with a board kept as `"best"` submits the player's move count wit
 // puzzle-moves.ts
 import { dataClient } from "@irtio/client";
 
-const board = dataClient().leaderboard("puzzle-moves");
+const board = dataClient("https://rooms.irt.io/my-game/").leaderboard("puzzle-moves");
 
 export async function solved(moves: number, puzzle: number) {
   const kept = await board.submit(moves, { meta: { puzzle } });

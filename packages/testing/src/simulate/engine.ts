@@ -1,10 +1,11 @@
-import type { Calls, Entity, EntityJSON, Kind, Misprediction, Prediction, RoomClient, Stepper } from "@irtio/client";
+import { type Calls, type Entity, type EntityJSON, IrtError, type Kind, type Misprediction, type Prediction, type RoomClient, type Stepper } from "@irtio/client";
 import type { NetworkConditions } from "@irtio/client/dev";
-import type { ProjectSettings } from "@irtio/protocol";
-import { type Connection, type HookContext, MAX_ROOM_STATE, type RoomDefinition, type WakeInfo } from "@irtio/room";
+import { CloseCode, PRIVATE_ID, type ProjectSettings, ROOM_STATE_LIMITS, type World } from "@irtio/protocol";
+import { type Connection, type CreateContext, type HookContext, MAX_ROOM_STATE, type RoomDefinition, type WakeInfo } from "@irtio/room";
 import { type RoomRuntime, UNTICKED_REPLAY_RATE } from "@irtio/room/host";
 import {
   accepted,
+  ClockStalledError,
   createTestHost,
   type EntityValues,
   entityValues,
@@ -13,14 +14,18 @@ import {
   RoomStoppedError,
   type RoomView,
   roomView,
+  type ViewCache,
   same,
+  seededRandom,
   type TestClient,
   type TestHost,
+  type TestHostOptions,
   type TestRoom,
   values,
   viewDifferences,
 } from "../index.js";
-import { type Behaviour, type Bot, type Check, cheat, type Sim, type Simulation, type SpawnOptions, walk } from "./script.js";
+import { restrictedLeaks } from "../checks.js";
+import { type Behaviour, type Bot, type Check, cheat, idle, type Sim, type Simulation, type SpawnOptions, specProblem, walk, walkMisfit } from "./script.js";
 
 export type { EntityValues } from "../index.js";
 
@@ -31,7 +36,11 @@ const DEFAULT_MAX_MISPREDICTIONS = 10;
 const TRACED_FAILURES = 20;
 /** Mispredictions of one bot written to the trace; the rest are only counted. */
 const TRACED_MISPREDICTIONS = 20;
-const ROOM_ID = "sim";
+const DEFAULT_ROOM_ID = "sim";
+/** Bots the summary names as refused or closed; the trace has the rest. */
+const SUMMARIZED_CLOSES = 5;
+/** Seconds between the `limits` checks that encode room state whole rather than read `stateSize`. */
+const EXACT_SIZE_EVERY = 10;
 const BUILT_IN = ["visibility", "prediction", "owned-writes", "room-errors", "limits", "reconnects", "convergence", "cheats", "bandwidth", "script"];
 
 export type Status = "pass" | "fail" | "skip";
@@ -46,6 +55,21 @@ export interface Failure {
   stack?: string;
 }
 
+/** A bot the room refused as it joined, or whose connection closed for good while the run went on. */
+export interface Closed {
+  player: string;
+  tick: number;
+  code: number;
+  /** The close reason, or for a refusal the client's error message, which ends with the reason. */
+  reason: string;
+  refused: boolean;
+}
+
+/** A simulation that couldn't start, such as one whose room couldn't be created with a join code. */
+export class SimulationError extends Error {
+  override name = "SimulationError";
+}
+
 export interface InvariantResult {
   name: string;
   status: Status;
@@ -55,6 +79,13 @@ export interface InvariantResult {
   /** One line on what was checked or found. */
   detail: string;
   first?: Failure;
+}
+
+/** Milliseconds at the 50th and 95th percentile and the most. */
+export interface Spread {
+  p50: number;
+  p95: number;
+  max: number;
 }
 
 export interface SimulationResult {
@@ -69,15 +100,32 @@ export interface SimulationResult {
   firstFailure: Failure | undefined;
   /** Average bytes per second for each connected player, down from the room and up to it. */
   traffic: { down: number; up: number };
-  /** Milliseconds of wall time the run took, and per tick for the room and every client. */
-  wall: { total: number; tick: { p50: number; p95: number; max: number } };
+  /**
+   * Milliseconds of wall time the run took, and per tick: `tick` for the room and every client,
+   * `room` for the room's own code (hooks, stepper, interest and state updates), and `overhead` for
+   * the rest of a tick, simulate's clients, records and invariant checks.
+   */
+  wall: { total: number; tick: Spread; room: Spread; overhead: Spread };
+  /** What the run did instead of what the simulation left to its defaults, and what to change. */
+  hints: string[];
+  /** The bots the room refused, and those whose connection it closed for good, other than by `bot.close()`, in order. */
+  closed: Closed[];
 }
 
 export interface SimulateOptions {
   /** The project rooms run in, for logs and tokens. Default "sim". */
   project?: string;
-  /** The project's settings, as irt.config.ts declares them. */
+  /** The project's settings in place of `config.settings`; a room type's own size still wins over rooms.size. */
   settings?: ProjectSettings;
+  /**
+   * The project's config, the default export of irt.config.ts. Its settings apply, and the room
+   * type `type` names gives the room its `size`, `maxPlayers` and `retention`, as `createTestHost` takes them.
+   */
+  config?: TestHostOptions["config"];
+  /** The room type in `config.rooms` the simulated room is. Defaults to "default". */
+  type?: string;
+  /** Room code's `env`. Empty when left out. */
+  env?: Record<string, string>;
   /** Receives each trace line, in order. */
   trace?: (line: Record<string, unknown>) => void;
 }
@@ -90,6 +138,36 @@ interface UpdateRecord extends RoomView {
   seq: number;
   /** The run's tick when the room sent it. */
   tick: number;
+}
+
+/** The window `maxMispredictions` counts in. */
+const MISPREDICTION_WINDOW_SECONDS = 60;
+/**
+ * How near a misprediction's tick, before or after, a contact with another player's entity makes
+ * it one: a contact the room saw but the client didn't, since it stepped the other entity without
+ * its input, shows in the steps replayed from the room's state a tick or so later.
+ */
+const CONTACT_SECONDS = 0.25;
+/** How long a contact is kept: no state a prediction replays from is older. */
+const CONTACT_KEPT_SECONDS = 5;
+/** The optional Stepper methods a prediction calls, which `watchContacts` passes on to the stepper itself. */
+const STEPPER_METHODS = ["parseInput", "save", "load", "release", "status", "attached", "pulled", "touching", "disturbed"] as const;
+
+interface Missed extends Misprediction {
+  entity: number | undefined;
+  /**
+   * Whether a step of the prediction touched another player's entity, as its stepper's
+   * `disturbed()` says, within CONTACT_SECONDS of the misprediction's tick.
+   */
+  contact: boolean;
+}
+
+/** A bot's prediction, as the prediction invariant counts its mispredictions. */
+interface Mark {
+  /** Mispredictions since the bot's behaviours last ran, which a snap() leaves out. */
+  pending: Missed[];
+  /** The ticks of the steps of the prediction in which its roots touched another player's entity. */
+  touched: Set<number>;
 }
 
 /** The last state update a client applied, and the connection it came on. */
@@ -123,17 +201,6 @@ class Tally {
   constructor(readonly name: string) {}
 }
 
-function rng(seed: number, stream: number): () => number {
-  let s = (Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(stream + 1, 0xc2b2ae35)) >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 function percentile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   return Math.round(sorted[Math.max(0, Math.ceil(q * sorted.length) - 1)]! * 1000) / 1000;
@@ -142,13 +209,28 @@ function percentile(sorted: number[], q: number): number {
 class SimBot implements Bot {
   readonly data: Record<string, any> = {};
   readonly predictions: Prediction<any, any>[] = [];
+  /** Each prediction's mispredictions since the bot's last frame, and when it last touched another player's entity. */
+  readonly marks = new Map<Prediction<any, any>, Mark>();
   readonly joinedAt: number;
   leftAt: number | undefined;
   /** The bot's own network, when it has one instead of the simulation's. */
   network: NetworkConditions | undefined;
+  /** Mispredictions counted against `maxMispredictions`: not snapped, and not from contact. */
   mispredictions = 0;
+  /** The ticks of those counted within the last MISPREDICTION_WINDOW_SECONDS, and the most there have been. */
+  recent: number[] = [];
+  peak = 0;
+  /** The newest counted. */
+  last: Missed | undefined;
+  /** Mispredictions left out of `mispredictions` because the bot snapped them, and because they came from contact. */
+  snapped = 0;
+  contacts = 0;
+  /** The ticks of those from contact within the last MISPREDICTION_WINDOW_SECONDS, and the most there have been. */
+  recentContacts: number[] = [];
+  peakContacts = 0;
+  /** Whether every stepper the bot predicts with has `disturbed()`, so its contacts are told apart. */
+  seesContacts = true;
   overBudget = false;
-  lastMisprediction: (Misprediction & { entity: number | undefined }) | undefined;
   /** Mispredictions seen as they happened, of which the first TRACED_MISPREDICTIONS are traced. */
   mispredicted = 0;
   overMispredicted = false;
@@ -168,12 +250,13 @@ class SimBot implements Bot {
     readonly behaviours: readonly Behaviour[],
   ) {
     this.joinedAt = run.tick;
-    this.random = rng(run.seed, index);
+    this.random = seededRandom(run.seed, index);
     this.calls = test.client.calls;
     // The client is ready, so it has applied its first update.
     this.held = { generation: test.client.generation, update: test.client.update, connection: test.client.connection };
     test.client.addEventListener("update", (e) => (this.held = { generation: test.client.generation, update: e.detail.update, connection: test.client.connection }));
     test.client.addEventListener("open", (e) => e.reconnected && run.restored(this));
+    test.client.addEventListener("close", (e) => this.leftAt === undefined && run.closed({ player, tick: run.tick, code: e.code, reason: e.reason, refused: false }));
   }
 
   get client(): RoomClient {
@@ -225,15 +308,88 @@ class SimBot implements Bot {
     opts: { sample: (prediction: Prediction<I, K>) => I; find?: (client: RoomClient) => Entity<K> | undefined },
   ): Prediction<I, K> {
     const find = opts.find ?? (() => this.own() as Entity<K> | undefined);
-    const p = this.client.predict(stepper, { find, sample: opts.sample });
+    const mark: Mark = { pending: [], touched: new Set() };
+    let bubble = (): ReadonlySet<number> => new Set();
+    const p = this.client.predict(this.watchContacts(stepper, mark, () => bubble()), { find, sample: opts.sample });
+    bubble = () => p.bubble;
+    this.marks.set(p, mark);
+    // A respawn or teleport the bot snaps is a misprediction by design, as the prediction's
+    // drift takes it, so snap() leaves out what landed since the bot's behaviours last ran.
+    const snap = p.snap.bind(p);
+    p.snap = () => {
+      const n = mark.pending.length;
+      if (n > 0) {
+        mark.pending = [];
+        this.snapped += n;
+        this.run.trace({ type: "snap", tick: this.run.tick, player: this.player, entity: p.entity?.id ?? null, mispredictions: n });
+      }
+      snap();
+    };
+    const near = Math.ceil(CONTACT_SECONDS * this.run.rate);
     p.addEventListener("mispredict", ({ detail: m }) => {
-      this.lastMisprediction = { ...m, entity: p.entity?.id };
+      for (const tick of mark.touched) if (tick < m.tick - near) mark.touched.delete(tick);
+      const missed: Missed = { ...m, entity: p.entity?.id, contact: [...mark.touched].some((tick) => tick <= m.tick + near) };
+      mark.pending.push(missed);
       if (this.mispredicted++ < TRACED_MISPREDICTIONS) {
-        this.run.trace({ type: "mispredict", tick: m.tick, player: this.player, entity: p.entity?.id ?? null, fields: m.fields, delta: m.delta });
+        this.run.trace({ type: "mispredict", tick: m.tick, player: this.player, entity: p.entity?.id ?? null, fields: m.fields, delta: m.delta, contact: missed.contact });
       }
     });
     this.predictions.push(p);
     return p;
+  }
+
+  /**
+   * The stepper, noting in `mark` each step of the prediction's world in which its roots touched
+   * another player's entity, which the stepper's `disturbed()` finds as it does for the bubble.
+   * The stepper's own methods run on the stepper, so a class's private fields work.
+   */
+  private watchContacts<I>(stepper: Stepper<I>, mark: Mark, bubble: () => ReadonlySet<number>): Stepper<I> {
+    if (!stepper.disturbed) {
+      this.seesContacts = false;
+      return stepper;
+    }
+    const run = this.run;
+    let broken = false;
+    const watched: Stepper<I> = {
+      step(world, inputs, dt, tick) {
+        stepper.step(world, inputs, dt, tick);
+        const roots = world.roots;
+        if (broken || !roots?.length) return;
+        try {
+          // As for the prediction's own call: what's in the bubble, or joins it in this step, is predicted.
+          const found: unknown = stepper.disturbed!(world, new Set([...roots, ...bubble(), ...(stepper.touching?.(world) ?? [])]));
+          if (!Array.isArray(found)) throw new TypeError(`it returned ${found === null || typeof found !== "object" ? String(found) : `a ${found.constructor?.name ?? "object"}`}, not an array of entity IDs`);
+          if (found.some((id) => roots.includes(id as number))) mark.touched.add(tick);
+        } catch (e) {
+          broken = true;
+          run.hint(`the stepper's disturbed() failed on the prediction's bubble, so no misprediction was counted as contact: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      },
+    };
+    for (const name of STEPPER_METHODS) {
+      const method = stepper[name] as ((...args: unknown[]) => unknown) | undefined;
+      if (method) (watched as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => method.apply(stepper, args);
+    }
+    return watched;
+  }
+
+  /** Ends the bot's frame: mispredictions that landed before it count once it has had the chance to snap them. */
+  frame(): void {
+    const kept = this.run.tick - CONTACT_KEPT_SECONDS * this.run.rate;
+    for (const mark of this.marks.values()) {
+      for (const tick of mark.touched) if (tick < kept) mark.touched.delete(tick);
+      for (const m of mark.pending) {
+        if (m.contact) {
+          this.contacts++;
+          this.recentContacts.push(m.tick);
+          continue;
+        }
+        this.mispredictions++;
+        this.recent.push(m.tick);
+        this.last = m;
+      }
+      mark.pending = [];
+    }
   }
 
   own(): Entity | undefined {
@@ -284,6 +440,11 @@ class Run {
   /** In the order the room sent them. */
   private readonly records = new Map<string, UpdateRecord>();
   private latest: UpdateRecord | undefined;
+  private readonly viewCache: ViewCache = new WeakMap();
+  /** Milliseconds of wall time spent in the room's own code, and in recording what it held, since the run began. */
+  private roomMs = 0;
+  private recordMs = 0;
+  private inRoom = false;
   /** Records taken so far. */
   recorded = 0;
   private readonly history: number;
@@ -296,27 +457,42 @@ class Run {
   private readonly tallies = new Map<string, Tally>();
   private lastTick = 0;
   private stopped = false;
+  /** Bots that tried to join, refused ones included, which names and seeds the next. */
+  private tried = 0;
+  private readonly closes: Closed[] = [];
   private peakState = 0;
+  /** What the limits invariant holds room state to: the option, else what the room's size holds. */
+  private stateLimit = MAX_ROOM_STATE;
+  private stopReported = false;
   private peakEntities = 0;
   private cheatWrites = 0;
   private readonly lines: ((line: Record<string, unknown>) => void) | undefined;
+  /** Whether the room's schema has a kind with restricted fields, which the visibility invariant checks each client's access to. */
+  private readonly restricted: boolean;
+  /** Why the default `walk()` can't drive the room's stepper, when it can't. */
+  private readonly misfit: string | undefined;
+  private readonly hints: string[] = [];
 
   constructor(
     readonly sim: Simulation<any, any, any, any>,
     readonly opts: SimulateOptions,
   ) {
     this.seed = sim.seed ?? 1;
-    this.random = rng(this.seed, -1);
+    this.random = seededRandom(this.seed, -1);
     this.lines = opts.trace;
     const user = sim.room;
     this.tickRate = user.tickRate ?? 0;
     this.rate = user.tickRate ?? UNTICKED_REPLAY_RATE;
     this.history = this.rate * 5;
+    // A run with no scenario should pass on a game whose input isn't { dx, dy }, as on one driven
+    // by calls walk() doesn't make, rather than fail every bot as it starts.
+    this.misfit = user.stepper ? walkMisfit(user.schema?.input) : undefined;
+    this.restricted = user.schema?.entities.some((k) => k.restricted) ?? false;
     // Every runtime starts with onCreate or onWake, before its first flush. A room woken from
     // sleep gets its connections back without onJoin, so onJoin alone would miss its flushes.
     this.def = {
       ...user,
-      onCreate: (ctx: HookContext) => {
+      onCreate: (ctx: CreateContext) => {
         this.watch(ctx.room as unknown as RoomRuntime);
         return user.onCreate?.(ctx);
       },
@@ -334,17 +510,24 @@ class Run {
         return r.then(() => this.record(ctx.room as unknown as RoomRuntime));
       },
     };
-    this.host = createTestHost(this.def, { project: opts.project ?? "sim", settings: opts.settings });
-    this.room = this.host.room(ROOM_ID);
+    this.host = createTestHost(this.def, { project: opts.project ?? "sim", settings: opts.settings, config: opts.config, type: opts.type, env: opts.env });
+    this.room = this.host.room(sim.roomId ?? DEFAULT_ROOM_ID);
     for (const name of [...BUILT_IN, ...Object.keys(sim.invariants ?? {})]) {
       this.tallies.set(name, new Tally(name));
     }
   }
 
+  /** The room state limit of the room's size, as the local router gives a room of its type. */
+  private sizeLimit(): number {
+    const type = this.opts.config?.rooms?.[this.opts.type ?? "default"];
+    const size = (typeof type === "object" && "size" in type ? type.size : undefined) ?? (this.opts.settings ?? this.opts.config?.settings)?.rooms?.size ?? "standard";
+    return ROOM_STATE_LIMITS[size];
+  }
+
   /** The room's tick, or in a room without ticks the 20 Hz clock's, which goes on across a crash or a sleep. */
   get tick(): number {
     if (this.tickRate === 0) return Math.floor((this.host.clock.now() * this.rate) / 1000);
-    return this.host.runtime(ROOM_ID)?.tick ?? this.lastTick;
+    return this.host.runtime(this.room.id)?.tick ?? this.lastTick;
   }
 
   /** The tick a bot's view is of, for failures: the tick of its last update, or the run's in a room without ticks. */
@@ -354,6 +537,10 @@ class Run {
 
   trace(line: Record<string, unknown>): void {
     this.lines?.(line);
+  }
+
+  hint(text: string): void {
+    if (!this.hints.includes(text)) this.hints.push(text);
   }
 
   writeWindow(bot: SimBot): number {
@@ -377,12 +564,31 @@ class Run {
       this.record(rt);
       flush(betweenTicks);
     };
+    // The ways the room host runs the room's code, timed apart from the clients' and the checks'.
+    // A hook's work after its first await isn't counted, nor is a start, which runs before this.
+    for (const name of ["step", "flush", "flushNow", "housekeep", "receive", "open", "close", "api", "restore", "woke", "applyQueuedWrites", "closeAll"] as const) {
+      const run = (rt[name] as (...args: unknown[]) => unknown).bind(rt);
+      (rt as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+        if (this.inRoom) return run(...args);
+        const t0 = performance.now();
+        this.inRoom = true;
+        try {
+          return run(...args);
+        } finally {
+          this.inRoom = false;
+          this.roomMs += performance.now() - t0;
+        }
+      };
+    }
   }
 
   /** Records what the room holds under the update number its next update will carry. */
   private record(rt: RoomRuntime): void {
     this.watch(rt);
-    const rec: UpdateRecord = { ...roomView(rt), generation: rt.address.generation, update: rt.update + 1, seq: this.recorded++, tick: this.tick };
+    const t0 = performance.now();
+    const rec: UpdateRecord = { ...roomView(rt, this.viewCache), generation: rt.address.generation, update: rt.update + 1, seq: this.recorded++, tick: this.tick };
+    // A record made outside the room's code, as after an async onJoin, counts as simulate's already.
+    if (this.inRoom) this.recordMs += performance.now() - t0;
     this.records.set(this.key(rec.generation, rec.update), rec);
     this.latest = rec;
     this.peakEntities = Math.max(this.peakEntities, rec.entities.size);
@@ -440,24 +646,59 @@ class Run {
     return new Promise<T>((resolve, reject) => this.ops.push(() => op().then(resolve, reject)));
   }
 
-  spawn(opts: SpawnOptions = {}): Promise<SimBot> {
-    return this.queue(() => this.connect(opts));
+  /**
+   * What a bot runs when neither `spawn` nor the simulation gives it behaviours. A run left to its
+   * defaults passes on a game whose input isn't `{ dx, dy }`, as on one driven by calls walk()
+   * doesn't make, rather than failing every bot as it starts.
+   */
+  private behaviour(): Behaviour {
+    if (!this.misfit) return walk();
+    const hint = `${this.misfit}, so the bots ran idle(); give them a behaviour that calls bot.predict with your input`;
+    this.hint(hint);
+    return idle();
   }
 
-  private async connect(opts: SpawnOptions): Promise<SimBot> {
-    const index = this.bots.length;
+  spawn(opts: SpawnOptions = {}): Promise<SimBot> {
+    return this.queue(async () => {
+      const bot = await this.connect(opts);
+      if (typeof bot === "string") throw new Error(bot);
+      return bot;
+    });
+  }
+
+  /** Joins a bot, or says why the room refused it or stopped. */
+  private async connect(opts: SpawnOptions): Promise<SimBot | string> {
+    const index = this.tried++;
     const player = opts.player ?? `bot-${index + 1}`;
     const network = opts.network ?? this.sim.network;
-    const test = await this.room.connect({ player, meta: opts.meta, network, random: rng(this.seed, 10_000 + index) });
-    const given = opts.behaviour ?? this.sim.behaviour ?? walk();
+    let test;
+    try {
+      test = await this.room.connect({ player, meta: opts.meta, network, random: seededRandom(this.seed, 10_000 + index) });
+    } catch (e) {
+      if (e instanceof RoomStoppedError) {
+        this.roomStopped(e);
+        return `the room stopped: ${e.reason}`;
+      }
+      if (!(e instanceof IrtError) || e.code < 4000) throw e;
+      const reason = e.message.replace(/^connect .*? in room \S+ failed: /, "");
+      this.closes.push({ player, tick: this.tick, code: e.code, reason, refused: true });
+      this.trace({ type: "refused", tick: this.tick, player, code: e.code, reason });
+      return `the room refused ${player} with ${e.code}: ${reason}`;
+    }
+    const given = opts.behaviour ?? this.sim.behaviour ?? this.behaviour();
     const behaviours: Behaviour[] = Array.isArray(given) ? [...given] : [given as Behaviour];
-    if (index < (this.sim.cheaters ?? 0) && !behaviours.some((b) => b.name === "cheat")) behaviours.push(cheat());
+    if (this.bots.length < (this.sim.cheaters ?? 0) && !behaviours.some((b) => b.name === "cheat")) behaviours.push(cheat());
     const bot = new SimBot(this, index, player, test as TestClient, behaviours);
     bot.network = opts.network;
     this.bots.push(bot);
     this.trace({ type: "join", tick: this.tick, player, behaviours: behaviours.map((b) => b.name) });
     for (const b of behaviours) this.guard(`${b.name}.start for ${player}`, () => b.start?.(bot));
     return bot;
+  }
+
+  closed(c: Closed): void {
+    this.closes.push(c);
+    this.trace({ type: "closed", tick: c.tick, player: c.player, code: c.code, reason: c.reason });
   }
 
   private guard(what: string, fn: () => unknown): void {
@@ -473,10 +714,33 @@ class Run {
     this.fail("script", { tick: this.tick, players: [], message: `${what} threw: ${e instanceof Error ? e.message : String(e)}` });
   }
 
+  /** Ends the run on a room that stopped, as a failed invariant: limits when its state outgrew it. */
+  private roomStopped(e: RoomStoppedError): void {
+    this.stopped = true;
+    this.stopReported = true;
+    const tick = this.tickRate > 0 ? e.tick : this.tick;
+    this.trace({ type: "stopped", tick, reason: e.reason });
+    this.fail(/^room state is |would grow room state to .* past this room's limit/.test(e.reason) ? "limits" : "room-errors", { tick, players: [], message: `the room stopped: ${e.reason.split("\n")[0]}; the run stopped` });
+  }
+
+  /** Creates the room with a join code, as a client's `createRoom({ joinCode: true })` does. */
+  private async create(): Promise<void> {
+    try {
+      await this.host.createRoom({ id: this.room.id, joinCode: true });
+    } catch (e) {
+      throw new SimulationError(`simulate creates room ${this.room.id} with a join code as a client's createRoom() does, which failed: ${(e as Error).message}`);
+    }
+  }
+
   private crash(): Promise<void> {
     return this.queue(async () => {
       this.trace({ type: "crash", tick: this.tick });
-      await this.host.crash();
+      try {
+        await this.host.crash();
+      } catch (e) {
+        if (!(e instanceof RoomStoppedError)) throw e;
+        this.roomStopped(e);
+      }
     });
   }
 
@@ -521,14 +785,28 @@ class Run {
   }
 
   private checkVisibility(): void {
-    if (!this.def.interest) return;
+    if (!this.def.interest && !this.restricted) return;
     const t = this.tallies.get("visibility")!;
     for (const bot of this.bots) {
       if (!bot.connected || bot.client.readyState !== "open") continue;
       const rec = this.recordOf(bot);
-      if (!rec?.admitted?.has(bot.client.connection)) continue;
+      if (!rec) continue;
+      const interest = rec.admitted?.has(bot.client.connection) ?? false;
+      const access = this.restricted && (!rec.access || rec.access.has(bot.client.connection));
+      if (!interest && !access) continue;
       t.checks++;
-      for (const e of leaks(bot.client, rec)) {
+      for (const e of access ? restrictedLeaks(bot.client, rec) : []) {
+        const k = `${bot.player}:${e.id}:restricted`;
+        if (this.leaked.has(k)) continue;
+        this.leaked.add(k);
+        this.fail("visibility", {
+          tick: this.viewTick(bot),
+          players: [bot.player],
+          message: `${bot.player} holds ${e.kind} ${e.id}'s restricted ${e.fields.join(", ")}, which it has no access to at tick ${this.viewTick(bot)}: it doesn't own the entity and shares no audience key with it`,
+          entities: [entityValues(bot.client, rec, e.id)],
+        });
+      }
+      for (const e of interest ? leaks(bot.client, rec) : []) {
         const k = `${bot.player}:${e.id}`;
         if (this.leaked.has(k)) continue;
         this.leaked.add(k);
@@ -544,21 +822,26 @@ class Run {
 
   private checkPredictions(max: number): void {
     const t = this.tallies.get("prediction")!;
+    const from = this.tick - MISPREDICTION_WINDOW_SECONDS * this.rate;
     for (const bot of this.bots) {
       if (bot.predictions.length === 0) continue;
       t.checks++;
-      bot.mispredictions = bot.predictions.reduce((n, p) => n + p.mispredictions, 0);
-      if (bot.mispredictions <= max || bot.overMispredicted) continue;
+      bot.recent = bot.recent.filter((tick) => tick > from);
+      bot.peak = Math.max(bot.peak, bot.recent.length);
+      bot.recentContacts = bot.recentContacts.filter((tick) => tick > from);
+      bot.peakContacts = Math.max(bot.peakContacts, bot.recentContacts.length);
+      if (bot.recent.length <= max || bot.overMispredicted) continue;
       bot.overMispredicted = true;
       const id = bot.predictions.find((p) => p.entity)?.entity?.id;
       const rec = this.recordOf(bot);
-      const last = bot.lastMisprediction;
+      const last = bot.last;
       const fields = last?.fields.map((f) => (last.delta[f] === undefined ? f : `${f} by ${Number(last.delta[f]!.toPrecision(3))}`)).join(", ");
       const where = last ? `; the last at tick ${last.tick}${last.entity === undefined ? "" : ` on entity ${last.entity}`}, in ${fields}` : "";
+      const contacts = bot.seesContacts ? "" : "; give the stepper disturbed() to leave out contacts with other players' entities";
       this.fail("prediction", {
         tick: this.viewTick(bot),
         players: [bot.player],
-        message: `${bot.player}'s prediction mispredicted ${bot.mispredictions} times, more than ${max}${where}`,
+        message: `${bot.player}'s prediction mispredicted ${bot.recent.length} times within a minute, more than ${max}${where}${contacts}`,
         entities:
           id === undefined
             ? undefined
@@ -579,7 +862,7 @@ class Run {
         continue;
       }
       const e = bot.client.entities.get(w.id);
-      if (!e || bot.client.entities.ownerOf(e) !== bot.player) continue;
+      if (!e || (w.id !== PRIVATE_ID && bot.client.entities.ownerOf(e) !== bot.player)) continue;
       // The room may have applied the write and then a later one, so look for it in every update
       // since, a wake's new generation included.
       const held = this.records.get(this.key(bot.held.generation, bot.held.update));
@@ -587,7 +870,7 @@ class Run {
       const seen = [...this.records.values()]
         .filter((r) => r.seq >= w.after && r.seq <= held.seq)
         .sort((a, b) => a.seq - b.seq)
-        .map((r) => r.entities.get(w.id));
+        .map((r) => this.written(r, bot, w.id));
       if (seen.length === 0 || seen.some((r) => r === undefined)) continue;
       if (w.cheat) {
         this.checkCheat(w, seen.at(-1)!.kind, seen.some((r) => same(r!.values[w.field], w.value)));
@@ -604,6 +887,13 @@ class Run {
         entities: [entityValues(bot.client, rec, w.id)],
       });
     }
+  }
+
+  /** What a record holds of an entity a bot wrote: for the private state's ID, the bot's own. */
+  private written(r: UpdateRecord, bot: SimBot, id: number): { kind: string; values: Record<string, unknown> } | undefined {
+    if (id !== PRIVATE_ID) return r.entities.get(id);
+    const values = r.private[bot.player];
+    return values && { kind: bot.client.schema.private!.name, values };
   }
 
   /** A cheat write the room held at any tick since is a hole, even when it was corrected later. */
@@ -654,6 +944,8 @@ class Run {
     for (const log of this.errors.splice(0)) {
       this.trace({ type: "error", tick: this.tick, log });
       const msg = String(log.msg ?? "");
+      // roomStopped has failed an invariant for it already.
+      if (msg === "room stopped" && this.stopReported) continue;
       const limit = /left out$|presence; this player has none$/.test(msg);
       const player = typeof log.player === "string" ? [log.player] : [];
       const error = typeof log.error === "string" ? `: ${log.error.split("\n")[0]}` : typeof log.reason === "string" ? `: ${log.reason.split("\n")[0]}` : "";
@@ -663,20 +955,28 @@ class Run {
     }
   }
 
-  private checkLimits(max: number): void {
-    const rt = this.host.runtime(ROOM_ID);
+  /**
+   * Checks room state's size against the limit. `stateSize` is kept as the room writes, but leaves
+   * out json changed in place and what only a base holds, such as the stepper's saved world, so
+   * with `exact` the room's base is encoded and measured instead.
+   */
+  private checkLimits(max: number | undefined, exact: boolean): void {
+    const rt = this.host.runtime(this.room.id);
     if (!rt) return;
     const t = this.tallies.get("limits")!;
     t.checks++;
-    let size: number;
-    try {
-      size = rt.base().length;
-    } catch (e) {
-      this.fail("limits", { tick: this.tick, players: [], message: (e as Error).message });
-      return;
+    let size = rt.stateSize;
+    if (exact) {
+      try {
+        size = rt.base().length;
+      } catch (e) {
+        this.fail("limits", { tick: this.tick, players: [], message: (e as Error).message });
+        return;
+      }
     }
     this.peakState = Math.max(this.peakState, size);
-    if (size > max) this.fail("limits", { tick: this.tick, players: [], message: `room state is ${size} bytes, over the ${max} allowed` });
+    this.stateLimit = max ?? rt.maxRoomState;
+    if (size > this.stateLimit) this.fail("limits", { tick: this.tick, players: [], message: `room state is ${size} bytes, over the ${this.stateLimit} allowed` });
   }
 
   private checkUser(): void {
@@ -704,7 +1004,10 @@ class Run {
       await (this.tickRate > 0 ? this.host.tick(1) : this.host.advance(1000 / this.rate));
     } catch (e) {
       this.stopped = true;
-      if (e instanceof RoomStoppedError) this.trace({ type: "stopped", tick: this.tickRate > 0 ? e.tick : this.tick, reason: e.reason });
+      if (e instanceof RoomStoppedError) this.roomStopped(e);
+      else if (e instanceof ClockStalledError) {
+        this.fail("script", { tick: this.tick, players: [], message: `tick ${this.tick} never finished: ${e.reason}; the run stopped`, stack: e.setAt });
+      }
       // A timer outside the room threw mid-tick, most likely a client's, such as a prediction
       // sending an input its sample returned, so the clock didn't finish the tick and the run
       // can't go on. The stack says whose it was.
@@ -753,11 +1056,13 @@ class Run {
     const started = performance.now();
     const sim = this.sim;
     const players = sim.players ?? DEFAULT_PLAYERS;
-    const ticks = sim.ticks ?? DEFAULT_SECONDS * this.rate;
+    // Rounded first, so 8.3 s at 30 Hz is 249 ticks and not 250 from 249.00000000000003.
+    const ticks = sim.ticks ?? Math.ceil(Number(((sim.seconds ?? DEFAULT_SECONDS) * this.rate).toFixed(6)));
+    this.stateLimit = sim.maxRoomState ?? this.sizeLimit();
     const maxMispredictions = sim.maxMispredictions ?? DEFAULT_MAX_MISPREDICTIONS;
-    const maxRoomState = sim.maxRoomState ?? MAX_ROOM_STATE;
+    const maxRoomState = sim.maxRoomState;
     const maxTickBytes = sim.maxTickBytes;
-    const behaviours = sim.behaviour ?? walk();
+    const behaviours = sim.behaviour ?? this.behaviour();
     this.trace({
       type: "start",
       seed: this.seed,
@@ -766,6 +1071,8 @@ class Run {
       players,
       behaviours: (Array.isArray(behaviours) ? behaviours : [behaviours as Behaviour]).map((b) => b.name),
       network: sim.network ?? null,
+      room: this.room.id,
+      joinCode: sim.joinCode ?? false,
       interest: this.def.interest !== undefined,
       stepper: this.def.stepper !== undefined,
       invariants: [...this.tallies.keys()],
@@ -788,11 +1095,19 @@ class Run {
       }
       errorLog(...args);
     };
-    Math.random = rng(this.seed, -2);
+    Math.random = seededRandom(this.seed, -2);
     Date.now = () => this.host.clock.wall();
     const wall: number[] = [];
+    const room: number[] = [];
+    const overhead: number[] = [];
     try {
-      await this.room.wake();
+      if (sim.joinCode) await this.create();
+      try {
+        await this.room.wake();
+      } catch (e) {
+        if (!(e instanceof RoomStoppedError)) throw e;
+        this.roomStopped(e);
+      }
       for (let i = 0; i < players && !this.stopped; i++) await this.connect({});
       const start = this.tick;
       const drops = Array.from({ length: sim.drops ?? 0 }, () => start + Math.floor(ticks * (0.1 + 0.8 * this.random()))).sort((a, b) => a - b);
@@ -822,7 +1137,8 @@ class Run {
       const extra = Math.max(...this.bots.map((b) => this.writeWindow(b)), this.rate);
       for (let n = 0; n < ticks + extra && !this.stopped; n++) {
         const settling = n >= ticks;
-        for (const op of this.ops.splice(0)) await op();
+        for (const op of this.ops.splice(0)) if (!this.stopped) await op();
+        if (this.stopped) break;
         this.settle();
         if (!settling) {
           while (drops.length > 0 && drops[0]! <= this.tick) {
@@ -834,13 +1150,20 @@ class Run {
             if (!bot.connected || bot.client.readyState !== "open") continue;
             for (const b of bot.behaviours) if (b.tick) this.guard(`${b.name}.tick for ${bot.player}`, () => b.tick!(bot));
           }
+          // Not once the behaviours have stopped, since a bot can't snap a misprediction then.
+          for (const bot of this.bots) bot.frame();
         }
         const t0 = performance.now();
+        const [room0, record0] = [this.roomMs, this.recordMs];
         await this.step();
-        wall.push(performance.now() - t0);
+        const stepped = performance.now() - t0;
+        const own = this.roomMs - room0 - (this.recordMs - record0);
+        wall.push(stepped);
+        room.push(own);
+        const t1 = performance.now();
         this.checks(maxMispredictions, maxTickBytes);
         if ((n + 1) % this.rate === 0) {
-          this.checkLimits(maxRoomState);
+          this.checkLimits(maxRoomState, (n + 1) % (EXACT_SIZE_EVERY * this.rate) === 0);
           const down = this.bots.reduce((s, b) => s + b.test.bytesReceived, 0);
           const up = this.bots.reduce((s, b) => s + b.test.bytesSent, 0);
           this.trace({
@@ -854,29 +1177,36 @@ class Run {
           bytesDown = down;
           bytesUp = up;
         }
+        overhead.push(stepped - own + performance.now() - t1);
       }
       this.checkErrors();
       this.checkWrites(true);
-      this.checkLimits(maxRoomState);
+      this.checkLimits(maxRoomState, true);
       if (!this.stopped) this.checkConvergence();
     } finally {
       console.error = errorLog;
       Math.random = random;
       Date.now = dateNow;
     }
-    return this.result(ticks, players, maxMispredictions, maxRoomState, maxTickBytes, performance.now() - started, wall);
+    return this.result(ticks, players, maxMispredictions, maxTickBytes, performance.now() - started, { wall, room, overhead });
   }
 
-  private result(ticks: number, players: number, maxMispredictions: number, maxRoomState: number, maxTickBytes: number | undefined, total: number, wall: number[]): SimulationResult {
+  private result(ticks: number, players: number, maxMispredictions: number, maxTickBytes: number | undefined, total: number, times: { wall: number[]; room: number[]; overhead: number[] }): SimulationResult {
     const end = this.tick;
     const seconds = this.bots.reduce((s, b) => s + ((b.leftAt ?? end) - b.joinedAt) / this.rate, 0);
     const down = this.bots.reduce((s, b) => s + b.test.bytesReceived, 0);
     const up = this.bots.reduce((s, b) => s + b.test.bytesSent, 0);
     const t = (name: string) => this.tallies.get(name)!;
-    if (!this.def.interest) t("visibility").skipped = "the room has no interest, so every client sees every entity";
+    if (!this.def.interest && !this.restricted) t("visibility").skipped = "the room has no interest or restricted fields, so every client is sent every entity whole";
     if (this.tickRate === 0) t("prediction").skipped = "the room has no ticks, so nothing predicts";
-    else if (t("prediction").checks === 0) t("prediction").skipped = "no bot predicted; walk predicts when the room has a stepper";
-    if (t("owned-writes").checks === 0) t("owned-writes").skipped = "no bot wrote an owned entity with bot.write";
+    else if (t("prediction").checks === 0) {
+      const ran = [...new Set(this.bots.flatMap((b) => b.behaviours.map((x) => x.name)))];
+      const named = ran.length === 0 ? "no behaviour" : ran.length === 1 ? ran[0] : `${ran.slice(0, -1).join(", ")} and ${ran.at(-1)}`;
+      t("prediction").skipped = this.misfit
+        ? "no bot predicted; give the bots a behaviour that calls bot.predict with your input"
+        : `no bot predicted; the bots ran ${named}, ${!this.def.stepper && ran.includes("walk") ? "and the room has no stepper for walk to predict with" : `which ${ran.length === 1 ? "doesn't" : "don't"} call bot.predict`}`;
+    }
+    if (t("owned-writes").checks === 0) t("owned-writes").skipped = "no bot wrote an owned entity or its private state with bot.write";
     if (t("reconnects").checks === 0) t("reconnects").skipped = "no bot reconnected; set drops or call bot.drop()";
     if (t("convergence").checks === 0) t("convergence").skipped = "no bot was connected at the end of the run";
     if (t("cheats").checks === 0) {
@@ -884,18 +1214,26 @@ class Run {
         this.cheatWrites > 0
           ? "no cheat write could be checked: the bots that made them reconnected or lost the entity first"
           : this.bots.some((b) => b.behaviours.some((x) => x.name === "cheat"))
-            ? "the cheating bots owned no entity with a writable number field"
+            ? "the cheating bots owned no entity, and had no private state, with a writable number field"
             : "no bot cheated; set cheaters or call bot.cheat";
     }
     const peakTick = Math.max(0, ...this.bots.map((b) => b.test.peakTickBytes?.bytes ?? 0));
     if (maxTickBytes === undefined) t("bandwidth").skipped = `no budget set; the most sent to one connection in a tick was ${peakTick} bytes; set maxTickBytes`;
-    const mispredictions = this.bots.map((b) => b.mispredictions);
+    const mispredictions = this.bots.reduce((n, b) => n + b.mispredictions, 0);
+    const peak = Math.max(0, ...this.bots.map((b) => b.peak));
+    const snapped = this.bots.reduce((n, b) => n + b.snapped, 0);
+    const contacts = this.bots.reduce((n, b) => n + b.contacts, 0);
+    const left = [snapped > 0 && `${snapped} the bots snapped`, contacts > 0 && `${contacts} from contact with other players' entities`].filter(Boolean);
+    const peakContacts = Math.max(0, ...this.bots.map((b) => b.peakContacts));
+    if (peakContacts > maxMispredictions) {
+      this.hint(`${peakContacts} of one bot's mispredictions within a minute were left out as contact, more than the ${maxMispredictions} allowed; if the stepper's disturbed() reports more than real contact, they hide real ones`);
+    }
     const detail: Record<string, () => string> = {
-      visibility: () => `${t("visibility").checks} client views checked against the room's interest`,
-      prediction: () => `${mispredictions.reduce((a, b) => a + b, 0)} mispredictions, at most ${Math.max(0, ...mispredictions)} for one bot (allowed ${maxMispredictions})`,
+      visibility: () => `${t("visibility").checks} client views checked against the room's ${[this.def.interest && "interest", this.restricted && "restricted fields"].filter(Boolean).join(" and ")}`,
+      prediction: () => `${mispredictions} mispredictions, at most ${peak} within a minute for one bot (allowed ${maxMispredictions})${left.length > 0 ? `, not counting ${left.join(" and ")}` : ""}`,
       "owned-writes": () => `${t("owned-writes").checks} owned writes applied or corrected`,
       "room-errors": () => `${t("room-errors").failures} errors logged by the room`,
-      limits: () => `room state peaked at ${this.peakState} bytes (allowed ${maxRoomState}), ${this.peakEntities} entities`,
+      limits: () => `room state peaked at ${this.peakState} bytes (allowed ${this.stateLimit}), ${this.peakEntities} entities`,
       reconnects: () => `${t("reconnects").checks} reconnects restored the room's state`,
       convergence: () => `${t("convergence").checks} bots held what the room sent them at the end`,
       cheats: () => `${t("cheats").checks} cheat writes refused or changed by the room`,
@@ -916,7 +1254,10 @@ class Run {
     });
     const failures = invariants.flatMap((i) => (i.first ? [i.first] : []));
     const firstFailure = failures.sort((a, b) => a.tick - b.tick)[0];
-    const sorted = [...wall].sort((a, b) => a - b);
+    const spread = (xs: number[]) => {
+      const sorted = [...xs].sort((a, b) => a - b);
+      return { p50: percentile(sorted, 0.5), p95: percentile(sorted, 0.95), max: percentile(sorted, 1) };
+    };
     const result: SimulationResult = {
       passed: firstFailure === undefined,
       seed: this.seed,
@@ -926,12 +1267,14 @@ class Run {
       invariants,
       firstFailure,
       traffic: { down: seconds > 0 ? Math.round(down / seconds) : 0, up: seconds > 0 ? Math.round(up / seconds) : 0 },
-      wall: { total: Math.round(total), tick: { p50: percentile(sorted, 0.5), p95: percentile(sorted, 0.95), max: percentile(sorted, 1) } },
+      wall: { total: Math.round(total), tick: spread(times.wall), room: spread(times.room), overhead: spread(times.overhead) },
+      hints: this.hints,
+      closed: this.closes,
     };
     for (const bot of this.bots) {
       if (bot.mispredicted > TRACED_MISPREDICTIONS) this.trace({ type: "mispredicts", tick: end, player: bot.player, traced: TRACED_MISPREDICTIONS, total: bot.mispredicted });
     }
-    this.trace({ type: "end", tick: end, passed: result.passed, invariants, firstFailure: firstFailure ?? null, traffic: result.traffic, wall: result.wall });
+    this.trace({ type: "end", tick: end, passed: result.passed, invariants, firstFailure: firstFailure ?? null, traffic: result.traffic, wall: result.wall, hints: result.hints, closed: result.closed });
     return result;
   }
 }
@@ -946,6 +1289,8 @@ export function simulate<S extends Kind<any>, P extends Kind<any>, D extends obj
   sim: Simulation<S, P, D, C>,
   opts: SimulateOptions = {},
 ): Promise<SimulationResult> {
+  const problem = specProblem(sim);
+  if (problem) return Promise.reject(new Error(problem));
   return new Run(sim as unknown as Simulation<any, any, any, any>, opts).go();
 }
 
@@ -961,6 +1306,15 @@ export function summarize(r: SimulationResult): string[] {
     lines.push(`  ${i.status === "fail" ? "FAIL" : i.status}  ${i.name.padEnd(width)}  ${i.detail}${count}`);
   }
   lines.push(`  traffic per player: ${(r.traffic.down / 1024).toFixed(2)} KB/s down, ${(r.traffic.up / 1024).toFixed(2)} KB/s up`);
-  lines.push(`  wall time per tick: p50 ${r.wall.tick.p50} ms, p95 ${r.wall.tick.p95} ms, max ${r.wall.tick.max} ms`);
+  const spread = (s: Spread) => `p50 ${s.p50} ms, p95 ${s.p95} ms, max ${s.max} ms`;
+  lines.push(`  room's own time per tick: ${spread(r.wall.room)}`);
+  lines.push(`  simulate's own time per tick: ${spread(r.wall.overhead)} (its clients and checks)`);
+  // A room that stops closes every bot with RoomStopped, which says nothing more bot by bot.
+  const stopped = r.closed.filter((c) => !c.refused && c.code === CloseCode.RoomStopped);
+  if (stopped.length > 0) lines.push(`  the room stopped at tick ${stopped[0]!.tick}, closing ${stopped.length} ${stopped.length === 1 ? "bot" : "bots"} with ${CloseCode.RoomStopped}${stopped[0]!.reason ? `: ${stopped[0]!.reason}` : ""}`);
+  const closed = r.closed.filter((c) => !stopped.includes(c));
+  for (const c of closed.slice(0, SUMMARIZED_CLOSES)) lines.push(`  ${c.player} was ${c.refused ? "refused" : "closed"} at tick ${c.tick} with ${c.code}${c.reason ? `: ${c.reason}` : ""}`);
+  if (closed.length > SUMMARIZED_CLOSES) lines.push(`  and ${closed.length - SUMMARIZED_CLOSES} more bots refused or closed; see the trace`);
+  for (const hint of r.hints) lines.push(`  hint: ${hint}`);
   return lines;
 }

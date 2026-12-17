@@ -3,9 +3,11 @@ import { TestClock, testRoom } from "@irtio/testing";
 import { describe, expect, it } from "vitest";
 import { decodeFrame, encodeFrame, type HostFrame, type ParentFrame, ROOM_HOST_VERSION } from "./frames.js";
 import { RoomHost } from "./host.js";
-import { defineCalls, defineRoom, defineSchema, entity, PRESENCE_GRACE, type Room, type RoomDefinition, WOKEN_WAIT } from "./index.js";
+import { defineCalls, defineRoom, defineSchema, entity, PRESENCE_GRACE, PRIVATE_RETENTION, type Room, type RoomDefinition, WOKEN_WAIT } from "./index.js";
+import { decodeRoomState } from "./store.js";
 
 const START = Date.UTC(2026, 10, 7);
+const HOUR = 3_600_000;
 
 const schema = defineSchema({
   state: entity("table", { turn: "u32" }),
@@ -130,6 +132,64 @@ describe("sleeping rooms", () => {
     expect(log.slice(2)).toEqual(["leave alice seat 1", "player leave alice"]);
   });
 
+  it("keep a room with retention none asleep with connections held past the hour a hibernated one is kept", async () => {
+    const log: string[] = [];
+    const room = testRoom(napRoom(log, {}, 1000), { startAt: START, settings: { rooms: { retention: "none" } } });
+    const alice = await room.connect({ player: "alice" });
+    const first = alice.client.calls.move();
+    await room.host.advance(100);
+    expect(await first).toBe(1);
+    await room.host.advance(1500);
+    expect(alice.client.asleep).toBe(true);
+    await room.host.advance(3 * HOUR);
+    expect(room.status).toBe("hibernated");
+
+    const reply = alice.client.calls.move();
+    await room.host.advance(100);
+    expect(await reply).toBe(2);
+    await alice.close();
+    await room.host.advance(29_000);
+    expect(room.status, "an empty room doesn't sleep").toBe("active");
+    await room.host.advance(2000);
+    expect(room.status).toBe("not created");
+  });
+
+  it("wake a room with retention none when its last held connection closes, and delete it 30 s later", async () => {
+    const log: string[] = [];
+    const room = testRoom(napRoom(log, {}, 1000), { startAt: START, settings: { rooms: { retention: "none" } } });
+    const alice = await room.connect({ player: "alice" });
+    await room.host.advance(1500);
+    expect(alice.client.asleep).toBe(true);
+
+    await alice.close();
+    await room.host.advance(100);
+    expect(room.status).toBe("active");
+    expect(log.slice(1)).toEqual(["wake message slept=true "]);
+    await room.host.advance(PRESENCE_GRACE);
+    expect(log.slice(2)).toEqual(["leave alice seat 1", "player leave alice"]);
+    await room.host.advance(29_000 - PRESENCE_GRACE);
+    expect(room.status).toBe("active");
+    await room.host.advance(2000);
+    expect(room.status).toBe("not created");
+  });
+
+  it("wake for the last connection closing while the room goes to sleep, as a host daemon does", async () => {
+    const log: string[] = [];
+    let release = () => {};
+    const onHibernate = () => new Promise<void>((resolve) => (release = resolve));
+    const room = testRoom(napRoom(log, { onHibernate }, 1000), { startAt: START });
+    const alice = await room.connect({ player: "alice" });
+    await room.host.advance(1500);
+    expect(room.status).toBe("hibernating");
+
+    await alice.close();
+    release();
+    await room.host.advance(100);
+    expect(room.status).toBe("active");
+    await room.host.advance(PRESENCE_GRACE + 100);
+    expect(log.slice(1)).toEqual(["wake message slept=true ", "leave alice seat 1", "player leave alice"]);
+  });
+
   it("send every client its full update at the wake in a room without ticks, though the wake changed nothing", async () => {
     const log: string[] = [];
     const calls = { move: () => 0, nap: (_: unknown, { room }: { room: Room }) => room.hibernate({ keepConnections: true }) };
@@ -162,26 +222,32 @@ describe("sleeping rooms", () => {
     expect(room.status).toBe("active");
   });
 
-  it("stay awake while the alarm is due within 2 minutes", async () => {
+  it("sleep with the alarm due within 2 minutes, and wake for it with no one leaving", async () => {
     const log: string[] = [];
     const room = testRoom(
       napRoom(log, {
         onCreate({ room: r }: { room: Room }) {
           r.setAlarm(r.now() + 90_000);
         },
-        onAlarm() {
-          log.push("alarm");
+        onAlarm({ at }: { at: number }, { room: r }: { room: Room }) {
+          log.push(`alarm ${at - START} at ${r.now() - START}`);
         },
       }),
       { startAt: START },
     );
-    await room.connect({ player: "alice" });
-    await room.host.advance(60_000);
-    expect(room.status).toBe("active");
-    await room.host.advance(40_000);
-    expect(log).toContain("alarm");
+    const alice = await room.connect({ player: "alice" });
     await room.host.advance(6000);
     expect(room.status).toBe("hibernated");
+    expect(alice.client.asleep).toBe(true);
+
+    await room.host.advance(80_000);
+    expect(room.status).toBe("hibernated");
+    await room.host.advance(5000);
+    expect(log).toEqual(["join alice", "wake alarm slept=true alice:1", "alarm 90000 at 90000"]);
+    expect(room.status).toBe("active");
+    expect(alice.client.asleep).toBe(false);
+    await room.host.advance(6000);
+    expect(room.status, "asleep again once quiet").toBe("hibernated");
   });
 
   it("wake with connection data over 4 KB of JSON as {}", async () => {
@@ -203,6 +269,65 @@ describe("sleeping rooms", () => {
     alice.send("wake");
     await room.host.advance(100);
     expect(log).toEqual(["[{}]"]);
+  });
+});
+
+describe("private state through a sleep", () => {
+  const cards = defineSchema({
+    state: entity("table", { turn: "u32" }),
+    private: entity("hand", { cards: "u32" }),
+    calls: defineCalls<{ move(): number }>(),
+  });
+  // The game ends two days after the first join, by an alarm.
+  const cardRoom = defineRoom({
+    schema: cards,
+    sleep: { after: 5000 },
+    onJoin(conn, { room }) {
+      room.private(conn).cards = 7;
+      if (room.alarm === undefined) room.setAlarm(room.now() + 48 * HOUR);
+    },
+    onAlarm(_alarm, { room }) {
+      room.state.turn = 100;
+    },
+    calls: {
+      move(_, { room }) {
+        room.state.turn += 1;
+        return room.state.turn;
+      },
+    },
+  });
+
+  it("keeps a held player's private state when a call wakes the room after more than privateRetention", async () => {
+    const room = testRoom(cardRoom, { startAt: START });
+    const alice = await room.connect({ player: "alice" });
+    await room.host.advance(6000);
+    expect(alice.client.asleep).toBe(true);
+    await room.host.advance(PRIVATE_RETENTION + HOUR);
+    expect(await room.settle(alice.client.calls.move())).toBe(1);
+    expect(room.status).toBe("active");
+    expect(alice.client.private?.cards).toBe(7);
+    expect(Object.keys(room.stored().private)).toEqual(["alice"]);
+  });
+
+  it("keeps a held player's private state when an alarm wakes the room after more than privateRetention", async () => {
+    const room = testRoom(cardRoom, { startAt: START });
+    const alice = await room.connect({ player: "alice" });
+    await room.host.advance(6000);
+    expect(alice.client.asleep).toBe(true);
+    await room.host.advance(49 * HOUR);
+    expect(room.status).not.toBe("stopped");
+    expect(await room.settle(alice.client.calls.move())).toBe(101);
+    expect(alice.client.private?.cards).toBe(7);
+  });
+
+  it("wakes a room with no private kind after more than privateRetention", async () => {
+    const room = testRoom(napRoom([]), { startAt: START });
+    const alice = await room.connect({ player: "alice" });
+    await room.host.advance(6000);
+    expect(alice.client.asleep).toBe(true);
+    await room.host.advance(PRIVATE_RETENTION + HOUR);
+    expect(await room.settle(alice.client.calls.move())).toBe(1);
+    expect(room.status).toBe("active");
   });
 });
 
@@ -390,6 +515,60 @@ describe("a room host waking a room from sleep", () => {
     host.handle({ type: "woken", room });
     await clock.advance(PRESENCE_GRACE);
     expect(log).toEqual(["wake connect slept=true ", "leave alice seat 1", "player leave alice"]);
+  });
+
+  it("counts privateRetention for a held connection that never came back from its onLeave, not from the sleep", async () => {
+    const retention = 60_000;
+    const log: string[] = [];
+    const hands = defineSchema({ state: entity("table", { turn: "u32" }), private: entity("hand", { cards: "u32" }) });
+    const def = napRoom(log, {
+      schema: hands,
+      privateRetention: retention,
+      onJoin(conn, { room }) {
+        room.private(conn).cards = 7;
+      },
+    });
+    const clock = new TestClock(START);
+    const frames: HostFrame[] = [];
+    const hibernate = async (host: RoomHost, room: typeof addr, sleep: boolean) => {
+      frames.length = 0;
+      host.handle({ type: "hibernate-room", room, sleep });
+      await clock.advance(0);
+      const f = frames.find((f) => f.type === "room-hibernated");
+      if (f?.type !== "room-hibernated") throw new Error("the room didn't hibernate");
+      return f.base;
+    };
+    const start = async (base: Uint8Array, generation: number) => {
+      const host = new RoomHost({ default: def }, (f) => frames.push(f), clock);
+      host.handle({ type: "parent-hello", version: ROOM_HOST_VERSION });
+      const room = { ...addr, generation };
+      host.handle({ type: "start-room", room, base, log: [], joinCode: null, maxSpeakers: null, size: "standard", reason: "message" });
+      await clock.advance(0);
+      return { host, room };
+    };
+    const first = await start(new Uint8Array(0), 1);
+    const hash = hands.hash;
+    for (const [connection, player] of [[1, "alice"], [2, "dave"]] as const) {
+      first.host.handle({ type: "open", room: first.room, connection, player, meta: "", schemaHash: hash, client: { protocol: PROTOCOL_VERSION, resume: 0 } });
+    }
+    await clock.advance(100);
+    const slept = await hibernate(first.host, first.room, true);
+
+    await clock.advance(10 * retention);
+    const woken = await start(slept, 2);
+    woken.host.handle({ type: "open", room: woken.room, connection: 7, player: "alice", meta: "", schemaHash: hash, client: { protocol: PROTOCOL_VERSION, resume: 1 }, slept: true });
+    woken.host.handle({ type: "woken", room: woken.room });
+    await clock.advance(PRESENCE_GRACE + 100);
+    expect(log).toContain("player leave dave");
+    await clock.advance(retention - 2000);
+    const base = await hibernate(woken.host, woken.room, false);
+    const kept = decodeRoomState(base, []);
+    expect(Object.keys(kept.private).sort()).toEqual(["alice", "dave"]);
+    expect(kept.private.dave).toEqual({ cards: 7 });
+
+    await clock.advance(3000);
+    const later = await start(base, 3);
+    expect(Object.keys(decodeRoomState(await hibernate(later.host, later.room, false), []).private)).toEqual(["alice"]);
   });
 
   it("round-trips the frames sleep adds", () => {

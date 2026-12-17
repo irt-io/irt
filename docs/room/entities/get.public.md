@@ -33,7 +33,7 @@ get(kind, key)
 
 The [`RoomEntity`](/docs/room/room-entity), or `undefined` when there's none.
 
-- `get(id)` gives [`room.state`](/docs/room/room/state) for ID 0, and `undefined` for an ID no live entity has. It never gives private state or a presence entry.
+- `get(id)` gives [`room.state`](/docs/room/room/state) for ID 0, which `@irtio/room` and `@irtio/client` export as `SHARED_ID`, and `undefined` for an ID no live entity has. It never gives private state or a presence entry.
 - `get(kind, key)` gives the entity typed as its kind, so its fields need no cast.
 
 ### Exceptions

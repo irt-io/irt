@@ -37,7 +37,7 @@ A client may do less than room code:
 - It gets and lists a collection's entries and reads a board with the collection's `clientRead: true`, or only the entries it owns with `clientRead: "own"`.
 - With `clientWrite: "own"`, it creates entries, changes and deletes its own, and submits its own score. `owner` is always the client's player, and a create past the collection's `maxOwn` rejects with `E_QUOTA`.
 - Its writes can't use `once`, which rejects with `E_INVALID`.
-- It makes at most 10 calls a second per address and per player, and an address gets at most 30 guests a minute for each project; past that, calls reject with `E_LIMIT`.
+- It makes at most 10 calls a second per address and per player, and an address gets at most 30 guests a minute for each project, and with guests off at most 60 leaderboard reads a minute without a token for each project; past that, calls reject with `E_LIMIT`.
 
 Nothing is cached on the client: every call goes to the router, and `refresh()` has nothing to drop. Calls reject with a [`DataError`](/docs/room/data-error), as [`dataClient()`](/docs/client/dataclient#description) describes.
 
@@ -51,7 +51,7 @@ The settings screen saves the player's volume as player data, and reports when t
 // settings.ts
 import { dataClient, DataError } from "@irtio/client";
 
-const data = dataClient();
+const data = dataClient("https://rooms.irt.io/my-game/");
 
 export async function saveVolume(volume: number) {
   try {

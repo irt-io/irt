@@ -61,6 +61,7 @@ export const DATA_STATUS: Record<DataErrorCode, number> = {
   E_INVALID: 400,
   E_FORBIDDEN: 403,
   E_UNKNOWN: 404,
+  E_NOT_FOUND: 404,
   E_VERSION: 409,
   E_TYPE: 409,
   E_QUOTA: 429,

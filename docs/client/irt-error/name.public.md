@@ -34,7 +34,7 @@ A string, one of:
 : The room or the join code doesn't exist: code 4002 and HTTP status 404.
 
 `QuotaExceededError`
-: A limit was reached: codes 4003 and 4009, and HTTP status 429.
+: A limit was reached: codes 4003, 4009 and 4016, and HTTP status 429.
 
 `VersionError`
 : The client's schema differs from the room build's: code 4004. A site client reloads with [`reloadForNewBuild()`](/docs/client/reloadfornewbuild).
@@ -60,7 +60,7 @@ A shop retries a purchase once when the room didn't answer in time. The purchase
 import { call, connect, defineCalls, defineSchema, IrtError } from "@irtio/client";
 
 const schema = defineSchema({ calls: defineCalls({ buy: call({ item: "string", order: "string" }) }) });
-const room = await connect("shop", { schema });
+const room = await connect("https://rooms.irt.io/my-game/shop", { schema });
 
 export async function buy(item: string) {
   const order = crypto.randomUUID();

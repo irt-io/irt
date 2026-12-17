@@ -33,7 +33,7 @@ None.
 
 A client whose schema differs from the room build's gets close code 4004, and an [`IrtError`](/docs/client/irt-error) named `VersionError`. The page is older than the live build, so reloading it loads the new site.
 
-A room still running an older build refuses the new site's clients with 4004 too, until it hibernates, so reloading on every 4004 would loop. `reloadForNewBuild()` keeps a mark in `sessionStorage` when it reloads and returns `false` while the mark is there. A client that becomes ready clears it.
+A room still running an older build refuses the new site's clients with 4004 too, until it hibernates, so reloading on every 4004 would loop. `reloadForNewBuild()` keeps a mark in `sessionStorage` when it reloads and returns `false` while the mark is there. A client that becomes ready clears it. That 4004's [`reason`](/docs/client/irt-error/reason) starts with `the room still runs build`, and the error's message says when the room moves: within a minute of its last player leaving under `rooms.buildUpdate: "hibernate"`, or at once with [`irt restart`](/docs/tools/cli#irt-restart-room-id). The message is for you, not your players: when `reloadForNewBuild()` returns `false`, show them your own words, such as "the game was just updated; try again in a minute", and offer to try again.
 
 Reload only for 4004. The client already reconnects after the close codes that allow it, and a 4015, a room of another type, isn't fixed by reloading.
 
@@ -49,7 +49,7 @@ import { connect, IrtError, reloadForNewBuild } from "@irtio/client";
 
 export async function join() {
   try {
-    return await connect("main");
+    return await connect("https://rooms.irt.io/my-game/main");
   } catch (e) {
     if (!(e instanceof IrtError) || e.name !== "VersionError") throw e;
     // The room still runs the older build until it hibernates

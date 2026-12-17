@@ -13,7 +13,7 @@ The **`maxPlayers`** read-only property of the [`Room`](/docs/room/room) interfa
 
 ## Value
 
-A number: the room type's `maxPlayers` from `irt.config.ts`, or, for a type without one, its room size's connection limit.
+A number: the `maxPlayers` the room was created with, from [`createRoom()`](/docs/client/createroom) or [`quickJoin()`](/docs/client/quickjoin); otherwise the room type's `maxPlayers` from `irt.config.ts`, or, for a type without one, its room size's connection limit. A room that a lobby, a party or [`room.handoff()`](/docs/room/room/handoff) made without `quickJoin` has its type's `maxPlayers` too, or the number of people and bots it handed off when that's more; for a type without `maxPlayers`, it has the number handed off.
 
 ## Description
 

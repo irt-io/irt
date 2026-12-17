@@ -106,15 +106,6 @@ string_id!(BuildId, "build ID", |s| {
         && !s.starts_with('.')
 });
 
-impl BuildId {
-    /// The build a project with no live build wakes its rooms on: it has no files, so its one
-    /// room type, `default`, is native with no schema. The control server's build IDs are
-    /// UUIDs, so no uploaded build has this ID.
-    pub fn empty() -> BuildId {
-        BuildId("empty".to_owned())
-    }
-}
-
 string_id!(PlayerId, "player ID", |s| (1..=134).contains(&s.len()));
 
 /// The prefix of a room's bots' player IDs, which no player token may have.
@@ -206,12 +197,12 @@ impl RoomSize {
         })
     }
 
-    /// Connections a room of this size accepts. Provisional until room sizes are measured.
+    /// Connections a room of this size accepts. Extra large is what one core holds in a crowded room.
     pub fn connection_limit(self) -> usize {
         match self {
             RoomSize::Small | RoomSize::Standard => 64,
             RoomSize::Large => 256,
-            RoomSize::ExtraLarge => 1024,
+            RoomSize::ExtraLarge => 512,
         }
     }
 
@@ -234,13 +225,38 @@ impl RoomSize {
         }
     }
 
+    /// Room state bytes a room of this size holds, so its state and the encoded copy a checkpoint
+    /// makes fit the heap its reservation brings.
+    pub fn max_room_state(self) -> usize {
+        const MB: usize = 1024 * 1024;
+        match self {
+            RoomSize::Small | RoomSize::Standard => 8 * MB,
+            RoomSize::Large => 16 * MB,
+            RoomSize::ExtraLarge => 32 * MB,
+        }
+    }
+
+    /// The largest base a room may save. Its room host refuses the writes that would grow room
+    /// state past `max_room_state`, but not growth they don't count, such as a migration, so a
+    /// base may run an eighth over.
+    pub fn room_state_ceiling(self) -> usize {
+        self.max_room_state() + self.max_room_state() / 8
+    }
+
+    /// The most base and log the host daemon holds for a room before stopping it: twice the
+    /// limit, kept small enough that a `start-room` carrying them fits its frame.
+    pub fn max_stored_state(self) -> usize {
+        (2 * self.max_room_state()).min(crate::MAX_STATE_FRAME - 2 * 1024 * 1024)
+    }
+
     /// Reservation units: what placement fits into a host's capacity. A unit is a quarter of
     /// a room host's one core, so no room reserves more than a room host can run.
     pub fn reservation(self) -> u64 {
         match self {
             RoomSize::Small => 0,
             RoomSize::Standard => 1,
-            RoomSize::Large | RoomSize::ExtraLarge => 4,
+            RoomSize::Large => 2,
+            RoomSize::ExtraLarge => 4,
         }
     }
 }

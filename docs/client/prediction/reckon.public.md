@@ -38,7 +38,7 @@ A [`Reckoner`](/docs/client/reckoner) for the kind and fields. Call its [`get()`
 
 Reckoning is for entities that move on their own, by rules the stepper knows, such as projectiles, falling crates and trains. [Interpolation](/docs/client/interpolator) draws remote entities a little behind the room's clock while the local player is predicted ahead of it, so a rocket the player dodges on screen would be drawn behind where the room has it. A reckoned rocket is drawn on the player's own timeline instead.
 
-Other players move only by their inputs, which the client doesn't have, so reckoning them shows the room's latest state with each update's jump: interpolate them. Each input carries when reckoned entities were last drawn, which the room reads as [`connection.reckonTick`](/docs/room/connection/reckontick) for lag compensation.
+Other players move by their inputs. In a room whose schema declares [`held`](/docs/room/defineschema), the client steps them with the input they last held, so reckon them: they're drawn where the room will have them, and contact with them is predicted. Without `held` the client doesn't have their inputs, so reckoning them shows the room's latest state with each update's jump: interpolate them. See [Predicting other players](/docs/client/guides/prediction#predicting-other-players). Each input carries when reckoned entities were last drawn, which the room reads as [`connection.reckonTick`](/docs/room/connection/reckontick) for lag compensation.
 
 ## Examples
 
@@ -63,7 +63,7 @@ const stepper = defineStepper<{ dy: number }>({
   },
 });
 
-const room = await connect("canyon", { schema });
+const room = await connect("https://rooms.irt.io/my-game/canyon", { schema });
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Pilot)].find((p) => p.owner === r.player),
   sample: () => ({ dy: 0 }),

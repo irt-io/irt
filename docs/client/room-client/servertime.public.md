@@ -23,7 +23,7 @@ None.
 
 ### Return value
 
-A number of milliseconds since the epoch, or `undefined` before the room's first answer to a ping, and from a router or room older than client protocol 3.
+A number of milliseconds since the epoch, once [`connect()`](/docs/client/connect) resolves. It's `undefined` before the room first accepts the connection, and, from a [self-hosted](/docs/tools/self-hosting) server running an `@irtio/room` of 5.5.1 or older, until the room first answers a ping.
 
 ### Exceptions
 
@@ -33,7 +33,7 @@ None.
 
 Use `serverTime()` for timing in real time, such as music, judging a key press or a lobby's countdown. It works in a room without ticks too, where it's the room's only clock.
 
-The client pings the room three times 100 ms apart after each `welcome`, then every 2 seconds, at gaps doubling from 200 ms while none has been answered, and each answer carries the room's clock when it answered. The client takes the answer with the smallest round trip of the last 8, adds half its round trip and carries the time on with its own clock. On a symmetric link, it's off by about a millisecond. Under `@irtio/testing`, it follows the test clock, as `room.now()` does.
+The server's welcome to each connection carries its clock, and the client adds half the round trip from its hello to the server's first reply, so the time is known before the first state arrives. The client then pings the room three times 100 ms apart, then every 2 seconds, at gaps doubling from 200 ms while none has been answered, and each answer carries the room's clock when it answered. From the first answer, the client takes the answer with the smallest round trip of the last 8, adds half its round trip and carries the time on with its own clock. On a symmetric link, it's off by about a millisecond. Under `@irtio/testing`, it follows the test clock, as `room.now()` does.
 
 Any clock estimated from round trips assumes half the round trip each way. When a link is slower one way, the clock is off by half the difference, and nothing in the round trip shows it: with 150 ms up and 0 ms down, `serverTime()` is 75 ms behind the room's. To correct for it, and for audio output latency, let each player calibrate an offset, such as by tapping along to a beat.
 
@@ -51,11 +51,11 @@ const Song = entity("song", { startedAt: "f64" });
 const schema = defineSchema({ state: Song });
 const BEAT_MS = 500;
 
-const room = await connect("stage", { schema });
+const room = await connect("https://rooms.irt.io/my-game/stage", { schema });
 
 addEventListener("keydown", () => {
   const now = room.serverTime();
-  // No answer to a ping yet, so the room's clock isn't known
+  // Only before connect() resolves
   if (now === undefined) return;
   const sinceBeat = (now - room.state.startedAt) % BEAT_MS;
   const off = Math.min(sinceBeat, BEAT_MS - sinceBeat);

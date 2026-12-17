@@ -22,18 +22,19 @@ export interface Bot<S extends Kind<any> = Kind, P extends Kind<any> = Kind, C e
   send(message: unknown, opts?: { unreliable?: boolean }): void;
   calls: RoomClient<S, P, C>["calls"];
   /**
-   * Sets writable fields of an entity the bot owns and checks that each write is applied or
-   * corrected by the room, rather than silently lost.
+   * Sets writable fields of an entity the bot owns, or of its private state, and checks that each
+   * write is applied or corrected by the room, rather than silently lost.
    */
   write<K extends Kind<any>>(entity: OwnedEntity<K>, values: { [N in WritableOf<K>]?: ValuesOf<K>[N] }): void;
   /**
-   * Sets writable fields of an entity the bot owns to values the room should refuse, as a
-   * modified client would, and fails the cheats invariant when the room applies one.
+   * Sets writable fields of an entity the bot owns, or of its private state, to values the room
+   * should refuse, as a modified client would, and fails the cheats invariant when the room applies one.
    */
   cheat<K extends Kind<any>>(entity: OwnedEntity<K>, values: { [N in WritableOf<K>]?: ValuesOf<K>[N] }): void;
   /**
    * Predicts an entity with a stepper, sampling an input each room tick. `find` defaults to `own`.
-   * The simulation counts the prediction's mispredictions.
+   * The simulation counts the prediction's mispredictions, leaving out those the bot snaps, as
+   * after a respawn, in the tick they land.
    */
   predict<I, K extends Kind<any> = Kind>(
     stepper: Stepper<I>,
@@ -114,17 +115,30 @@ export interface SimulationSpec<S extends Kind<any> = Kind, P extends Kind<any> 
    * counted on a 20 Hz clock.
    */
   ticks?: number;
+  /** Seconds to run once they have joined, in place of `ticks`. */
+  seconds?: number;
+  /** The room's ID, which room code reads as `room.id`. Default "sim". */
+  roomId?: string;
+  /** Creates the room with a join code before the bots join, as a client's `createRoom({ joinCode: true })` does. Default false. */
+  joinCode?: boolean;
   /** Seeds every bot's `random`, the network and `Math.random` in room code. Default 1. */
   seed?: number;
   /** Every bot's network, unless `spawn` gives one its own. Default none: messages arrive at once. */
   network?: NetworkConditions;
-  /** What each bot does. Default `walk()`. */
+  /**
+   * What each bot does. Default `walk()`, or `idle()` with a hint when the room's stepper takes
+   * an input kind `walk()` can't fill.
+   */
   behaviour?: Behaviour<S, P, C> | readonly Behaviour<S, P, C>[];
   /** Connections to drop at seeded random ticks, to check what reconnects restore. Default 0. */
   drops?: number;
-  /** Mispredictions each bot's predictions may have before the prediction invariant fails. Default 10. */
+  /**
+   * Mispredictions each bot's predictions may have within any minute before the prediction
+   * invariant fails, leaving out those the bot snaps and, with a stepper that has `disturbed()`,
+   * those from contact with other players' entities. Default 10.
+   */
   maxMispredictions?: number;
-  /** Room state bytes the limits invariant allows. Default the 32 MB a room stops at. */
+  /** Room state bytes the limits invariant allows. Default what the room's size holds, 8 MB for a standard room. */
   maxRoomState?: number;
   /** How many of the first bots to join also run `cheat()`. Default 0. */
   cheaters?: number;
@@ -147,9 +161,38 @@ export interface Simulation<S extends Kind<any> = Kind, P extends Kind<any> = Ki
 /** Declares a simulation of `room`, as the default export of `irt.sim.ts`. */
 export function defineSimulation<S extends Kind<any>, P extends Kind<any>, D extends object, C extends Calls<any>>(
   room: RoomDefinition<S, P, D, C>,
-  spec: SimulationSpec<S, P, D, C> = {},
+  // Only the room infers the types: a behaviour typed for any room, such as a plain `Behaviour`,
+  // would widen S to Kind, and a room's hooks and interest don't take a room of any state.
+  spec: NoInfer<SimulationSpec<S, P, D, C>> = {},
 ): Simulation<S, P, D, C> {
   return { ...spec, room };
+}
+
+const SPEC_FIELDS: Record<keyof Simulation, true> = {
+  room: true, players: true, ticks: true, seconds: true, roomId: true, joinCode: true, seed: true, network: true, behaviour: true, drops: true,
+  maxMispredictions: true, maxRoomState: true, cheaters: true, maxTickBytes: true, run: true, invariants: true,
+};
+
+/** What a room ID may be, as the router takes it. */
+const ROOM_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Why a simulation's fields can't run, or undefined when they can.
+ * @internal
+ */
+export function specProblem(sim: object): string | undefined {
+  const unknown = Object.keys(sim).filter((k) => !Object.hasOwn(SPEC_FIELDS, k));
+  if (unknown.length) {
+    const names = unknown.map((k) => JSON.stringify(k)).join(", ");
+    return `defineSimulation() has no field ${names}; its fields are ${Object.keys(SPEC_FIELDS).filter((k) => k !== "room").join(", ")}`;
+  }
+  const { ticks, seconds, roomId, joinCode } = sim as SimulationSpec;
+  if (roomId !== undefined && !(typeof roomId === "string" && ROOM_ID.test(roomId))) return `roomId is ${JSON.stringify(roomId)}; give 1 to 64 characters of A-Z, a-z, 0-9, _ and -`;
+  if (joinCode !== undefined && typeof joinCode !== "boolean") return `joinCode is ${JSON.stringify(joinCode)}; give true or false`;
+  if (ticks !== undefined && seconds !== undefined) return "defineSimulation() takes ticks or seconds, not both";
+  if (ticks !== undefined && !(Number.isInteger(ticks) && ticks > 0)) return `ticks is ${String(ticks)}; give a whole number of ticks above 0`;
+  if (seconds !== undefined && !(typeof seconds === "number" && seconds > 0 && Number.isFinite(seconds))) return `seconds is ${String(seconds)}; give a number of seconds above 0`;
+  return undefined;
 }
 
 /** Does nothing; the bot stays connected. */
@@ -176,6 +219,17 @@ interface Direction {
 
 /** Field types that hold -1, 0 and 1. */
 const SIGNED: readonly string[] = ["i8", "i16", "i32", "f32", "f64"];
+
+/**
+ * Why `walk()` can't predict with an input kind, naming the fields it can't fill, or undefined
+ * when it can.
+ * @internal
+ */
+export function walkMisfit(input: Kind | undefined): string | undefined {
+  const misfits = input?.fields.filter((f) => !["dx", "dy"].includes(f.name) || !SIGNED.includes(f.type)).map((f) => `${f.name} ${f.type}`) ?? [];
+  if (!input || misfits.length === 0) return undefined;
+  return `walk() predicts with { dx, dy } of -1, 0 or 1, which the input kind ${input.name} can't hold (${misfits.join(", ")})`;
+}
 
 function direction(bot: Bot<any, any, any>): Direction {
   const step = () => Math.floor(bot.random() * 3) - 1;
@@ -209,13 +263,8 @@ export function walk(opts: { turnEvery?: number } = {}): Behaviour<any, any, any
     start(bot) {
       bot.data.walk = direction(bot);
       if (!bot.stepper) return;
-      const input = bot.client.schema.input;
-      const misfits = input?.fields.filter((f) => !["dx", "dy"].includes(f.name) || !SIGNED.includes(f.type)).map((f) => `${f.name} ${f.type}`) ?? [];
-      if (input && misfits.length > 0) {
-        throw new Error(
-          `walk() predicts with { dx, dy } of -1, 0 or 1, which the input kind ${input.name} can't hold (${misfits.join(", ")}); give the bots a behaviour that calls bot.predict with your input`,
-        );
-      }
+      const misfit = walkMisfit(bot.client.schema.input);
+      if (misfit) throw new Error(`${misfit}; give the bots a behaviour that calls bot.predict with your input`);
       bot.predict(bot.stepper, { sample: () => bot.data.walk as Direction });
     },
     tick(bot) {
@@ -265,8 +314,8 @@ export function chat(opts: { every?: number; message?: (bot: Bot<any, any, any>)
 const CHEAT_JUMP = 1e6;
 
 /**
- * About once a second, writes one writable number field of an entity the bot owns to a value
- * of the field's type that no room should accept: an integer's range end farther from its
+ * About once a second, writes one writable number field of an entity the bot owns, or of its
+ * private state, to a value of the field's type that no room should accept: an integer's range end farther from its
  * value, or a float a million away. The cheats invariant then fails if the room applies it.
  */
 export function cheat(): Behaviour<any, any, any> {
@@ -275,11 +324,12 @@ export function cheat(): Behaviour<any, any, any> {
     tick(bot) {
       if (bot.random() >= 1 / rate(bot)) return;
       const targets: { entity: Entity; field: string; type: string }[] = [];
+      const numbers = (kind: Kind) => kind.fields.filter((f) => f.writable && (f.type in RANGES || f.type === "f32" || f.type === "f64"));
       for (const kind of bot.client.schema.entities) {
-        const fields = kind.fields.filter((f) => f.writable && (f.type in RANGES || f.type === "f32" || f.type === "f64"));
-        if (fields.length === 0) continue;
-        for (const e of bot.client.entities.mine(kind)) for (const f of fields) targets.push({ entity: e as unknown as Entity, field: f.name, type: f.type });
+        for (const e of bot.client.entities.mine(kind)) for (const f of numbers(kind)) targets.push({ entity: e as unknown as Entity, field: f.name, type: f.type });
       }
+      const own = bot.client.private as unknown as Entity | undefined;
+      if (own && bot.client.schema.private) for (const f of numbers(bot.client.schema.private)) targets.push({ entity: own, field: f.name, type: f.type });
       if (targets.length === 0) return;
       const { entity, field, type } = targets[Math.floor(bot.random() * targets.length)]!;
       const now = (entity as unknown as Record<string, number>)[field]!;

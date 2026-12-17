@@ -1,5 +1,6 @@
 import { IrtError } from "./client.js";
 import { type Clock, type Dial, defaultDial, httpBase, systemClock, type Transport } from "./transport.js";
+import { resolveConnect } from "./url.js";
 
 /** Network conditions for `simulateNetwork`, each way between the client and the router. */
 export interface NetworkConditions {
@@ -39,7 +40,7 @@ const PONG = 5;
  * development: it refuses rooms that aren't local unless `allowRemote` is set. Changes to
  * `conditions`' fields take effect from the next message, so a test can raise latency mid-game.
  */
-export function simulateNetwork(conditions: NetworkConditions, opts: SimulateOptions = {}): Dial {
+export function simulateNetwork(conditions: NetworkConditions, opts: SimulateOptions = {}): SimulatedDial {
   const read = () => {
     const { rttMs, jitterMs = 0, loss = 0, upShare = 0.5 } = conditions;
     if (!(rttMs >= 0) || !(jitterMs >= 0)) throw new RangeError(`rttMs and jitterMs must be 0 or more; got ${rttMs} and ${jitterMs}`);
@@ -48,17 +49,31 @@ export function simulateNetwork(conditions: NetworkConditions, opts: SimulateOpt
     return { rttMs, jitterMs, loss, upShare };
   };
   read();
-  return simulatedDial(read, opts);
+  const links = new Set<SimulatedLink>();
+  return Object.assign(simulatedDial(read, opts, links), {
+    drop() {
+      for (const link of [...links]) link.drop();
+    },
+  });
 }
 
-/** A simulated link's transport, which the dev panel can drop as a failing network would. */
+export interface SimulatedDial extends Dial {
+  /**
+   * Drops every connection open through this dial, as a failing network would: the client
+   * reconnects by itself, and the room sees a drop, not a leave. A connection still opening
+   * isn't dropped.
+   */
+  drop(): void;
+}
+
+/** @internal A simulated link's transport, which can be dropped as a failing network would drop it. */
 export interface SimulatedLink {
   drop(): void;
 }
 
 /**
- * `simulateNetwork` with conditions read for each message, so they can change while connected.
- * Each open link is in `links` until it closes.
+ * @internal `simulateNetwork` with conditions read for each message, so they can change while
+ * connected. Each open link is in `links` until it closes.
  */
 export function simulatedDial(conditions: () => Required<Omit<NetworkConditions, "upShare">> & Pick<NetworkConditions, "upShare">, opts: SimulateOptions = {}, links?: Set<SimulatedLink>): Dial {
   const dial = opts.dial ?? defaultDial;
@@ -82,10 +97,13 @@ export function simulatedDial(conditions: () => Required<Omit<NetworkConditions,
       host = "";
     }
     // Names under .localhost always resolve to loopback (RFC 6761).
-    if (!LOCAL.has(host) && !host.endsWith(".localhost") && !opts.allowRemote) {
+    const local = LOCAL.has(host) || host.endsWith(".localhost");
+    if (!local && !opts.allowRemote) {
       throw new IrtError(0, `simulateNetwork is for development and won't run against ${room}; use a room under irt dev, or pass allowRemote: true`);
     }
-    const inner = await dial(room);
+    // connect skips its resolver for a custom dial, and rooms.irt.io refuses to carry a room. A
+    // wrapped dial, such as @irtio/testing's in-memory one, reaches its rooms as they are named.
+    const inner = await dial(local || opts.dial ? room : await resolveConnect(httpBase(room)));
     const up = new Lane(clock);
     const down = new Lane(clock);
     const timers = new Set<unknown>();
@@ -108,8 +126,9 @@ export function simulatedDial(conditions: () => Required<Omit<NetworkConditions,
       drop: () => {
         stop();
         inner.onclose = () => {};
-        inner.close(1000, "dropped by the dev panel");
-        t.onclose(1006, "dropped by the dev panel");
+        // Not 1000, which tells the room the player left on purpose.
+        inner.close(3000, "dropped by the simulated network");
+        t.onclose(1006, "dropped by the simulated network");
       },
     };
     const t: Transport = {
@@ -118,6 +137,7 @@ export function simulatedDial(conditions: () => Required<Omit<NetworkConditions,
         if (!unreliable) up.push(clock.now() + delay(true), () => inner.send(data, false));
         else if (!lost()) later(true, () => inner.send(data, true));
       },
+      backedUp: () => inner.backedUp?.() ?? false,
       close: (code, reason) => {
         stop();
         inner.close(code, reason);

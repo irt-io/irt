@@ -26,17 +26,26 @@ Every hook of a [room definition](/docs/room/room-definition) takes what happene
 
 ## Contexts that extend it
 
+`CreateContext`
+: What [`onCreate()`](/docs/room/room-definition/oncreate) gets: also `previous`, the room deleted for its retention under the same ID just before, or `null`.
+
 `MessageContext`
 : What [`onMessage()`](/docs/room/room-definition/onmessage) gets: also `connection`, `unreliable` and `viewTick`.
 
 `LeaveContext`
 : What [`onLeave()`](/docs/room/room-definition/onleave) gets: also `left`.
 
+`PlayerLeaveContext`
+: What [`onPlayerLeave()`](/docs/room/room-definition/onplayerleave) gets: also `reason`, `"left"`, `"timeout"` or `"hibernate"`, and `hibernating`, true for the call the room makes before it hibernates.
+
 `TickContext`
 : What [`onTick()`](/docs/room/room-definition/ontick) and a bot's `tick` get: also `dt`, the fixed timestep in seconds.
 
 `WriteContext`
-: What a [write handler](/docs/room/room-definition/writes) gets: also `connection`, the writer, and `entity`, the entity written.
+: What a [write handler](/docs/room/room-definition/writes) gets: also `connection`, the writer, `entity`, the entity written, and `elapsed`, the milliseconds since the room applied that connection's last writes to it.
+
+`EventContext`
+: What an [event handler](/docs/room/room-definition/events) gets: also `player`, the player the event is for, and `connection`, that player's connection, or `undefined` for a bot or a player with no open connection.
 
 `CallContext`
 : What a [call handler](/docs/room/room-definition/calls) gets: also `connection`, the caller, and `viewTick`.

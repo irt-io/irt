@@ -1,4 +1,5 @@
 import { CLIENT_MESSAGE_TYPES, Reader, SERVER_MESSAGE_TYPES, Writer } from "@irtio/protocol";
+import { report } from "./error.js";
 
 export type TransportKind = "webtransport" | "websocket";
 
@@ -7,6 +8,11 @@ export interface Transport {
   /** What carries it, when the dial says; a custom dial can leave it out. */
   kind?: TransportKind;
   send(data: Uint8Array, unreliable: boolean): void;
+  /**
+   * Whether sends are queueing faster than the network takes them, as in a stall where the
+   * connection stays open. The client then holds back what a later message replaces.
+   */
+  backedUp?(): boolean;
   close(code: number, reason: string): void;
   onmessage: (data: Uint8Array) => void;
   onclose: (code: number, reason: string) => void;
@@ -80,6 +86,7 @@ export function metered(t: Transport, stats: WireStats): Transport {
       stats.count(true, data);
       t.send(data, unreliable);
     },
+    backedUp: () => t.backedUp?.() ?? false,
     close: (code, reason) => t.close(code, reason),
     onmessage: () => {},
     onclose: () => {},
@@ -111,6 +118,8 @@ export const systemClock: Clock = {
 /** How long WebTransport gets to connect before the client falls back to WebSocket. */
 export const WEBTRANSPORT_TIMEOUT = 3000;
 const MAX_DATAGRAM = 1200;
+/** Bytes a WebSocket may have waiting to go before it counts as backed up: a few messages. */
+const BACKED_UP_BYTES = 4096;
 const MAX_STREAM_MESSAGE = 1024 * 1024;
 
 /** A URL over HTTP(S), from one that may be ws: or wss:, with no trailing slash. */
@@ -125,6 +134,13 @@ const WEBTRANSPORT_FAILED = "irt.webtransport-failed";
  * tab don't wait out the timeout again. Undefined until the first dial reads it.
  */
 let webTransportFailed: boolean | undefined;
+
+/**
+ * A WebTransport session connected but failed before the router sent anything, as when
+ * something on the path lets the handshake through and then drops the session. The next dial
+ * goes to WebSocket, as a dial that fails outright does.
+ */
+let webTransportDropped = false;
 
 function storedWebTransportFailed(): boolean {
   try {
@@ -147,8 +163,8 @@ function rememberWebTransportFailed(): void {
 export const defaultDial: Dial = async (room) => {
   const url = httpBase(room);
   webTransportFailed ??= storedWebTransportFailed();
-  let failed = false;
-  if (!webTransportFailed && typeof WebTransport !== "undefined" && url.startsWith("https://")) {
+  let failed = webTransportDropped;
+  if (!webTransportFailed && !failed && typeof WebTransport !== "undefined" && url.startsWith("https://")) {
     try {
       return await dialWebTransport(url);
     } catch {
@@ -171,6 +187,7 @@ export function dialWebSocket(room: string): Promise<Transport> {
     const t: Transport = {
       kind: "websocket",
       send: (data) => ws.send(data),
+      backedUp: () => ws.bufferedAmount > BACKED_UP_BYTES,
       close: (code, reason) => ws.close(code, reason),
       onmessage: () => {},
       onclose: () => {},
@@ -180,7 +197,7 @@ export function dialWebSocket(room: string): Promise<Transport> {
       resolve(t);
     };
     ws.onmessage = (ev: MessageEvent) => {
-      if (ev.data instanceof ArrayBuffer) t.onmessage(new Uint8Array(ev.data));
+      if (ev.data instanceof ArrayBuffer) deliver(t, new Uint8Array(ev.data));
     };
     ws.onclose = (ev: CloseEvent) => {
       if (open) t.onclose(ev.code, ev.reason);
@@ -188,6 +205,15 @@ export function dialWebSocket(room: string): Promise<Transport> {
     };
     ws.onerror = () => {};
   });
+}
+
+/** A throw from handling one message would otherwise end the read loop, and with it every later message. */
+function deliver(t: Transport, data: Uint8Array): void {
+  try {
+    t.onmessage(data);
+  } catch (e) {
+    report(e);
+  }
 }
 
 async function dialWebTransport(url: string): Promise<Transport> {
@@ -202,6 +228,7 @@ async function dialWebTransport(url: string): Promise<Transport> {
   const writer = stream.writable.getWriter();
   const datagrams = wt.datagrams.writable.getWriter();
   let closed = false;
+  let received = false;
   const t: Transport = {
     kind: "webtransport",
     send: (data, unreliable) => {
@@ -211,6 +238,8 @@ async function dialWebTransport(url: string): Promise<Transport> {
       }
       writer.write(new Writer(data.length + 4).varint(data.length).raw(data).finish()).catch(() => {});
     },
+    // A desiredSize of null is an errored stream, which the session's close reports.
+    backedUp: () => (writer.desiredSize ?? 1) <= 0 || (datagrams.desiredSize ?? 1) <= 0,
     close: (code, reason) => wt.close({ closeCode: code, reason }),
     onmessage: () => {},
     onclose: () => {},
@@ -222,7 +251,10 @@ async function dialWebTransport(url: string): Promise<Transport> {
   };
   wt.closed.then(
     (info) => done(info.closeCode ?? 1000, info.reason ?? ""),
-    () => done(1006, "WebTransport session failed"),
+    () => {
+      if (!received) webTransportDropped = true;
+      done(1006, "WebTransport session failed");
+    },
   );
   void (async () => {
     const reader = stream.readable.getReader();
@@ -249,7 +281,8 @@ async function dialWebTransport(url: string): Promise<Transport> {
           return;
         }
         if (r.remaining < len) break;
-        t.onmessage(buf.slice(r.offset, r.offset + len));
+        received = true;
+        deliver(t, buf.slice(r.offset, r.offset + len));
         buf = buf.slice(r.offset + len);
       }
     }
@@ -259,7 +292,8 @@ async function dialWebTransport(url: string): Promise<Transport> {
     for (;;) {
       const { value, done: end } = await reader.read().catch(() => ({ value: undefined, done: true as const }));
       if (end) return;
-      t.onmessage(value);
+      received = true;
+      deliver(t, value);
     }
   })();
   return t;

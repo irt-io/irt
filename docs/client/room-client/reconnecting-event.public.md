@@ -37,7 +37,9 @@ A [`RoomCloseEvent`](/docs/client/room-close-event). It extends `Event` and adds
 
 The client reconnects after a drop with a close code it retries; [Errors and close codes](/docs/client/errors#close-codes) lists which. After 4008, when the room moved or restarted, its first attempt is at once; otherwise it tries again after a backoff of 250 ms doubling up to 10 s, with jitter. `reconnecting` fires once per drop, not once per attempt. A drop with a code the client doesn't retry fires a [`close` event](/docs/client/room-client/close-event) instead.
 
-When it fires, [`readyState`](/docs/client/room-client/readystate) is `"reconnecting"`, or `"connecting"` if the client hadn't been ready yet. Calls in flight have rejected with an [`IrtError`](/docs/client/irt-error) named `NetworkError`, and messages sent until the client is back are dropped. [`asleep`](/docs/client/room-client/asleep) is `false` again.
+From 5.6 the client also drops a link that has stalled without closing: when it has heard nothing from the room for 10 seconds after a ping, it closes the connection and fires `reconnecting` with code 1006, as for a dropped network. A reconnect that has no answer within 15 seconds of dialing is given up and fires `reconnecting` with 1006 again. A tab the browser throttles hard in the background may only notice a dead link once it's in the foreground. See [Errors and close codes](/docs/client/errors#close-codes).
+
+When it fires, [`readyState`](/docs/client/room-client/readystate) is `"reconnecting"`, or `"connecting"` if the client hadn't been ready yet. Calls in flight have rejected with an [`IrtError`](/docs/client/irt-error) named `NetworkError`. Calls and reliable messages made until the client is back wait, up to 64, and go once it's open again; unreliable ones are dropped. [`asleep`](/docs/client/room-client/asleep) is `false` again.
 
 The client is back when an [`open` event](/docs/client/room-client/open-event) fires with `reconnected` true.
 

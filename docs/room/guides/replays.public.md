@@ -7,7 +7,8 @@ order: 14
 
 A **replay** is a recording of a room's synced state, tick by tick: what
 a client that sees every entity would have seen. A **clip** is the last
-few seconds of a replay, kept after the replay itself expires. You play
+few seconds of a replay. Both are kept for a day, for players to watch
+or download what they just played. You play
 both with `@irtio/client/replay`, into an entity store with the same
 events as a live room, so the code that renders your game renders its
 replays too. A room without a `tickRate` is recorded on a clock of 20
@@ -77,7 +78,10 @@ a recording less than 10 seconds ago.
 The shared state, every entity and presence, every tick that changed
 any of them, and a full state every 10 seconds so playback can seek.
 Interest doesn't apply: a replay sees everything, whoever could see it
-at the time. Owner writes appear as the changes they made; corrections,
+at the time. Replays and clips are the whole room state, with nothing
+hidden: kinds that interest keeps from players, every restricted field,
+and each player's private state when recorded with `private: true`. A
+game with secrets shares a clip once the secret no longer matters. Owner writes appear as the changes they made; corrections,
 inputs and client messages aren't recorded.
 
 A replay carries the kinds and fields it was recorded with, as room
@@ -89,14 +93,14 @@ This room clips the last 15 seconds when a player scores an ace:
 
 ```ts nocheck
 onMessage(message, { room }) {
-  if (message.type === "ace") room.clip({ seconds: 15, id: `ace-${room.tick}` });
+  if (message.type === "ace") room.clip({ seconds: 15 });
 },
 ```
 
 `room.clip({ seconds })` keeps the last 1 to 60 seconds of the current
 recording and returns the clip's ID. A room makes at most one clip every
-10 seconds and 20 per replay. A clip is kept until you delete it, after
-its replay has expired, or until the room has made 100 newer ones.
+10 seconds and 20 per replay. A clip is kept for a day after it's made,
+or until you delete it or the room has made 100 newer ones.
 `share: true` lets players download it; see
 [Sharing clips with players](#sharing-clips-with-players).
 
@@ -139,22 +143,22 @@ tells its players the clip's ID and room:
 ```ts nocheck
 onTick({ room }) {
   if (matchJustEnded(room)) {
-    const clip = room.clip({ seconds: 12, id: `final-${room.data.round}`, share: true });
+    const clip = room.clip({ seconds: 12, id: "final", share: true });
     room.broadcast({ type: "clip", room: room.id, clip });
   }
 },
 ```
 
-and a player loads it with `loadClip()`, with the room's URL, or its ID
-relative to the page's `irt-project` meta tag, and the token they
-connect with, or no token as a guest:
+and a player loads it with `loadClip()`, with the room's whole URL,
+built from its ID under the project URL, and the token they connect
+with, or no token as a guest:
 
 ```ts nocheck
 import { loadClip } from "@irtio/client/replay";
 
 client.addEventListener("message", async ({ data: m }) => {
   if (m.type !== "clip") return;
-  const replay = await loadClip({ room: m.room, clip: m.clip, token }, { schema });
+  const replay = await loadClip({ room: new URL(m.room, client.project), clip: m.clip, token }, { schema });
   replay.play();
 });
 ```
@@ -162,21 +166,37 @@ client.addEventListener("message", async ({ data: m }) => {
 The room's broadcast names the room because players often watch from
 another one, such as the lobby they go back to after a match.
 
+- A shared clip's ID is the `id` you give, at most 51 characters,
+  then `-` and 12 random characters, such as `final-Qm3x_9aLp2Vd`, so
+  it can't be guessed from the room. `clip` returns the whole ID; send
+  it to the players who should have it.
 - Anyone who can get a token for your project, which is anyone when
-  guests are on, and who knows the room and clip IDs can download a
-  shared clip, until it's deleted. It shows every entity, whoever could
-  see it in the room, so share only what every player may see.
+  guests are on, and who has the room and clip IDs can download a
+  shared clip, until it expires. It shows every entity and every
+  [restricted field](/docs/room/guides/state-sync#restricted-fields),
+  whoever could see them in the room, so share only what every player
+  may see. In a game of hidden information, such as cards in hand,
+  share a clip only once its match has ended.
 - A clip of a recording with `private: true` can't be shared: `clip()`
   throws.
-- A shared clip is at most 8 MB. A bigger one is kept but not shared,
-  and your project's logs say so.
+- A shared clip is at most 8 MB. A bigger one is kept but not shared.
+- A project on the Hobby plan has at most 10 shared clips at a time,
+  counting those made in the last day. A clip past them is kept but
+  not shared, a few seconds after it's made; see
+  [Limits](/docs/hosting/limits#replays-and-clips).
+- `clip()` returns the clip's ID whether or not the clip ends up
+  shared, so room code can't tell. Your project's logs say why a clip
+  wasn't shared, as `irt logs` prints them, and a deployed room's
+  `loadClip()` rejects with code `403` and the same reason; see
+  [Clips that aren't shared](/docs/room/room/clip#clips-that-arent-shared).
 - A clip is shared only when it's made. One that wasn't can't be shared
-  later, and making a clip under an ID the room has used before keeps
-  and shares nothing.
+  later, and making an unshared clip under an ID the room has used
+  before keeps nothing.
 - A clip is written a moment after `clip()` returns, so `loadClip()` tries
   a `404` again after a quarter, half, one and two seconds. Then it
   rejects with an `IrtError` whose `code` is the HTTP status: `404` for
-  a clip that doesn't exist or isn't shared, and `429` past 30
+  a clip that doesn't exist or that the room didn't ask to share, `403`
+  for one it asked to share that was kept unshared, and `429` past 30
   downloads a minute from one address.
 - A shared clip is kept and deleted like any other clip, and the HTTP
   API's listing says which clips are `shared`.
@@ -224,9 +244,9 @@ replays doesn't carry it.
 
 ## Retention and cost
 
-A replay is deleted `rooms.replayRetention` after it ends: 7 days by
-default, from 1 hour to 30 days, set in `irt.config.ts` or the
-dashboard. A room keeps its newest 20 replays and 100 clips. Deleting a
+A replay is deleted a day after it ends, and a clip a day after it's
+made. Download what you want to keep before then. A room keeps its
+newest 20 replays and 100 clips. Deleting a
 room through the API deletes its replays and clips; a room deleted by
 its own retention keeps them until they expire or you delete them.
 

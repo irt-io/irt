@@ -12,12 +12,12 @@ imports `shared.ts` from that page; read its
 [Teardown](/docs/client/guides/engines#teardown) sections first.
 
 PixiJS is a renderer, not a framework, so the arena is a function: it
-takes an initialized `Application` and a room ID, adds a layer to the
+takes an initialized `Application` and a room URL, adds a layer to the
 stage and returns a function that removes everything it added.
 
 ```ts
 // arena.ts
-import { reloadForNewBuild, RoomClient } from "@irtio/client";
+import { type Prediction, reloadForNewBuild, RoomClient } from "@irtio/client";
 import { type Application, Container, type FederatedPointerEvent, Graphics } from "pixi.js";
 import { type Input, Runner, schema, stepper } from "./shared.js";
 
@@ -29,8 +29,8 @@ interface Sprite {
   nose: Graphics;
 }
 
-export function startArena(app: Application, roomId: string, show: (status: string) => void) {
-  const room = new RoomClient(roomId, { schema });
+export function startArena(app: Application, roomUrl: URL, show: (status: string) => void) {
+  const room = new RoomClient(roomUrl, { schema });
   const layer = app.stage.addChild(new Container());
   const sprites = new Map<number, Sprite>();
   show("connecting");
@@ -69,23 +69,42 @@ export function startArena(app: Application, roomId: string, show: (status: stri
   ];
 
   const keys = new Set<string>();
-  const down = (e: KeyboardEvent) => keys.add(e.key);
+  // A tap released between two samples is never held at one, so presses wait for the next sample.
+  const pressed = new Set<string>();
+  const down = (e: KeyboardEvent) => {
+    keys.add(e.key);
+    pressed.add(e.key);
+  };
   const up = (e: KeyboardEvent) => keys.delete(e.key);
+  const held = (key: string) => keys.has(key) || pressed.has(key);
   addEventListener("keydown", down);
   addEventListener("keyup", up);
 
-  const me = room.predict(stepper, {
-    find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
-    sample: (): Input => ({
-      dx: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
-      dy: (keys.has("ArrowDown") ? 1 : 0) - (keys.has("ArrowUp") ? 1 : 0),
-    }),
-  });
   const others = room.interpolate(Runner, ["x", "y"]);
+  // predict() throws until the client is ready, so the prediction is made in ready.then()
+  let me: Prediction<Input, typeof Runner> | undefined;
+  room.ready.then(
+    () => {
+      me = room.predict(stepper, {
+        find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
+        sample: (): Input => {
+          const input: Input = {
+            dx: (held("ArrowRight") ? 1 : 0) - (held("ArrowLeft") ? 1 : 0),
+            dy: (held("ArrowDown") ? 1 : 0) - (held("ArrowUp") ? 1 : 0),
+          };
+          pressed.clear();
+          return input;
+        },
+      });
+    },
+    // The close listener has reported it
+    () => {},
+  );
 
   app.stage.eventMode = "static";
   app.stage.hitArea = app.screen;
   const aim = (e: FederatedPointerEvent) => {
+    if (!me) return;
     const at = me.render(["x", "y"]);
     for (const r of room.entities.mine(Runner)) {
       r.angle = Math.atan2(e.global.y - at.y * PX, e.global.x - at.x * PX);
@@ -96,6 +115,7 @@ export function startArena(app: Application, roomId: string, show: (status: stri
   app.stage.on("pointermove", aim);
 
   const frame = () => {
+    if (!me) return;
     const local = me.render(["x", "y"]);
     for (const r of room.entities.all(Runner)) {
       const at = r.owner === room.player ? local : others.get(r);
@@ -111,7 +131,7 @@ export function startArena(app: Application, roomId: string, show: (status: stri
     app.stage.off("pointermove", aim);
     removeEventListener("keydown", down);
     removeEventListener("keyup", up);
-    me.stop();
+    me?.stop();
     room.close();
     layer.destroy({ children: true });
     sprites.clear();
@@ -137,7 +157,9 @@ const status = document.querySelector("#status")!;
 const coins = document.querySelector("#coins")!;
 const buy = document.querySelector<HTMLButtonElement>("#buy")!;
 
-const arena = startArena(app, new URLSearchParams(location.search).get("room") ?? "arena", (s) => (status.textContent = s));
+// The room ID from the page's query, as a room URL under the project URL
+const roomUrl = new URL(new URLSearchParams(location.search).get("room") ?? "arena", "https://rooms.irt.io/my-game/");
+const arena = startArena(app, roomUrl, (s) => (status.textContent = s));
 document.querySelector("#leave")!.addEventListener("click", arena.stop);
 arena.room.entities.onChange(Wallet, (w) => (coins.textContent = `${w.coins} coins`));
 
@@ -166,7 +188,9 @@ How it fits together:
 - **Listeners before `ready`.** `startArena()` returns as soon as the
   client is constructed, with every listener in place, so the runners
   already in the room enter as sprites. The buy button stays disabled
-  until `ready` resolves, because calls throw before then.
+  until `ready` resolves, because calls throw before then. So does
+  `predict()`, so the prediction is made once `ready` resolves, and the
+  frame callback and the aim handler do nothing until it exists.
 - **The ticker draws.** `app.ticker` runs once per animation frame; the
   frame callback places every runner from the prediction or the
   interpolator. `onEnter()` places a new sprite at the entity's current
@@ -182,7 +206,7 @@ How it fits together:
 
 Voice works the same in every engine; see
 [Phaser](/docs/client/guides/engines/phaser) for `joinVoice()` with a talk
-button and [Proximity voice](/docs/room/guides/voice) for the
+button and [Voice chat](/docs/room/guides/voice) for the
 details.
 
 ## Common mistakes

@@ -16,24 +16,25 @@ client.
 
 ```ts nocheck
 import {
-  defineRoom, defineSchema, defineCalls, call, defineStepper, defineHistory, entity, json, grid, combine, cellKey, EVERYWHERE, CloseCode, CallRejected, MAX_ENTITY_ID, MAX_HISTORY, MAX_REWIND_MS,
+  defineRoom, defineSchema, defineCalls, call, defineStepper, defineHistory, entity, json, grid, combine, cellKey, EVERYWHERE, CloseCode, CallRejected, MAX_ENTITY_ID, SHARED_ID, MAX_HISTORY, MAX_REWIND_MS,
   type CallDeclaration, type Room, type RoomDefinition, type Connection, type RoomEntity, type Entities, type History, type PastEntity,
   type Interest, type InterestPart, type GridOptions, type Json, type Migration, type RoomBan, type RoomState, type RoomMute, type Stepper, type World,
-  type HookContext, type MessageContext, type LeaveContext, type TickContext, type WriteContext, type CallContext, type AlarmInfo, MAX_FETCH_BODY,
+  type HookContext, type CreateContext, type PreviousRoom, type MessageContext, type LeaveContext, type PlayerLeaveContext, type PlayerLeaveReason, type TickContext, type WriteContext, type CallContext, type EventContext, type Alarm, type AlarmInfo, MAX_FETCH_BODY,
 } from "@irtio/room";
 ```
 
 ## `defineRoom()`
 
 ```ts nocheck
-function defineRoom<S extends Kind, P extends Kind, D extends object, C extends Calls, E extends Kind>(def: RoomDefinition<S, P, D, C, E>): RoomDefinition<S, P, D, C>;
+function defineRoom<S extends Kind, P extends Kind, D extends object, C extends Calls, E extends Kind, V extends Kind>(def: RoomDefinition<S, P, D, C, E, V>): RoomDefinition<S, P, D, C>;
 
-interface RoomDefinition<S, P, D, C, E> {   // E: the schema's entity kinds
-  schema?: Schema<S, P, C, E>;     // from defineSchema; without one, the room has no entities or calls
+interface RoomDefinition<S, P, D, C, E, V> {   // E: the schema's entity kinds; V: its event kinds
+  schema?: Schema<S, P, C, E, V>;  // from defineSchema; without one, the room has no entities or calls
   tickRate?: number;               // ticks per second, an integer from 1 to 120; without one, the room has no ticks
   stepper?: Stepper<any>;          // see the prediction guide; needs tickRate
   interest?: Interest;             // without it, every connection sees every entity
-  voice?: Voice;                   // see the proximity voice guide
+  audiences?: Audiences;           // who besides an owner gets restricted fields; see Audiences
+  voice?: Voice;                   // see the voice chat guide
   history?: readonly History[];    // fields to record each tick for room.rewind; see History; needs tickRate
   data?: () => D;                  // makes room.data when the room starts or wakes; default {}
   version?: number;                // room state version, default 1
@@ -42,26 +43,27 @@ interface RoomDefinition<S, P, D, C, E> {   // E: the schema's entity kinds
   sleep?: { after: number };       // sleep once quiet this many ms; see Sleeping rooms
 
   // R is Room<S, P, D>. Every hook takes what happened first and a context last; see Hook context.
-  onCreate?(context: HookContext<R>): void | Promise<void>;
+  onCreate?(context: CreateContext<R>): void | Promise<void>;  // { room, previous, ... }
   onWake?(wake: WakeInfo, context: HookContext<R>): void | Promise<void>;  // { elapsed, savedAt, reason, slept }
-  onAlarm?(alarm: AlarmInfo, context: HookContext<R>): void | Promise<void>;  // { scheduledAt, retry }
+  onAlarm?(alarm: AlarmInfo, context: HookContext<R>): void | Promise<void>;  // { name, at, scheduledAt, retry }
   onJoin?(connection: Connection, context: HookContext<R>): void | Promise<void>;
   seesPresence?(viewer: Connection, entry: PresenceEntry, context: HookContext<R>): boolean; // see Presence
   onMessage?(message: unknown, context: MessageContext<R>): void | Promise<void>;  // { room, connection, unreliable, viewTick, ... }
   onLeave?(connection: Connection, context: LeaveContext<R>): void | Promise<void>;  // { room, left, ... }
-  onPlayerLeave?(player: string, context: HookContext<R>): void | Promise<void>;
+  onPlayerLeave?(player: string, context: PlayerLeaveContext<R>): void | Promise<void>;  // { room, reason, ... }
   onTick?(context: TickContext<R>): void | Promise<void>;  // { room, dt, ... }; needs tickRate
   onHibernate?(context: HookContext<R>): void | Promise<void>;
   fetch?(request: Request, context: HookContext<R>): Response | Promise<Response>;  // see Requests from your backend
   writes?: { [kindName: string]: (write: { [N in WritableOf<K>]?: ValuesOf<K>[N] }, context: WriteContext<R, K>) => Partial<ValuesOf<K>> | undefined };  // one per kind K of P and E with writable fields, at most; context { room, connection, entity, ... }
   calls?: { [name: string]: (args: Args, context: CallContext<R>) => Reply | Promise<Reply> };  // one per call the schema declares; context { room, connection, viewTick, ... }; see Calls
+  events?: { [kindName: string]: (event: ValuesOf<K>, context: EventContext<R>) => void | Promise<void> };  // one per event kind K of V, at most; context { room, player, connection, ... }; needs stepper
 }
 ```
 
 ### Hook context
 
-Every hook, call handler, write handler and bot hook, and the functions
-of `interest`, `voice` and `seesPresence`, takes what it's about first
+Every hook, call handler, write handler, event handler and bot hook, and the functions
+of `interest`, `audiences`, `voice` and `seesPresence`, takes what it's about first
 and a context object last, which carries the room and the room code's
 environment:
 
@@ -71,11 +73,16 @@ interface HookContext<R = Room> {
   env: Readonly<Record<string, string | undefined>>;  // the project's secrets by name
   signal: AbortSignal;  // aborts once the room has hibernated or stopped
 }
+interface CreateContext<R> extends HookContext<R> { previous: PreviousRoom | null }  // see onCreate() in Hooks
+interface PreviousRoom { deletedAt: number; reason: "retention" | (string & {}) }  // deletedAt in ms since the Unix epoch; compare reason with "retention"
 interface MessageContext<R> extends HookContext<R> { connection: Connection; unreliable: boolean; viewTick: number }
 interface LeaveContext<R> extends HookContext<R> { left: boolean }
+interface PlayerLeaveContext<R> extends HookContext<R> { reason: PlayerLeaveReason }
+type PlayerLeaveReason = "left" | "timeout" | "hibernate";  // client.close() or a bot removed; the grace ran out; the room is about to hibernate
 interface TickContext<R> extends HookContext<R> { dt: number }
-interface WriteContext<R, K> extends HookContext<R> { connection: Connection; entity: RoomEntity<K> }
+interface WriteContext<R, K> extends HookContext<R> { connection: Connection; entity: RoomEntity<K>; elapsed: number | undefined }  // ms since this connection's last applied write to it
 interface CallContext<R> extends HookContext<R> { connection: Connection; viewTick: number }
+interface EventContext<R> extends HookContext<R> { player: string; connection: Connection | undefined }  // player's connection; undefined for a bot
 ```
 
 Destructure what a hook uses, `onJoin(connection, { room })`, and leave
@@ -91,7 +98,9 @@ a new one. See [Runtime](#runtime).
 `privateRetention` that isn't a positive number of milliseconds or
 `"forever"`, or a `sleep.after` that isn't a positive number of
 milliseconds, and an `Error` for a `writes` key that isn't the private
-kind or an entity kind with writable fields, and for `onTick()`, a
+kind or an entity kind with writable fields, an `events` key that isn't
+an event kind in the schema's `events` or `events` without a `stepper`,
+and for `onTick()`, a
 `stepper`, a `history` or a bot behaviour with a `tick` hook in a room
 without a `tickRate`; the types reject those too.
 
@@ -107,29 +116,38 @@ something, as in a board, card or turn-based game, a chat or a shared
 editor. A room without ticks sends what its code changed as soon as
 that code yields, so a move reaches the other players, and a call's
 reply its caller, one round trip after the player made it, at no cost
-while nothing happens. Its `room.tick` stays 0 and `room.tickRate` is
-0. It returns the definition
-without `E`, which only types `writes`.
+while nothing happens. Under a steady stream of writes, such as many
+players painting one canvas, it sends at most one update every 16
+milliseconds, with what changed since and the replies to the calls
+that changed it. Its `room.tick` stays 0 and `room.tickRate` is 0. It
+returns the definition
+without `E` and `V`, which only type `writes` and `events`.
 
 ### Hooks
 
 | Hook | Runs | If it throws |
 |---|---|---|
-| `onCreate()` | once, when the room starts with no room state | the room stops |
+| `onCreate()` | once, when the room starts with no room state. `previous` is `{ deletedAt, reason: "retention" }` when the room was created within 30 days of IRT deleting a room with its ID for its [retention](/docs/room/guides/hibernation#retention), else `null` | the room stops; a `CallRejected` refuses the room, which isn't created, and its connections close with 4002 |
 | `onWake()` | when the room starts from room state: after hibernating, or after its room host restarted. `savedAt` is the wall-clock time room state was last written (its last tick with changes, or its hibernation) and `elapsed` the milliseconds since, never negative; see [Offline progress](/docs/room/guides/hibernation#offline-progress). `reason` is what woke it: `"connect"`, `"api"` (a server API call), `"alarm"` or `"message"` (a held connection of a sleeping room sent something or closed); `slept` is `true` for a room that went to sleep, whose connections are back in `room.connections` with their `data`; see [Sleeping rooms](#sleeping-rooms) | the room stops |
-| `onAlarm()` | when the room's alarm is due, active or hibernated; see [Alarms](#alarms) | it runs again after 2, 4, 8, 16, 32 and 64 seconds, then the alarm is dropped; logged; the room keeps running |
-| `onJoin()` | when a connection opens, including each reconnect. After a room host crash it runs again for every player who reconnects, with no `onLeave()` before it, while their entities from before still exist | that connection closes with 4006; the room keeps running |
+| `onAlarm()` | when one of the room's alarms is due, active or hibernated, once for each; see [Alarms](#alarms) | it runs again after 2, 4, 8, 16, 32 and 64 seconds, then the alarm is dropped; logged; the room keeps running |
+| `onJoin()` | when a connection opens, including each reconnect. After a room host crash it runs again for every player who reconnects, with no `onLeave()` before it, while their entities from before still exist | that connection closes with 4006, with a `CallRejected`'s message as the reason; the room keeps running |
 | `onMessage()` | for each message from a connection | the error is logged with the room, player and tick, the message is dropped, the room keeps running |
 | `onLeave()` | when a connection closes, a dropped network included, and for each open connection before the room hibernates, except when it goes to sleep. Never after a crash. `left` is true only when the player's client closed with `client.close()`; see [Quit or dropped](#quit-or-dropped) | logged; the room keeps running |
-| `onPlayerLeave()` | once when a player's presence ends: at once after the player's client closed with `client.close()`, else `PRESENCE_GRACE`, 10 seconds, after its last connection dropped with no new one. Each kind's `onOwnerLeave` applies to what the player still owns once the hook returns or first awaits; see [Ownership](/docs/room/guides/ownership#when-the-owner-leaves). Until the hook first awaits, the player's entry is still in `room.presence`, `connected` false, so its name is there to read; the entry no longer holds a seat, so `room.bots.add()` can fill it. Before the room hibernates it runs for every player still in presence, after `onLeave()` for each connection, with every presence entry `connected` false. Never after a crash. The place to delete a player's avatar | logged; the room keeps running |
+| `onPlayerLeave()` | once when a player's presence ends: at once after the player's client closed with `client.close()`, else `PRESENCE_GRACE`, 10 seconds, after its last connection dropped with no new one. Each kind's `onOwnerLeave` applies to what the player still owns once the hook returns or first awaits; see [Ownership](/docs/room/guides/ownership#when-the-owner-leaves). Until the hook first awaits, the player's entry is still in `room.presence`, `connected` false, so its name is there to read; the entry no longer holds a seat, so `room.bots.add()` can fill it. Before the room hibernates it runs for every player still in presence, after `onLeave()` for each connection, with every presence entry `connected` false. `reason` is `"left"`, `"timeout"` or `"hibernate"`; a forfeit or penalty here must skip `"hibernate"`, or a hibernation ends every match. Never after a crash. The place to delete a player's avatar | logged; the room keeps running |
 | `onTick()` | each tick, after the stepper, with `dt = 1 / tickRate` seconds; only in a room with a `tickRate` | the room stops |
 | `onHibernate()` | before the room saves its room state and leaves its room host | the room stops |
 | `fetch()` | for a request to the server API's `/projects/{p}/rooms/{id}/fetch/*`, waking the room first; the `Response` it returns, or its promise resolves to, is the API's response. See [Requests from your backend](#requests-from-your-backend) | the request gets a `500 room_error` response with the message, logged; a `CallRejected` gets a `422 room_error` response, not logged |
 | `calls[name]` | for each client `room.calls.name(args)`, as it arrives, after the room checks its args against the call's fields or `parse`; its return value or what its promise resolves to, JSON or bytes, is the reply. See [Calls](#calls) | the client's call rejects with the error's message; logged unless it's a `CallRejected`; the room keeps running |
+| `events[kind]` | for each event of that kind the stepper's step emits, after the whole step and before `onTick()`, in the order emitted, once each, so it sees every player's state after the step and the stepper sees its writes next tick; `player` is the event's `by`, and `connection` that player's connection, the one whose input was stepped this tick or else their open one, `undefined` for a bot or a player with no open connection; its time counts toward the stepper's phase of the tick profile. See [Steppers](#steppers) | the room stops |
 | `writes[kind]` | for each owner write to an entity of that kind, at the start of the tick before the stepper, or earlier, right before a call, message or `onLeave()` of the writer's connection that comes after the write; in a room without ticks, as the write arrives; it returns the fields to apply, or undefined to reject. A kind without one applies writes as sent. Synchronous. See [Ownership](/docs/room/guides/ownership) | logged; the write is rejected and the owner corrected |
 
-A room that stops reports the error and closes its connections with
-4007; other rooms in the room host keep running. Errors in the stepper,
+A room that stops reports the error; other rooms in the room host keep
+running. Deployed, its connections close with 4008 and their reconnects
+wake it from its room state, after a wait of 1 second after its first
+stop and 2 after its second; a room that stops 3 times in a row, the
+second and third within a minute of waking, closes them with 4007 and doesn't wake on that
+build for 5 minutes, or until another build goes live. Under `irt dev`
+and `@irtio/testing` it closes them with 4007 at once. Errors in the stepper,
 in interest functions and in migrations also stop the room.
 
 `onCreate()`, `onWake()` and `onHibernate()` may be async: the room starts, or
@@ -148,44 +166,59 @@ export default defineRoom({
   calls: {
     endTurn(_args, { room }) {
       room.state.turnEndsAt = room.now() + 24 * 3600_000;
-      room.setAlarm(room.state.turnEndsAt);
+      room.setAlarm(room.state.turnEndsAt, { name: "turn" });
     },
   },
-  onAlarm({ scheduledAt, retry }, { room }) {
-    if (room.state.turnEndsAt <= room.now()) skipTurn(room);
+  onAlarm({ name, at, retry }, { room }) {
+    if (name === "turn" && room.state.turnEndsAt <= room.now()) skipTurn(room);
   },
 });
 ```
 
-- **One alarm per room.** `setAlarm(at)` replaces the alarm, `clearAlarm()`
-  drops it and `room.alarm` reads it. A room with several deadlines keeps
-  them in its own state and sets the alarm to the earliest.
-- **The alarm is room state.** It survives hibernation and room host
-  crashes, and is in `RoomState.alarm`; a migration can't drop it. A call
-  that sets one replies once it's held, as for any change to room state.
-- **When it fires.** `onAlarm()` runs at the alarm's time by `room.now()`,
-  never early, and not later than the room host can run it. A hibernated room wakes for it, with
-  `onWake()`'s `reason` set to `"alarm"`, and then runs `onAlarm()` at once.
-  When it can't wake in time, as when the project is out of credit, it
-  runs at the next wake with `scheduledAt` in the past. `scheduledAt` is
-  the time the alarm was set to.
-- **At least once.** The alarm is cleared once `onAlarm()` returns or its
-  promise resolves, unless it set a new one. Setting it again to the
-  same time once that time has come doesn't count as a new one. A room
+- **Named alarms.** `setAlarm(at, { name })` sets the alarm called
+  `name`, replacing it if it's set, and `clearAlarm(name)` drops it.
+  Without a name, `setAlarm(at)` and `clearAlarm()` set and drop the
+  unnamed alarm, whose name is `""`. `room.alarm` is the unnamed alarm's
+  time, and `room.alarms` lists every alarm set as `{ name, at }`,
+  earliest first. A deadline per player or per thing, such as
+  `` `move:${player}` ``, gets an alarm of its own.
+- **Alarms are room state.** They survive hibernation and room host
+  crashes, and are in `RoomState.alarm` and `RoomState.alarms`; a
+  migration can't drop them. A call that sets one replies once it's
+  held, as for any change to room state.
+- **When they fire.** `onAlarm()` runs once for each alarm, at its time
+  by `room.now()`, never early, and not later than the room host can run
+  it. Alarms due together run one at a time, earliest first, then by
+  name, each waiting for the last `onAlarm()`'s promise. A hibernated
+  room wakes for its earliest alarm, with `onWake()`'s `reason` set to
+  `"alarm"`, and then runs `onAlarm()` at once. When it can't wake in time, as when
+  the project is out of credit or a wake would pass `maxActiveRooms`,
+  it runs at the next wake with `at` in the past; the alarm's own wake
+  is tried again at growing intervals, from a minute to an hour. `at` is the time the alarm was set to, and `scheduledAt` is
+  the same.
+- **At least once.** An alarm is cleared once its `onAlarm()` returns or
+  its promise resolves, unless it set the same alarm again. Setting it
+  again to the same time once that time has come doesn't count. A room
   host that crashes inside it runs it again, so make it safe to repeat.
-- **Retries.** An `onAlarm()` that throws runs again after 2, 4, 8, 16, 32
-  and 64 seconds (`ALARM_RETRIES`), with `retry` counting from 0, then
-  the alarm is dropped and the error logged. One that set a new alarm
-  before throwing keeps the new one and isn't retried, unless the new
-  one is already due, which runs on the same schedule.
+- **Retries.** An `onAlarm()` that throws runs again for that alarm
+  after 2, 4, 8, 16, 32 and 64 seconds (`ALARM_RETRIES`), with `retry`
+  counting from 0, then the alarm is dropped and the error logged. Other
+  alarms run on time meanwhile. One that set the same alarm again before
+  throwing keeps it and isn't retried, unless it's already due, which
+  runs on the same schedule.
 - **Limits.** `setAlarm()` throws a `RangeError` for a time more than 365
-  days ahead (`MAX_ALARM_AHEAD`) or one that isn't a finite number. A
-  time in the past fires at once. Native rooms have no alarms.
-- **What it costs.** A room that wakes for its alarm with no one
-  connected hibernates again as soon as `onAlarm()` is done, and is billed
-  at least 10 seconds for the wake. A room with no connections stays
-  active while its alarm is less than 2 minutes away. A pending alarm
-  counts as activity for the room's retention.
+  days ahead (`MAX_ALARM_AHEAD`) or one that isn't a finite number, for
+  a name longer than 100 characters (`MAX_ALARM_NAME`), and for a new
+  alarm when 1000 are set (`MAX_ALARMS`), the unnamed one included. A
+  name that isn't a string, or options that aren't an object, throw a
+  `TypeError`. A time in the past
+  fires at once.
+- **What it costs.** A room that wakes for an alarm with no one
+  connected hibernates again as soon as the alarms due are done, and is
+  billed at least 30 seconds for the wake. A room with no connections
+  stays active while an alarm is less than 2 minutes away, unless it runs
+  a build that isn't live: then it hibernates to move to the live one. A pending
+  alarm counts as activity for the room's retention.
 - **Many alarms at once.** Alarm wakes are limited to 50 a second per
   project, so thousands of rooms with an alarm at the same time, such as
   a daily reset, run late. Add a few minutes of jitter to such times.
@@ -218,7 +251,7 @@ room.hibernate({ keepConnections: true });   // sleep now, once no call is in fl
   broadcast or stored, no call or server API request in flight, and no
   player's presence in its grace. Without it, a room sleeps only through
   `room.hibernate({ keepConnections: true })`. Opting in promises that the room keeps every deadline
-  in its [alarm](#alarms), not in `setTimeout()` or by counting ticks, and
+  in [alarms](#alarms), not in `setTimeout()` or by counting ticks, and
   keeps in room state, or rebuilds in `onWake()`, anything else it needs.
 - **What's kept.** Presence, and each connection with its `data` as JSON
   of at most `MAX_SLEPT_DATA` (4 KB); a connection's `data` over that,
@@ -228,28 +261,37 @@ room.hibernate({ keepConnections: true });   // sleep now, once no call is in fl
 - **What wakes it.** A message, call, owner write or presence status
   from a held connection, which the router holds and delivers after the
   wake, in order; a held connection closing, so the others see the
-  player leave; a new connection; the alarm; a server API call.
+  player leave; a new connection; an alarm; a server API call.
   Unreliable messages and inputs are dropped while it sleeps, and the
   router answers pings. When the last held connection closes, the room
-  stays asleep, and its next wake runs `onLeave()` for everyone it saved.
+  stays asleep, and its next wake runs `onLeave()` for everyone it saved;
+  a room with retention `"none"` wakes instead, so it can be deleted.
 - **At the wake.** Each connection comes back with a new ID and its
   `data`, without `onJoin()`. `onWake()` runs with `slept: true`, then
   what they sent, then ticks resume and every client gets a full state
   update. A saved connection that didn't come back can still come back
   for 10 seconds; after that `onLeave()` runs for it and its player
   leaves presence.
-- **When it doesn't sleep.** The host refuses while the alarm is due
-  within 2 minutes. A room with `sleep.after` asks again after its next
-  idle period; one that asked with `room.hibernate({ keepConnections: true })`
-  stays awake until it asks again.
+- **Alarms.** A pending alarm doesn't stop a sleep, however near: the
+  room wakes for it at its time with its connections held, billed as
+  any wake, and waits as any alarm wake does when the project can't
+  wake a room then, such as at `maxActiveRooms`. A wake bills its length, `sleep.after` included, and at
+  least 30 seconds, so sleep saves room-hours on quiet gaps longer than
+  both `sleep.after` and about 30 seconds; see
+  [When sleep pays](/docs/room/guides/hibernation#when-sleep-pays).
+- **When it doesn't sleep.** The host can refuse, as for an empty room
+  whose retention is `"none"`. A room with `sleep.after` asks again
+  after its next idle period; one that asked with
+  `room.hibernate({ keepConnections: true })` stays awake until it asks
+  again.
 - **Limits.** A project's sleeping rooms hold at most
   `limits.maxSleepingConnections` connections at once, 10,000 by
   default; past it, a room that sleeps closes its connections with
   4011, as `room.hibernate()` does. A held connection may send 64
   messages or 256 KB before its room wakes; past it, it closes with
-  4006. Native rooms don't sleep.
-- **What it costs.** Every wake is billed at least 10 seconds, so a room
-  that sleeps after every message pays 10 seconds a
+  4006.
+- **What it costs.** Every wake is billed at least 30 seconds, so a room
+  that sleeps after every message pays 30 seconds a
   message; `sleep.after` avoids that. Held connections are metered and
   cost nothing; see [Credit](/docs/hosting/limits#credit).
 
@@ -259,7 +301,8 @@ events; calls made while the room sleeps are answered after it wakes.
 rooms' connections in process, as the router does.
 
 Order within a tick: owner writes are applied through `writes`, then
-the stepper runs with this tick's inputs, then `onTick()`, then the state
+the stepper runs with this tick's inputs, then the `events` handlers for
+what it emitted, then `onTick()`, then the state
 update goes to every connection, then input acks. Messages and calls are
 handled as they arrive, between ticks, and their changes go out with the
 next tick's state update. A connection's owner writes that came before
@@ -269,7 +312,8 @@ tick. A reliable message or a call always comes after the writes the
 client made before it; an unreliable message can overtake them.
 
 In a room without ticks, everything room code changes goes out in one
-state update once the code yields: a handler and what it does before
+state update once the code yields, or at the end of 16 ms after the
+room's last update when that was less than 16 ms before: a handler and what it does before
 its first `await`, each part after an `await`, and every message that
 arrived together. A call that changed room state replies right after
 that update has saved it. Each connection's owner writes are applied
@@ -363,7 +407,9 @@ doesn't check it.
 
 ## Room
 
-`Room<S, P, D>` takes the room's kinds, not its schema: `S` is the
+To type a helper that takes the room, use `RoomOf<typeof schema>`.
+`Room<typeof schema>` is a type error, since `Room<S, P, D>` takes the
+room's kinds, not its schema: `S` is the
 shared state kind, `P` the private state kind and `D` the type of
 `room.data`. A helper that hooks call types its parameter with the
 kinds the schema was made from:
@@ -387,7 +433,7 @@ export default defineRoom({
 });
 ```
 
-`Room<typeof schema>` is a type error. Leave out `P` only when the
+Leave out `P` only when the
 schema has no private kind; `D` can be left out whatever the room's
 `data`. `RoomOf<typeof schema>` is the same type from the schema
 itself, and `RoomOf<typeof schema, D>` types `room.data` too:
@@ -442,32 +488,34 @@ interface Room<S, P, D> {
   readonly bots: Bots;             // add(behaviour, opts?), remove(bot), fill(players, behaviour), get(player), size; see /docs/room/guides/bots
   readonly maxPlayers: number;     // the seats, which people and bots fill together
   readonly state: RoomEntity<S>;   // shared state every connection sees
-  private(connection: Connection): RoomEntity<P>;
+  private(connection: Connection, opts?: { create: true }): RoomEntity<P>; // create changes nothing: a connection's player has it
   private(player: string): RoomEntity<P> | undefined;            // by player ID, connected or not
   private(player: string, opts: { create: true }): RoomEntity<P>; // creates it with defaults if missing
   privatePlayers(): string[];      // the player IDs that have private state
   readonly connections: ReadonlyMap<number, Connection>;
   readonly data: D;                // yours, for this room; not synced, not saved in room state
   send(connection: Connection, message: unknown, opts?: { unreliable?: boolean }): void;
-  broadcast(message: unknown, opts?: { unreliable?: boolean; except?: Connection }): void;
+  broadcast(message: unknown, opts?: { unreliable?: boolean; except?: Connection; seeing?: RoomEntity }): void;  // seeing: only to those that see it
+  sees(connection: Connection, entity: RoomEntity): boolean;  // in the last state update sent to it; see Interest
   kick(connection: Connection, reason?: string): void;  // 4006
-  ban(player: string, opts?: { reason?: string; expiresAt?: number }): void; // 4014, kept in room state
+  ban(player: string, opts?: { reason?: string; expiresAt?: number; for?: number; network?: boolean }): void; // 4014, kept in room state
   unban(player: string): boolean;
   bans(): RoomBan[];               // { player, reason, expiresAt: number | null }, unexpired
-  muteVoice(player: string, opts?: { expiresAt?: number }): void;  // kept in room state, at most 10,000; see Proximity voice
+  muteVoice(player: string, opts?: { expiresAt?: number }): void;  // kept in room state, at most 10,000; see Voice chat
   unmuteVoice(player: string): boolean;
   voiceMutes(): RoomMute[];        // { player, expiresAt: number | null }, unexpired
   hibernate(opts?: { keepConnections?: boolean }): void;  // keepConnections: sleep; see Sleeping rooms
   setPublic(isPublic: boolean): void;  // on or off quick join and the public list
-  setAlarm(at: number): void;      // wall-clock ms; replaces any alarm set; see Alarms
-  clearAlarm(): void;
-  readonly alarm: number | undefined;  // the time set, or undefined
+  setAlarm(at: number, opts?: { name?: string }): void;  // wall-clock ms; replaces the alarm of that name; see Alarms
+  clearAlarm(name?: string): void;
+  readonly alarm: number | undefined;  // the unnamed alarm's time, or undefined
+  readonly alarms: readonly Alarm[];   // { name, at } for every alarm set, earliest first; "" is the unnamed one
   handoff(opts: HandoffOptions): Promise<{ room: string; type: string }>;  // move people to another room; see Lobbies and parties
   rewind<K, F>(history: History<K, F>, tick: number): ReadonlyMap<number, PastEntity<K, F>>;  // see History
   record(opts?: { id?: string; private?: boolean; messages?: boolean }): string;  // starts a replay; see Replays and clips
   stopRecording(): void;
   readonly recording: string | undefined;  // the replay being recorded
-  clip(opts: { seconds: number; id?: string; share?: boolean }): string;  // keeps the last 1 to 60 seconds
+  clip(opts: { seconds: number; id?: string; share?: boolean }): string;  // keeps the last 1 to 60 seconds; returns the ID
   playerData(player: string): PlayerData;   // a player's data across rooms; see Player data, collections and leaderboards
   collection(name: string): Collection;     // a collection declared in irt.config.ts
   leaderboard(name: string): Leaderboard;   // a collection with leaderboard settings
@@ -483,11 +531,13 @@ interface Connection {
   readonly input: unknown;         // the input applied this tick, in the stepper and onTick; see below
   readonly rtt: number | undefined; // the client's lowest recent round trip in ms, as it reports it
   readonly protocol: number;       // the client protocol the connection speaks
+  readonly handoff?: { from: string; data: unknown } | null;  // the room a handoff brought it from, and the data it gave; see below
+  readonly network?: string;       // opaque, one per IPv4 address or IPv6 /64 a day; for cooldowns, see ban() below
 }
 
 interface HandoffOptions {
-  players: Iterable<string | { player: string }>;  // people connected to this room, by ID or presence entry
-  to: { type: string; quickJoin?: boolean; meta?: Record<string, unknown> };
+  players: Iterable<string | { player: string; data?: unknown }>;  // people connected to this room, by ID or presence entry, each with optional data
+  to: { type: string; quickJoin?: boolean; meta?: Record<string, unknown>; room?: string };
   stay?: boolean;                  // keep them connected here too; default false
 }
 
@@ -501,31 +551,53 @@ interface Handoff {
 
 - **`meta` and `creator`.** `meta` is what `createRoom()`, the server
   API or a quick join gave the room. `creator` is the player whose
-  client created it: through `createRoom()` with a token, a quick join,
-  or by connecting to a room that didn't exist, guests included. A room
-  created through the server API, or by `createRoom()` without a token,
-  has none. Both are the same after every wake.
+  client created it: through `createRoom()` or `quickJoin()` with a
+  player token, or by connecting to a room that didn't exist, guests
+  included. A guest's `createRoom()` or `quickJoin()` sends no token, so
+  that room has none, nor does one created through the server API or by
+  a handoff. Both are the same after every wake.
 - **`handoff()`** asks the router to move people connected to this
   room into another room: a new private room of `to.type` with
-  `to.meta`, or with `quickJoin` a public room of it whose `meta`
-  matches, with space for all of them. The router holds a seat there for
+  `to.meta`, with `quickJoin` a public room of it whose `meta`
+  matches, with space for all of them, or with `to.room` the room of
+  that ID, joined as it is, running, asleep or hibernated, or created
+  as a private room of `to.type` as connecting to the ID would, whether
+  or not clients may create rooms. A person given as `{ player, data }`
+  takes `data`, JSON of at most 4,096 bytes (`MAX_HANDOFF_DATA`), to the
+  next room, which reads it in `connection.handoff`. The router holds a seat there for
   each and tells their clients, which connect by themselves and leave
   this room unless `stay` is set. It resolves to the new room's ID and
   type once they've been told. It rejects, sending nothing, with a
   `TypeError` for a `to.type` that isn't a string, a `to.meta` that isn't
-  an object, or a bot, an `Error` for a player who isn't connected, and a
-  `RangeError` when `players` names nobody; and with `HandoffFailed`, whose `reason` is `players` (none of them was
-  still connected), `limit` (the project is at `limits.maxRooms`, or a
-  person in it was handed off 6 times in the last minute, or people from
-  one client address 30 times; those people are in `players`, so a retry
-  can leave them out), `spending`,
-  `unavailable` (the room couldn't be made, or the router didn't answer
-  within 15 seconds) or `invalid`, and nobody moves. See
+  an object, a `to.room` that isn't a room ID or comes with `quickJoin`
+  or `meta`, `data` that doesn't serialize as JSON, or a bot, an `Error`
+  for a player who isn't connected, and a `RangeError` when `players`
+  names nobody or a person's `data` is over 4,096 bytes; and with `HandoffFailed`, whose `reason` is `players` (none of them was
+  still connected), `limit` (one of these: the project is at
+  `limits.maxRooms`; the handoff would create or wake a room, and a
+  person in it was already handed off that way 3 times in the last
+  minute; or such handoffs moved people from one client address 30
+  times in the last minute; or the handoff goes into a room that's
+  already active and a person in it was handed into active rooms 60
+  times in the last minute. The people over any of these are in
+  `players`, so a retry can leave them out), `spending`, `unavailable` (the
+  room couldn't be made, another region holds the room `to.room` names,
+  or the router didn't answer within 15 seconds) or `invalid` (as for a
+  `to.room` of another type, or people over 64 KB of JSON with their
+  names, statuses and data), and nobody moves. See
   [Lobbies and parties](/docs/room/guides/lobbies#from-your-own-room-code).
 - **`from`** is set in a room a handoff created, from a lobby or another
   room's `handoff`, before `onCreate()` and after every wake; it's `null`
-  otherwise, and in a room a handoff's quick join picked or made. A lobby's bots are in `room.bots` with their IDs, names and
+  otherwise, and in a room a handoff's quick join or `to.room` reached. A lobby's bots are in `room.bots` with their IDs, names and
   statuses before `onCreate()`, running `from.behaviour`.
+- **`connection.handoff`** is `{ from, data }` on the connection a
+  handoff's seat let in, from `onJoin()`: the lobby or room the player
+  came from and the `data` it gave them, or `null`. It's `null` on any
+  other connection, including a reconnect and one reopened after a
+  sleep, so keep what the room needs in its own state. Only the router
+  passes it on; a client can't forge it. Hosted rooms run the newest
+  runtime, so `to.room`, `data` and `connection.handoff` work there for
+  any build; `irt dev` and `@irtio/testing` need `@irtio/room` 5.5.
 - **`rtt`** is what the client reports in its pings, undefined until
   its first. A client can lie
   about it, as about its view tick, so cap what a game gives for it,
@@ -553,14 +625,19 @@ interface Handoff {
 - **Messages.** A `Uint8Array` is sent as a binary message; anything else
   as JSON. A message is at most 64 KB; `send()` and `broadcast()` throw a
   `RangeError` over that. `unreliable: true` sends a WebTransport
-  datagram, or over WebSocket in order with stale ones dropped. Clients
-  may send at most 120 messages per second; over that the router closes
+  datagram, or over WebSocket in order with stale ones dropped. A
+  message goes out when it's sent, before the state update with the
+  changes made in the same tick or handler, so a reliable one reaches
+  clients ahead of those changes; an unreliable one over WebTransport
+  can arrive before or after any state update. Clients
+  may send at most 240 messages per second; over that the router closes
   them with 4005.
 - **Private state** is kept by player ID, so a player who reconnects or
   rejoins gets theirs back. It's created with defaults at the player's
   first join, and dropped once the player has been away for the room's
   `privateRetention` of wall-clock time, hibernated time included,
-  checked on wake and every 30 seconds. `privateRetention` defaults to
+  checked on wake and every 30 seconds. A player connected when the
+  room slept counts as connected while it sleeps. `privateRetention` defaults to
   `PRIVATE_RETENTION`, 24 hours, so a room many players pass through
   doesn't keep everyone's forever; `"forever"` keeps it as long as the
   room.
@@ -577,8 +654,10 @@ interface Handoff {
   joins is never dropped. A changed field reaches the player when
   they're connected, and is in room state either way. A player ID that's
   empty or over 256 characters throws a `TypeError`. With a connection,
-  `private(conn)` returns that connection's state, and throws an `Error`
-  when the player has none, as after it expired.
+  `private(conn)` returns that connection's state, which its player
+  always has from their first join, so `{ create: true }` is allowed
+  there and changes nothing. It throws an `Error` when the player has
+  none, which can't happen while the connection is open.
   `privatePlayers()` lists the player IDs that have private state, the
   connected ones and bots included.
 - **`kick(connection, reason?)`** closes the connection with 4006. The
@@ -593,7 +672,21 @@ interface Handoff {
   them. `expiresAt` is wall-clock milliseconds, as `Date.now()` gives;
   without it the ban lasts until `unban()`. Bans are kept in room state, so
   they survive hibernation, and they're in `RoomState.bans`; a migration
-  can't drop them. A room holds `MAX_ROOM_BANS` (10,000). To keep a player out of
+  can't drop them. A room holds `MAX_ROOM_BANS` (10,000). `for` is a
+  duration in milliseconds in place of `expiresAt`. With `network: true`
+  the router also turns away connections to this room from the networks
+  the player is connected from, whatever player ID they use, with 4014
+  and the reason `a player on this network is banned from this room for
+  a time`, until the ban lifts, which must be within `MAX_NETWORK_BAN`
+  (3 days) or it throws a `RangeError`. A school, a VPN or a mobile
+  carrier puts many players on one network, so keep network bans short.
+  `unban()` lifts a network ban even after the player's own ban ended.
+  Banning again with `network` while the player is away moves the
+  network ban's end. `connection.network` is an opaque string, the same
+  for every connection from one IPv4 address or IPv6 /64 to the project
+  on one UTC day, never the address, for cooldowns a new guest ID
+  doesn't reset; it differs across midnight UTC and between a device's
+  IPv4 and IPv6. To keep a player out of
   every room of the project, ban them from your backend, the dashboard or
   the CLI; see [Moderation](/docs/hosting/moderation).
 - **`hibernate()`** hibernates the room now. Open connections run
@@ -627,8 +720,8 @@ interface Handoff {
 - **Replays.** `record()` starts recording what a connection that sees
   everything would see, without private state unless `private: true`,
   and returns the replay's ID; it stops at hibernation and must be
-  started again in `onWake()`. `clip()` keeps the end of the recording past
-  its retention. Both throw past their limits. See
+  started again in `onWake()`. `clip()` keeps the end of the recording as a
+  clip; replays and clips are kept a day. Both throw past their limits. See
   [Replays and clips](/docs/room/guides/replays).
 - One connection per player: when a player connects again, the older
   connection closes with 4012 and `onLeave()` runs for it before `onJoin()`
@@ -652,13 +745,16 @@ interface Collection {
   list(opts?: { where?: Meta; owner?: string; order?: EntryOrder; limit?: number; after?: string | null }): Promise<{ entries: EntrySummary[]; next: string | null }>;
   delete(id: string, opts?: WriteOptions): Promise<boolean>;
   refresh(): void;
+  of(player: string): Collection;   // a player's entries, in a player-scoped collection
   readonly name: string;
+  readonly player?: string;         // the player of(), if any, named
 }
 
 interface Leaderboard {
   submit(player: string, score: number, opts?: { meta?: Meta; once?: string }): Promise<{ period: string; score: number }[]>;
   top(opts?: { period?: string; limit?: number; after?: string | null }): Promise<{ entries: RankedEntry[]; next: string | null }>;
   around(player: string, opts?: { period?: string; count?: number }): Promise<{ rank: number; entries: RankedEntry[] } | undefined>;
+  delete(player: string, opts?: { once?: string }): Promise<boolean>;
   refresh(): void;                 // does nothing: leaderboard reads aren't cached
   readonly name: string;
 }
@@ -675,7 +771,9 @@ interface RankedEntry { rank: number; player: string; score: number; meta: Meta;
 
 Player data is per player per project, so it outlives every room;
 collections and leaderboards are per project, declared under
-`settings.data` in `irt.config.ts`. The guide is
+`settings.data` in `irt.config.ts`. A collection's `scope` makes it
+per player or per room instead; see
+[Scopes](/docs/room/guides/player-data#scopes). The guide is
 [Player data, collections and leaderboards](/docs/room/guides/player-data).
 
 - **Values** are JSON or a `Uint8Array`, at most 64 KB. A player has at
@@ -707,6 +805,13 @@ collections and leaderboards are per project, declared under
   host whose parent is too old for data calls gets `E_UNAVAILABLE` for
   every one.
 - A room makes at most 200 data calls a second and 64 at once.
+- **Files.** A collection declares up to 4 file fields under `files`;
+  room code puts files of up to 32 MB with `put()`'s `files`, reads one
+  with its `bytes()` and hands players a URL with its `url()`. A field
+  with `public: true`, in a global or player collection, gives each file
+  a `publicUrl` on the project's site, which anyone can read without the
+  room, images inline and anything else as a download; see
+  [Public files](/docs/room/guides/player-data#public-files).
 
 ## Room data and module scope
 
@@ -869,6 +974,9 @@ export default defineRoom({
   [Room requests](/docs/http#room-requests). The server API's
   `Authorization` header and cookies never reach it, so a request that
   reaches `fetch()` came from someone with an API key for the project.
+- **Never from a browser.** A page can't reach `fetch()`, deployed or
+  under `irt dev`, which refuses a browser's request with `401`. Files
+  for browsers go in a public file field instead.
 - **The response.** Its status, body and some headers go back to the
   caller. A body is at most `MAX_FETCH_BODY` (1 MiB) each way.
 - **Errors.** A `fetch()` that throws is logged, and the request gets a
@@ -892,7 +1000,8 @@ and its kin, `queueMicrotask()`, `EventTarget` and `Event`,
 `performance.now()` and `console`. Of Node's own modules it can rely on
 `node:assert`, `node:buffer`, `node:crypto`, `node:events`, `node:path`,
 `node:querystring`, `node:string_decoder`, `node:timers`, `node:url`,
-`node:util` and `node:zlib`. The others, such as `node:fs`, `node:net`,
+`node:util` and `node:zlib`, and Node's globals such as `Buffer` and
+`process`, which a project from `irt init` types with `@types/node`. The others, such as `node:fs`, `node:net`,
 `node:http` and `node:child_process`, are there but a room host may not
 offer what they reach: a room has no disk of its own, and its network is
 `fetch()`; see [Calling your backend](#calling-your-backend). `irt build`
@@ -915,7 +1024,7 @@ imports one of them.
 
 ```ts nocheck
 class Entities implements World {
-  create<K extends Kind>(kind: K, values?: Partial<ValuesOf<K>>, opts?: { id?: number; owner?: string }): RoomEntity<K>;
+  create<K extends Kind>(kind: K, values?: Partial<ValuesOf<K>>, opts?: { id?: number; owner?: string; by?: string }): RoomEntity<K>;   // by: in a step only, and required there
   delete(entity: Entity): void;
   setOwner(entity: Entity, owner: string | undefined): void;   // a player ID, or undefined for the room
   ownerOf(entity: Entity): string | undefined;
@@ -935,11 +1044,18 @@ type WorldEntity<K> = ValuesOf<K> & {
 ```
 
 - Entity IDs are assigned from 2; 0 and 1 are the shared and private
-  state. An automatic ID is above every ID the room has used, so it's
-  never reused.
+  state, and `SHARED_ID` is 0, for a stepper's `world.get(SHARED_ID)`.
+  An automatic ID is above every ID the room has used, so it's never
+  reused.
 - `{ id }` sets the ID instead: an integer from 2 to `MAX_ENTITY_ID`
-  (2^32 − 1) that no live entity has, such as one computed from a
-  chunk's coordinates.
+  (`0xFFEF_FFFF`) that no live entity has, such as one computed from a
+  chunk's coordinates. The IDs above it are kept for clients' predicted
+  spawns.
+- In a stepper's step, `create()` needs `{ by }`, the player whose input
+  made the entity, which must be in the step's `inputs`, and refuses
+  `id`, hidden kinds and a 65th creation by one input; the client
+  predicts the entity. See
+  [Predicted spawns](/docs/client/guides/prediction#predicted-spawns).
   Otherwise `create()` throws, a `RangeError` for an ID out of range and an
   `Error` naming the live entity that has it. See
   [Entity IDs and lookups](/docs/room/guides/state-sync#entity-ids-and-lookups).
@@ -952,7 +1068,8 @@ type WorldEntity<K> = ValuesOf<K> & {
   with an empty key, stops the room on wake, so a migration that adds a
   key fills it in. `get(kind, key)` throws for a kind without a key.
 - `get(id)` and `get(kind, key)` are map lookups. `all(kind)` visits every entity of the kind
-  on each call. `get(0)` and `all()` of the state kind give `room.state`,
+  on each call, and returns an iterator, not an array: it has no `length`, so spread it,
+  `[...room.entities.all(kind)]`, to count, sort or index the entities. `get(0)` and `all()` of the state kind give `room.state`,
   as a stepper's world does on both sides. `count` is the number of entities, hidden ones
   included; `room.state`, private state and presence aren't entities
   here, unlike on the client.
@@ -1016,20 +1133,22 @@ interface PresenceEntry {
 ## Schemas
 
 ```ts nocheck
-function entity<F extends Record<string, FieldType>, W extends keyof F, N extends string>(name: N, fields: F, opts?: { writable?: readonly W[]; ownerOnly?: readonly (keyof F)[]; hidden?: boolean; key?: keyof F; onOwnerLeave?: "room" | "delete" | "leader" }): Kind<F, W, N>;   // key names a "string" field; N is the name as a type, which keys writes
+function entity<F extends Record<string, FieldType>, W extends keyof F, N extends string>(name: N, fields: F, opts?: { writable?: readonly W[]; restricted?: readonly (keyof F)[]; hidden?: boolean; key?: keyof F; onOwnerLeave?: "room" | "delete" | "leader" }): Kind<F, W, N>;   // key names a "string" field; N is the name as a type, which keys writes
 function json<T>(initial: T): Json<T>;   // a json field typed T; new records start with a copy of initial, which is in the schema hash
 function json<T = unknown>(): Json<T | null>;  // a json field typed T | null, null until set; "json" at runtime, same schema hash
 function string(max: number): BoundedString;  // a string field of at most max (1 to 16384) characters, as value.length counts them; in the schema hash
 interface Quat { readonly x: number; readonly y: number; readonly z: number; readonly w: number }  // a quat field's value
-function defineSchema<S extends Kind, P extends Kind, C extends Calls, E extends Kind>(decl: { state?: S; private?: P; entities?: readonly E[]; calls?: C; input?: Kind }): Schema<S, P, C, E>;
+function defineSchema<S extends Kind, P extends Kind, C extends Calls, E extends Kind, V extends Kind>(decl: { state?: S; private?: P; entities?: readonly E[]; calls?: C; input?: Kind; events?: readonly V[]; held?: readonly string[] }): Schema<S, P, C, E, V>;   // held names input fields other clients predict a player holding
 
-class Schema<S, P, C, E> {
+class Schema<S, P, C, E, V> {
   readonly hash: number;           // sent by clients in hello; a mismatch is close code 4004
   readonly state: S;
   readonly private: P;
   readonly entities: readonly E[];
   readonly calls: C;               // not part of the hash
   readonly input: Kind | undefined;  // part of the hash when set
+  readonly events: readonly V[];   // event kinds a stepper emits; part of the hash when listed
+  readonly held: readonly number[];  // indices of the input fields held lists; part of the hash
 }
 ```
 
@@ -1049,13 +1168,14 @@ class Schema<S, P, C, E> {
   and their creation, changes and deletion send nothing. Only the
   inspector in `irt dev` shows them, marked hidden. See
   [Hidden entities](/docs/room/guides/state-sync#hidden-entities).
-- `entity()` throws for a hidden kind with `writable` or `ownerOnly`
+- `entity()` throws for a hidden kind with `writable` or `restricted`
   fields, since no player could see an entity it owned, and `{ owner }`
   and `setOwner()` throw for its entities.
   `defineSchema()` throws for a hidden `state` or `private` kind.
-- `ownerOnly` fields are sent only to the connections of the entity's
-  owner; see [Ownership](/docs/room/guides/ownership). `defineSchema()` throws
-  for them on the `state`, `private` or `input` kind.
+- `restricted` fields are sent only to the connections with access to
+  the entity: its owner's, and those that share an audience key with it;
+  see [Audiences](#audiences). `defineSchema()` throws for them on the
+  `state`, `private` or `input` kind.
 - A hidden kind is in the schema and its hash like any kind, and its
   declaration is in the client's bundle with the schema module; its
   entities' values never are.
@@ -1069,17 +1189,16 @@ class Schema<S, P, C, E> {
   the room and its clients can find it with `get(kind, key)`. It's an
   ordinary synced field, and declaring it doesn't change the schema hash.
   `entity()` throws when the field doesn't exist, isn't a `string`, or is
-  `writable` or `ownerOnly`, and `defineSchema()` throws for a key on the
-  `state`, `private` or `input` kind. Hidden kinds may have one. A native
-  room ignores it. See
+  `writable` or `restricted`, and `defineSchema()` throws for a key on the
+  `state`, `private` or `input` kind. Hidden kinds may have one. See
   [Entity IDs and lookups](/docs/room/guides/state-sync#entity-ids-and-lookups).
 - `onOwnerLeave` says what happens to an entity when its owner's
-  presence ends: `"room"`, the default, gives it back to the room,
-  `"delete"` deletes it, and `"leader"`, for native rooms only, gives it
-  to the leader. It applies after `onPlayerLeave()`, and not at a
+  presence ends: `"room"`, the default, gives it back to the room, and
+  `"delete"` deletes it. It applies after `onPlayerLeave()`, and not at a
   hibernation; after a wake it applies to owners who haven't rejoined
   within `PRESENCE_GRACE`. It isn't in the schema hash. `entity()` throws
-  for it on a hidden kind, and `defineRoom()` throws for `"leader"`. See
+  for it on a hidden kind, and `defineRoom()` throws for `"leader"`,
+  since a room with room code has no leader. See
   [Ownership](/docs/room/guides/ownership#when-the-owner-leaves).
 
 `input` declares the fields of the stepper's inputs as a kind, so
@@ -1176,7 +1295,8 @@ export default defineRoom({
   after the caller's owner writes from before the call are applied.
   When it changed room state, those writes included, its reply goes out after the state update
   that carries the change has saved it, at the next tick or, in a room
-  without ticks, as soon as the handler returns, so a reply means the
+  without ticks, as soon as the handler returns (within 16 ms when the
+  room flushed less than 16 ms before), so a reply means the
   change is saved outside the room host; otherwise, and for errors, at once.
 - A call in flight when the connection drops or the room restarts
   fails on the client and isn't retried. The handler may or may not
@@ -1186,11 +1306,14 @@ export default defineRoom({
 
 ```ts nocheck
 interface Interest {
-  keysOf(entity: RoomEntity, context: HookContext): Iterable<string | number>;
+  keysOf: KeysOf;                  // one function, or one per entity kind by kind name
   subscriptionsOf(connection: Connection, context: HookContext): Iterable<string | number>;
   sees?(connection: Connection, entity: RoomEntity, context: HookContext): boolean;   // narrows what shares a key, before limit
   limit?: { max: number; priority(connection: Connection, entity: RoomEntity, context: HookContext): number };
 }
+type KeysOf =
+  | ((entity: RoomEntity, context: HookContext) => Iterable<string | number>)
+  | { [kind: string]: (entity: RoomEntity<Kind>, context: HookContext) => Iterable<string | number> };   // typed by kind
 
 type GridOptions = {
   cellSize: number;
@@ -1200,7 +1323,7 @@ type GridOptions = {
   prefix?: string;                 // starts every key the grid gives, EVERYWHERE included
   kinds?: Kind[];                  // the kinds it places; others get no key from it
 } & ({ range: number } | { radius: number });   // one of the two
-type InterestPart = Pick<Interest, "keysOf" | "subscriptionsOf" | "sees">;
+type InterestPart = Pick<Interest, "subscriptionsOf" | "sees"> & { keysOf(entity: RoomEntity, context: HookContext): Iterable<string | number> };
 function grid(opts: GridOptions): InterestPart;
 function combine(...parts: InterestPart[]): Required<InterestPart>;
 function cellKey(...cell: number[]): string;  // "3,-1" or "3,-1,0"
@@ -1216,6 +1339,11 @@ const EVERYWHERE = "*";
   each axis, so the distance it sees varies with where it stands in its
   cell. `sees` is undefined.
 - `grid()` throws a `TypeError` given both or neither.
+- `keysOf` as an object, `{ hero: (hero) => [...], monster: (monster) => [...] }`,
+  gives each function entities of its kind, fields typed. An entity of a
+  kind it leaves out has no keys, so only its owner's connections see
+  it. `defineRoom()` throws for a name that isn't an entity kind of the
+  schema, or is a hidden kind.
 - `combine()` joins parts into one interest: a connection sees an entity
   when, in some part, they share a key and that part's `sees`, if any,
   passes it. Each grid keeps its own cells and range. Spread it to add a
@@ -1225,6 +1353,50 @@ const EVERYWHERE = "*";
 Caps: 4096 subscribed keys and 16,384 visible entities per connection.
 See [State sync and interest](/docs/room/guides/state-sync#grids).
 
+`room.sees(connection, entity)` says whether the last state update sent
+to `connection` showed it `entity`, and `room.broadcast(message,
+{ seeing: entity })` sends only to the connections it did, with or
+without `except`, for a sound or an effect at the entity. Both read the
+views that update kept and run no interest function. An entity created
+since is seen by no one; one deleted since is still seen until the next
+update removes it; a hidden one never is. Without `interest`, every
+connection sees every entity that isn't hidden from its first state
+update on; before it, including in `onJoin()`, a connection sees
+nothing. Both throw a `TypeError` for shared, private or presence state.
+
+## Audiences
+
+```ts nocheck
+interface Audiences {
+  keysOf: KeysOf;                  // an entity of a kind with restricted fields; one function, or one per kind, as Interest's
+  subscriptionsOf(connection: Connection, context: HookContext): Iterable<string | number>;
+}
+```
+
+- A connection has access to an entity when its player owns it or they
+  share an audience key. It's sent the entity's `restricted` fields while
+  it has access; every other connection that sees the entity holds their
+  defaults. All of an entity's restricted fields share its keys.
+- The room calls `keysOf()` when an entity of a kind with restricted
+  fields is created, restored, changed or given to another owner, and
+  `subscriptionsOf()` for every connection each tick and before its first
+  state update. A room whose schema has no restricted fields never calls
+  either. Without `audiences`, only an owner's connections have access.
+- A connection that gains access gets the restricted fields in the same
+  state update. One that loses access is sent their defaults; a previous
+  owner is sent the change of owner first. A resuming connection gets
+  every entity of a kind with restricted fields again.
+- `keysOf` as an object has a function for each kind by its name, as
+  interest's does. An entity of a kind it leaves out has no audience
+  keys. `defineRoom()` throws for a name that isn't an entity kind of
+  the schema, or is a kind without restricted fields.
+- A client can't tell a default from a field it has no access to, so
+  decide what to show from a field every connection gets.
+- A connection holds at most 4096 audience keys. An error in an
+  audiences function stops the room.
+
+See [Restricted fields](/docs/room/guides/state-sync#restricted-fields).
+
 ## Room state and migrations
 
 Room state is the room's entities, `room.state`, every player's private
@@ -1232,8 +1404,11 @@ state, the tick, and what the stepper's `save(world)` returned for the room. The
 by itself: with each state update that has changes it streams the
 changes out of the room host, and 30 seconds after the last full copy
 that has changes since, it writes another. Room state is
-at most 32 MB; a room whose room state grows past that stops with the
-reason `room state is N MB; the limit is 32 MB`.
+at most 8 MB in a standard room, 16 MB in a large one and 32 MB in an
+extra large one. A write that would grow it past that throws a
+`RangeError` and changes nothing, so room code can catch it and refuse
+the edit; `room.stateSize` and `room.stateLimit` give the size and the
+limit.
 
 A build that changes room state's shape increments `version` and adds an
 up migration for each version step. A migration receives plain data and
@@ -1256,7 +1431,8 @@ interface RoomState {
   mutes?: RoomMute[];
   bots?: { player: string; behaviour: string; name: string; status: unknown; data: Record<string, any> }[];
   fill?: { players: number; behaviour: string };
-  alarm?: number;
+  alarm?: number;                  // the unnamed alarm
+  alarms?: Record<string, number>; // named alarms, by name
 }
 ```
 
@@ -1330,6 +1506,53 @@ housekeeping by the clock as `timers`, and under `irt dev`
 the inspector shows p50, p95 and max per second; see
 [Tick profiler](/docs/tools/dev-tools#tick-profiler).
 
+## Steppers
+
+```ts nocheck
+function defineStepper<I>(stepper: Stepper<I>): Stepper<I>;
+
+interface Stepper<I> {
+  step(world: World, inputs: ReadonlyMap<string, I>, dt: number, tick: number): void;
+  parseInput?(raw: unknown): I;                  // room only; throw to drop the input
+  save?(world: World): Uint8Array | unknown;     // on hibernate and checkpoints
+  load?(saved: Uint8Array | unknown, world: World): void;   // on wake, before the first step
+  release?(world: World): void;                  // the world is gone
+  status?(world: World): string | undefined;     // a line for <irt-drift>
+  touching?(world: World): readonly number[];    // prediction only: what the roots touched in the live step
+  attached?(world: World): readonly number[];    // prediction only: what follows the roots exactly
+  pulled?(world: World): readonly number[];      // prediction only: what moved by the roots alone
+  disturbed?(world: World, members: ReadonlySet<number>): readonly number[];   // prediction only: members that touched what the client doesn't predict; irt simulate also passes the roots
+}
+
+interface World {
+  all<K extends Kind>(kind: K): Iterable<WorldEntity<K>>;
+  get(id: number): WorldEntity | undefined;
+  create<K extends Kind>(kind: K, values: Partial<ValuesOf<K>> | undefined, opts: { by: string; owner?: string }): WorldEntity<K>;
+  delete(entity: Entity): void;
+  emit<K extends Kind>(event: K, values: Partial<ValuesOf<K>>, opts: { by: string }): void;
+  readonly predicted?: WorldEntity;    // prediction only: the primary root
+  readonly roots?: readonly number[];  // prediction only: IDs of the entities the local player's input drives, the primary first
+  readonly stateTick?: number;         // prediction only: the room tick of the state the client holds
+  readonly held?: ReadonlySet<string>; // prediction only, with defineSchema's held: the other players whose held inputs the step gets
+  readonly live?: boolean;             // prediction only: true on the step that sends the input, false in a replay
+}
+```
+
+A room's `stepper` runs each tick before `onTick()`. Each event a room's
+step emits with `world.emit()` goes to its player's connections, and
+runs the definition's `events` handler for its kind, if it has one,
+after the step; the room runs each step once, so a handler runs once
+per event. A client's
+[prediction](/docs/client/prediction) runs it on the local player's
+inputs, and other players' held inputs when the schema declares
+`held`. One stepper serves every room in a room host, so it keys
+caches by `world`. On a client, after each live step, once a tick,
+the entities `touching()` returns join the prediction's
+[bubble](/docs/client/prediction/bubble), which a client draws on the
+local player's timeline, with those `attached()` returns; the members
+`disturbed()` returns leave it. Without `touching()`, every entity the
+step wrote joins. See [`defineStepper()`](/docs/room/definestepper).
+
 ## History
 
 ```ts nocheck
@@ -1394,9 +1617,9 @@ Two more variables run it under a host daemon instead:
 | `IRT_ROOM_HOST_SOCKET` | none | When set, connect to this Unix socket as a room host instead |
 | `IRT_BUILD` | empty | The build ID the room host reports on its socket |
 
-Under a host daemon it runs the build's standard room types, loading
-each type's module when its first room starts; native types run in
-the host daemon's native room host instead.
+Under a host daemon it runs the build's room types with room code,
+loading each type's module when its first room starts; lobbies and
+parties don't run in it.
 
 A watchdog kills the process if its event loop is blocked for more than
 5 seconds.

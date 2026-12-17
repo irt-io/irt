@@ -9,7 +9,7 @@ kind: property
 since: "5.0"
 ---
 
-The **`settled`** read-only property of the [`Prediction`](/docs/client/prediction) interface says whether the prediction agrees with the room: [`entity`](/docs/client/prediction/entity) equals the room's last state of it, so the inputs the room hasn't acknowledged move nothing.
+The **`settled`** read-only property of the [`Prediction`](/docs/client/prediction) interface says whether the prediction agrees with the room: every one of its [`roots`](/docs/client/prediction/roots) equals the room's last state of it, so the inputs the room hasn't acknowledged move nothing, and no [predicted spawn](/docs/client/guides/prediction#predicted-spawns) awaits the room's state.
 
 ## Value
 
@@ -17,7 +17,7 @@ A boolean. It's `false` until the predicted entity is found.
 
 ## Description
 
-`settled` compares every field of the entity, so a player standing still with nothing pending is settled, and one who is moving is not. [`render()`](/docs/client/prediction/render) may still be smoothing away an earlier misprediction while `settled` is `true`.
+`settled` compares every field of each root, so a player standing still with nothing pending is settled, and one who is moving is not. [`render()`](/docs/client/prediction/render) may still be smoothing away an earlier misprediction while `settled` is `true`.
 
 In tests, wait for `settled` to know the prediction has caught up, since [`pending`](/docs/client/prediction/pending) never reaches 0 while the prediction samples.
 

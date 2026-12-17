@@ -1,5 +1,5 @@
 import type { Replay } from "@irtio/client/replay";
-import { CLIP_INTERVAL, defineRoom, defineSchema, entity, RECORD_INTERVAL, type RecordOptions } from "@irtio/room";
+import { CLIP_INTERVAL, defineRoom, defineSchema, entity, MAX_SHARED_CLIP_LABEL, RECORD_INTERVAL, type RecordOptions } from "@irtio/room";
 import { describe, expect, it } from "vitest";
 import { createTestHost, type TestClient, testRoom } from "./index.js";
 
@@ -111,6 +111,7 @@ describe("replays", () => {
     const events: string[] = [];
     replay.entities.onEnter(Ball, (b) => events.push(`enter ${b.id}`));
     replay.entities.onLeave(Ball, (b) => events.push(`leave ${b.id}`));
+    events.length = 0;
     replay.seek(6);
     expect(events.filter((e) => e.startsWith("enter"))).toHaveLength(replay.entities.count - replay.presence.size - 1);
     events.length = 0;
@@ -183,29 +184,36 @@ describe("replays", () => {
     const room = testRoom(game());
     await room.connect({ player: "watcher" });
     await room.host.tick(50);
-    room.live.clip({ seconds: 2, id: "ace", share: true });
+    const ace = room.live.clip({ seconds: 2, id: "ace", share: true });
     await room.host.advance(CLIP_INTERVAL);
     room.live.clip({ seconds: 2, id: "kept" });
     await room.host.tick();
-    expect(room.clips()).toEqual(["ace", "kept"]);
-    const owned = room.clip("ace");
-    for (const clip of [await room.loadClip("ace"), await room.loadClip("ace", { player: "alice" })]) {
+    expect(room.clips()).toEqual([ace, "kept"]);
+    const owned = room.clip(ace);
+    for (const clip of [await room.loadClip(ace), await room.loadClip(ace, { player: "alice" })]) {
       expect([clip.firstTick, clip.lastTick]).toEqual([owned.firstTick, owned.lastTick]);
       expect(replayView(clip)).toEqual(replayView(owned));
     }
+    await expect(room.loadClip("ace")).rejects.toMatchObject({ code: 404 });
     await expect(room.loadClip("kept")).rejects.toMatchObject({ code: 404 });
     await expect(room.loadClip("nope")).rejects.toMatchObject({ code: 404 });
   });
 
-  it("share nothing under an ID a clip already has", async () => {
+  it("give a shared clip's ID a random suffix after its label", async () => {
     const room = testRoom(game());
     await room.wake();
     await room.host.tick(20);
-    room.live.clip({ seconds: 1, id: "ace" });
+    const first = room.live.clip({ seconds: 1, id: "final", share: true });
     await room.host.advance(CLIP_INTERVAL);
-    room.live.clip({ seconds: 1, id: "ace", share: true });
+    const second = room.live.clip({ seconds: 1, id: "final", share: true });
     await room.host.tick();
-    await expect(room.loadClip("ace")).rejects.toMatchObject({ code: 404 });
+    expect(first).toMatch(/^final-[A-Za-z0-9_-]{12}$/);
+    expect(second).toMatch(/^final-[A-Za-z0-9_-]{12}$/);
+    expect(second).not.toBe(first);
+    await expect(room.loadClip(second)).resolves.toBeDefined();
+    await room.host.advance(CLIP_INTERVAL);
+    expect(() => room.live.clip({ seconds: 1, id: "x".repeat(MAX_SHARED_CLIP_LABEL + 1), share: true })).toThrow(RangeError);
+    expect(room.live.clip({ seconds: 1, id: "x".repeat(MAX_SHARED_CLIP_LABEL), share: true })).toHaveLength(64);
   });
 
   it("refuse to share a clip of private state, and a share that isn't a boolean", async () => {

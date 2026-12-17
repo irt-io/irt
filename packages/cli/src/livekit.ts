@@ -22,6 +22,8 @@ const RELEASES: Record<string, { file: string; sha256: string }> = {
 
 export interface LocalLiveKit {
   url: string;
+  /** The ports of its RTC media, which browsers connect to beside `url`. */
+  rtc: { tcp: number; udp: number };
   close(): Promise<void>;
   /** Stops it without waiting, for a process that's exiting. */
   kill(): void;
@@ -69,22 +71,24 @@ async function binary(io: Io): Promise<string> {
   return bin;
 }
 
-async function freeTcpPort(): Promise<number> {
+const HELD = "perhaps by a livekit-server an earlier irt dev left running; stop it or pass --port, then restart irt dev";
+
+async function freeTcpPort(port = 0, host?: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const s = createServer();
-    s.once("error", reject);
-    s.listen(0, "127.0.0.1", () => {
+    s.once("error", (e: NodeJS.ErrnoException) => reject(e.code === "EADDRINUSE" ? new Error(`TCP port ${port} is in use, ${HELD}`) : e));
+    s.listen(port, host, () => {
       const { port } = s.address() as { port: number };
       s.close(() => resolve(port));
     });
   });
 }
 
-async function freeUdpPort(): Promise<number> {
+async function freeUdpPort(port = 0): Promise<number> {
   return new Promise((resolve, reject) => {
     const s = createSocket("udp4");
-    s.once("error", reject);
-    s.bind(0, "127.0.0.1", () => {
+    s.once("error", (e: NodeJS.ErrnoException) => reject(e.code === "EADDRINUSE" ? new Error(`UDP port ${port} is in use, ${HELD}`) : e));
+    s.bind(port, "127.0.0.1", () => {
       const { port } = s.address();
       s.close(() => resolve(port));
     });
@@ -93,13 +97,16 @@ async function freeUdpPort(): Promise<number> {
 
 /**
  * Runs LiveKit's server in dev mode with the keys `devkey` and `secret`, which the room host
- * signs voice tokens with by default. It listens on loopback and offers only loopback
- * candidates, so voice works for browsers on this machine.
+ * signs voice tokens with by default. It offers only loopback candidates, so voice works for
+ * browsers on this machine. It takes the ports from `base`: signalling on `base`, RTC on TCP
+ * `base + 1` and UDP `base + 2`, or free ones for a `base` of 0.
  */
-export async function startLiveKit(io: Io): Promise<LocalLiveKit> {
+export async function startLiveKit(io: Io, base = 0): Promise<LocalLiveKit> {
+  if (base + 2 > 65535) throw new Error(`its ports would run past 65535 from ${base}; pass a lower --port`);
+  const at = (n: number) => (base === 0 ? 0 : base + n);
+  // RTC TCP binds every interface, IPv6 too, which LiveKit can't narrow, so it's checked there.
+  const [port, tcpPort, udpPort] = [await freeTcpPort(at(0), "127.0.0.1"), await freeTcpPort(at(1)), await freeUdpPort(at(2))];
   const bin = await binary(io);
-  const [port, tcpPort, udpPort] = [await freeTcpPort(), await freeTcpPort(), await freeUdpPort()];
-  // RTC TCP binds every interface, which LiveKit can't narrow.
   const config = `
 port: ${port}
 bind_addresses: ["127.0.0.1"]
@@ -142,6 +149,7 @@ logging:
 
   return {
     url: `ws://127.0.0.1:${port}`,
+    rtc: { tcp: tcpPort, udp: udpPort },
     close: () =>
       new Promise<void>((done) => {
         if (child.exitCode !== null || child.signalCode !== null) return done();

@@ -29,7 +29,7 @@ A `Handoff` object, or `null`. A `Handoff` has these properties:
 
 ## Description
 
-`from` is set before `onCreate()` and after every wake. It's `null` in a room created any other way, and also in a room that a handoff's quick join picked or made.
+`from` is set before `onCreate()` and after every wake. It's `null` in a room created any other way, and also in a room that a handoff's quick join picked or made, or that a handoff's `to.room` named, even when the handoff created it. In every room a handoff brings people to, each of their connections has [`connection.handoff`](/docs/room/connection/handoff), with the room they came from and the `data` it gave them.
 
 The people in `players` aren't connected yet when `onCreate()` runs: the router tells their clients, which connect by themselves. For 10 seconds after the room starts, bots don't take the seats of those who haven't joined yet. A handoff that brings bots but names no `behaviour` starts the room without them, and the project's logs say so.
 
@@ -59,4 +59,5 @@ export default defineRoom({
 
 - [`Room.bots`](/docs/room/room/bots)
 - [`Room.handoff()`](/docs/room/room/handoff)
+- [`Connection.handoff`](/docs/room/connection/handoff)
 - [Lobbies and parties](/docs/room/guides/lobbies#from-your-own-room-code)

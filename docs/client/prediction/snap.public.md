@@ -53,7 +53,7 @@ const stepper = defineStepper<{ swim: number }>({
   },
 });
 
-const room = await connect("reef", { schema });
+const room = await connect("https://rooms.irt.io/my-game/reef", { schema });
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Diver)].find((d) => d.owner === r.player),
   sample: () => ({ swim: 1 }),

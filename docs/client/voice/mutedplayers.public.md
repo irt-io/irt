@@ -41,4 +41,4 @@ export function voiceIcon(voice: Voice, player: string): string {
 
 - [`Voice.participants`](/docs/client/voice/participants)
 - [`Voice.speaking`](/docs/client/voice/speaking)
-- [Proximity voice](/docs/room/guides/voice#client)
+- [Voice chat](/docs/room/guides/voice#client)

@@ -17,21 +17,22 @@ A string: an `http:` or `https:` URL whose path ends in the project and the room
 
 ## Description
 
-The client resolves the URL it was given against the project URL, as `new URL(input, project)` does, so a relative `"main"` gives the room `main` of the page's project. A `ws:` or `wss:` URL names the same room as `http:` or `https:`, and `url` holds it as `http:` or `https:`. The query and fragment are dropped.
+`url` is the URL the client was given, which is always a whole room URL. A `ws:` or `wss:` URL names the same room as `http:` or `https:`, and `url` holds it as `http:` or `https:`. The query and fragment are dropped.
 
 A room URL is for connecting. Opened in a browser, it shows an error page, not the game, so share the game's own page instead, with the room in its query.
 
 ## Examples
 
-### Resolving a room ID in a Node script
+### Building a room URL from a room ID
 
-A Node script has no `irt-project` meta tag, so it passes the project URL, and `url` shows the room the ID resolved to.
+A Node script builds the URL of the room it was named under the project URL, and `url` shows it in its `https:` form.
 
 ```ts
 // resolve.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main", { project: "https://rooms.irt.io/my-game/" });
+const PROJECT = "wss://rooms.irt.io/my-game/";
+const room = await connect(new URL("main", PROJECT));
 console.log(room.url); // "https://rooms.irt.io/my-game/main"
 ```
 

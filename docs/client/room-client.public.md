@@ -21,14 +21,14 @@ new RoomClient(input, init)
 ```
 
 `input`
-: A string or a `URL`: the room's URL, absolute or relative to the project URL.
+: A string or a `URL`: the room's whole URL, such as `"https://rooms.irt.io/my-game/main"`.
 
 `init` Optional
 : An object with the options `connect()` takes; see [`connect()`](/docs/client/connect).
 
 The constructor starts connecting, as `connect()` does, and returns at once. Await [`ready`](/docs/client/room-client/ready) for the client `connect()` would resolve to. Construct the client yourself when a listener must see the [`waking` event](/docs/client/room-client/waking-event), which fires before `connect()` resolves.
 
-It throws a `TypeError` for a relative URL with no project URL to resolve it against, for a URL whose path doesn't end in a project and a room ID, and for a URL that isn't `http:`, `https:`, `ws:` or `wss:`. It throws an [`IrtError`](/docs/client/irt-error) in a runtime without a global `WebSocket`, such as Node before version 24.
+It throws a `TypeError` for a relative URL, such as `"main"`, with a message saying to pass the whole URL, for a URL whose path doesn't end in a project and a room ID, and for a URL that isn't `http:`, `https:`, `ws:` or `wss:`. It throws an [`IrtError`](/docs/client/irt-error) in a runtime without a global `WebSocket`, such as Node before version 24.
 
 ## Instance properties
 
@@ -47,13 +47,13 @@ All are read only.
 : The room ID, the last segment of its URL.
 
 [`RoomClient.project`](/docs/client/room-client/project)
-: The project URL the room's URL resolves against.
+: The room's project URL, its URL without the room ID.
 
 [`RoomClient.type`](/docs/client/room-client/type)
-: The room type the client expects.
+: The room type the client expects, or with `schemas` the room's type.
 
 [`RoomClient.schema`](/docs/client/room-client/schema)
-: The schema the client was given, shared with the room.
+: The schema the client was given, shared with the room, or with `schemas` the one of the room's type.
 
 [`RoomClient.player`](/docs/client/room-client/player)
 : The player ID the client connected as.
@@ -141,6 +141,9 @@ All are read only.
 [`RoomClient.serverTime()`](/docs/client/room-client/servertime)
 : Returns the room's wall clock, estimated, in milliseconds.
 
+[`RoomClient.drawTick()`](/docs/client/room-client/drawtick)
+: Returns the tick interpolation draws remote entities at.
+
 [`RoomClient.predict()`](/docs/client/room-client/predict)
 : Predicts an entity the player controls with the room's stepper.
 
@@ -212,6 +215,36 @@ Listen to these events with `addEventListener()`.
 
 `RoomClient<S, P, C>` takes the kinds of the room's shared and private state and its calls, which the `schema` passed to `connect()` gives it. Before the client is ready, `state` and `private` are typed as possibly `undefined`. `connect()` and `ready` resolve to a `ReadyRoomClient<S, P, C>`, the same object typed with both set.
 
+The type parameters are the schema's parts, not the schema itself, so `RoomClient<typeof schema>` is a type error. To name the type of a connected client, such as for a variable a UI framework's store holds, use `RoomClientOf<typeof schema>`, the `ReadyRoomClient` that `connect()` resolves to for a room declared with `schema`:
+
+```ts
+// room-type.ts
+import { defineSchema, entity, type RoomClientOf } from "@irtio/client";
+
+export const schema = defineSchema({ state: entity("board", { turn: "u8" }) });
+export type BoardRoom = RoomClientOf<typeof schema>;
+```
+
+In JavaScript checked with `// @ts-check`, as a project from `irt init` is, name it in a JSDoc `@type`:
+
+```js
+// board.js
+// @ts-check
+import { connect, defineSchema, entity } from "@irtio/client";
+
+const schema = defineSchema({ state: entity("board", { turn: "u8" }) });
+
+/** @type {import("@irtio/client").RoomClientOf<typeof schema> | undefined} */
+let room;
+
+export async function join() {
+  room = await connect("https://rooms.irt.io/my-game/main", { schema });
+  return room.state.turn;
+}
+```
+
+`RoomClientOf<typeof schema>` is the same `RoomClient` in one step. A helper that takes it accepts the client from `connect()` and a test client's `client` alike.
+
 ## Examples
 
 ### Showing who is in the room
@@ -222,7 +255,7 @@ This client shows the number of players in the room and says when it lost the co
 // lobby-status.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 const show = () => console.log(`${room.presence.size} in ${room.id}`);
 show();
 room.presence.addEventListener("join", show);

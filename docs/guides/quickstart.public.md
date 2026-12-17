@@ -5,10 +5,9 @@ section: Guides
 order: 3
 ---
 
-This guide grows the page from [Start with a script
-tag](/docs/guides/script-tag) into a game with room code: every player
-is a dot on a shared board, a click moves your dot, the room counts
-everyone's moves, and each player sees a count of their own. The room
+This guide builds a page with no build step and the room code it
+connects to: every player is a dot on a shared board, a click moves
+your dot, the room counts everyone's moves, and each player sees a count of their own. The room
 decides where a dot may go and keeps the counts, so no player can fake
 them and they outlast every visit. It uses the four packages a game
 needs:
@@ -18,38 +17,49 @@ needs:
 | `@irtio/room` | room code | `defineRoom()`, entities, interest, steppers |
 | `@irtio/client` | the web client | `connect()`, the entity store, prediction |
 | `@irtio/testing` | tests | rooms in process with test clients and a test clock |
-| `@irtio/cli` | your shell | the `irt` command: `init`, `dev`, `test`, `deploy` |
+| `@irtio/cli` | your shell | the `irt` command: `init`, `dev`, `login`, `deploy` |
 
 You need Node 24 or later. The CLI is `@irtio/cli` on npm; the name `irt`
 there belongs to someone else, so run it with `npx @irtio/cli`.
+Everything up to deploying, from creating the project to testing it and
+running it locally, works without an irt.io account; you log in only at
+the last step, [Deploy](#7-deploy).
 
 ## 1. Create the project
 
 ```sh
-npx @irtio/cli login
 npx @irtio/cli init dots --project dots
 cd dots
 npm install
-npx @irtio/cli projects create dots
 ```
 
-`irt login` opens `https://app.irt.io/device` and stores a token in
-`~/.config/irt/credentials.json`. `irt init` writes the following files for
-the project slug `dots`, and `irt projects create dots` creates the
-project in your account. A slug is 3 to 40 lowercase letters, digits and
-single hyphens, starting with a letter, and is never reused, so if `dots`
-is taken, pick another and use it in both commands. A few slugs are
-reserved; see [Limits](/docs/hosting/limits#accounts-and-projects).
+The only install script the project's dependencies run is
+`esbuild`'s, which the CLI bundles room code with and Vitest uses. The
+scaffolded `package.json` lists it in `allowScripts`, the field where
+npm 11 records the install scripts you allow, so npm doesn't warn that
+it's "not yet covered by allowScripts". npm runs it either way; there's
+nothing to approve.
+
+`irt init` writes a small starter game that runs as it is: each player
+is a square that the arrow keys move, and the room counts everyone's
+moves. The rest of this guide replaces its room, schema, test and page
+with the dots game, keeping the config, `package.json` and
+`tsconfig.json`. These are the files for the project slug `dots`. A
+slug is 3 to 40 lowercase letters, digits and single hyphens, starting
+with a letter. A few slugs are reserved; see
+[Limits](/docs/hosting/limits#accounts-and-projects).
 
 | File | Contents |
 |---|---|
 | `irt.config.ts` | The project's slug, its room type and its site's directory |
-| `package.json` | The four packages, TypeScript and Vitest, and scripts for `irt dev`, `vitest run`, `tsc --noEmit` (`typecheck`), `irt build` and `irt deploy` |
-| `tsconfig.json` | Strict TypeScript that also checks the site's JavaScript |
+| `package.json` | The four packages, TypeScript, `@types/node` for the `node:` modules room code may import, and Vitest, and scripts for `irt dev`, `vitest run`, `tsc --noEmit` (`typecheck`), `irt build` and `irt deploy` |
+| `tsconfig.json` | Strict TypeScript over `src`, `irt.config.ts` and `web/schema.js`, checked as JavaScript; add other site files to `include` to check them |
 | `web/schema.js` | The schema the room and the page share |
+| `web/project.js` | The project URL the page's room URLs go under |
 | `web/index.html` | The page, with its script inline and no build step |
 | `src/room.ts` | The room code |
 | `src/room.test.ts` | A test with `@irtio/testing` |
+| `vitest.config.ts` | Runs the tests under `src` alone, so a repository you clone into the project doesn't run its own |
 
 ```ts
 // irt.config.ts
@@ -66,10 +76,30 @@ The config names only what isn't a default: the slug, the module of the
 `default` room type, which a client that names no type joins, and the
 directory deployed as the site, as it is. The project's settings keep
 their defaults, which let players join as guests and create a room by
-connecting to it. The slug lives only here. The page doesn't name it:
-`irt dev` and the project's site add an `irt-project` meta tag to every
-HTML page, which `connect()` resolves room URLs against. The rest of
-this guide replaces the scaffolded files with the dots game.
+connecting to it.
+
+The page finds rooms under the project URL, which `web/project.js`
+picks: `irt dev`'s while the page is served from your machine or your
+network, and the deployed project's otherwise.
+
+```js
+// web/project.js
+// The project URL, which the game's room URLs go under: irt dev's while the page is served from
+// this machine or the local network, the deployed project's otherwise.
+const local = /^(localhost$|127\.|\[::1\]$|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname);
+// irt dev serves the page and rooms on the same origin, including a custom --port.
+// With a separate frontend dev server, set the local URL to irt dev's origin instead.
+export const PROJECT = local ? `${location.origin}/dots/` : "https://rooms.irt.io/dots/";
+```
+
+Change the slug here and in `irt.config.ts` together.
+
+**Local rooms persist.** [`irt dev`](/docs/tools/cli) keeps room state in
+`.irt/data` across restarts. To try a fresh game in step 5, change
+`` `${PROJECT}main` `` to `` `${PROJECT}round-2` `` in the page and
+reload both tabs. Use the same new ID for both players.
+For automated tests, [generate one ID per run](/docs/guides/testing#two-client-smoke-test).
+
 
 ## 2. Declare the schema
 
@@ -85,8 +115,8 @@ TypeScript, gets its types from it.
 // @ts-check
 import { call, defineCalls, defineSchema, entity } from "@irtio/client";
 
-/** A player's dot, found by its owner's player ID, the kind's key. */
-export const Player = entity("player", { owner: "string", x: "f32", y: "f32" }, { key: "owner" });
+/** A player's dot, found by its player's ID, the kind's key. */
+export const Player = entity("player", { player: "string", x: "f32", y: "f32" }, { key: "player" });
 
 /** Shared state: every connection sees it. */
 export const Board = entity("board", { moves: "u32" });
@@ -101,6 +131,10 @@ export const schema = defineSchema({
   calls: defineCalls({ move: call({ x: "f32", y: "f32" }) }),
 });
 ```
+
+An entity's fields can't be named `id`, `kind` or `patch`, which every
+entity object has already: `entity()` throws on them when the module
+loads, and TypeScript flags them before then.
 
 `move` is a typed call: the client calls it as `room.calls.move({ x, y })`,
 and the room checks that `x` and `y` are finite numbers before its
@@ -122,7 +156,7 @@ export default defineRoom({
   onJoin(connection, { room }) {
     // After a room host restart, the player's dot from before is still here.
     if (room.entities.get(Player, connection.player)) return;
-    room.entities.create(Player, { owner: connection.player, x: Math.random() * SIZE, y: Math.random() * SIZE });
+    room.entities.create(Player, { player: connection.player, x: Math.random() * SIZE, y: Math.random() * SIZE });
   },
   calls: {
     move({ x, y }, { room, connection }) {
@@ -178,11 +212,12 @@ as players reconnect, which is why it looks for an existing dot. See
 // src/room.test.ts
 import { testRoom } from "@irtio/testing";
 import { expect, test } from "vitest";
+import config from "../irt.config.js";
 import { Player } from "../web/schema.js";
 import room from "./room.js";
 
 test("a move reaches every player and is counted", async () => {
-  const t = testRoom(room);
+  const t = testRoom(room, { config });
   const alice = await t.connect({ player: "alice" });
   const bob = await t.connect({ player: "bob" });
 
@@ -195,7 +230,7 @@ test("a move reaches every player and is counted", async () => {
 });
 
 test("the counts survive hibernation, and the dot doesn't", async () => {
-  const t = testRoom(room);
+  const t = testRoom(room, { config });
   const alice = await t.connect({ player: "alice" });
   await t.settle(alice.client.calls.move({ x: 1, y: 1 }));
   await alice.close();
@@ -208,22 +243,30 @@ test("the counts survive hibernation, and the dot doesn't", async () => {
 });
 
 test("a crash keeps the player's dot", async () => {
-  const t = testRoom(room);
+  const t = testRoom(room, { config });
   const alice = await t.connect({ player: "alice" });
   await t.settle(alice.client.calls.move({ x: 5, y: 5 }));
   await t.host.crash();
   await alice.reconnected();
-  expect(alice.view(Player)).toMatchObject([{ owner: "alice", x: 5, y: 5 }]);
+  expect(alice.view(Player)).toMatchObject([{ player: "alice", x: 5, y: 5 }]);
 });
 ```
 
 ```sh
-npx @irtio/cli test
+npm test
 ```
 
-Time in a test room moves only when the test moves it. `t.settle()`
-moves it until nothing is pending, here the call and the state update
-that follows it. See [`@irtio/testing`](/docs/tools/testing).
+`npm test` runs Vitest on the tests under `src`, as the scaffolded
+`package.json` and `vitest.config.ts` set it up.
+It doesn't type-check, so run `npm run typecheck` too; `irt build` and
+`irt deploy` type-check before they build.
+The test room doesn't read `irt.config.ts` itself, so each test passes
+its config, as the scaffolded test does. Its settings and room types
+then apply in the test as they do under `irt dev` and once deployed;
+without it, every setting has its default. Time in a test room moves
+only when the test moves it. `t.settle()` moves it until nothing is
+pending, here the call and the state update that follows it. See
+[`@irtio/testing`](/docs/tools/testing).
 
 ## 5. Write the page
 
@@ -243,19 +286,18 @@ that follows it. See [`@irtio/testing`](/docs/tools/testing).
     <canvas width="400" height="400" style="border: 1px solid"></canvas>
     <script type="module">
       import { connect } from "@irtio/client";
+      import { PROJECT } from "./project.js";
       import { Player, schema } from "./schema.js";
 
       const canvas = document.querySelector("canvas");
       const ctx = canvas.getContext("2d");
       const status = document.querySelector("#status");
 
-      const room = await connect("main", { schema });
+      const room = await connect(`${PROJECT}main`, { schema });
       status.textContent = `Connected as ${room.player}`;
       room.addEventListener("reconnecting", () => (status.textContent = "Reconnecting"));
       room.addEventListener("open", () => (status.textContent = `Connected as ${room.player}`));
       room.addEventListener("close", (e) => (status.textContent = e.error?.message ?? "Closed"));
-
-      const positions = room.interpolate(Player, ["x", "y"]);
 
       canvas.addEventListener("click", (ev) => {
         const scale = 100 / canvas.width;
@@ -266,10 +308,9 @@ that follows it. See [`@irtio/testing`](/docs/tools/testing).
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         const scale = canvas.width / 100;
         for (const p of room.entities.all(Player)) {
-          const { x, y } = positions.get(p);
-          ctx.fillStyle = p.owner === room.player ? "crimson" : "steelblue";
+          ctx.fillStyle = p.player === room.player ? "crimson" : "steelblue";
           ctx.beginPath();
-          ctx.arc(x * scale, y * scale, 6, 0, Math.PI * 2);
+          ctx.arc(p.x * scale, p.y * scale, 6, 0, Math.PI * 2);
           ctx.fill();
         }
         ctx.fillStyle = "black";
@@ -286,14 +327,26 @@ The import map gives the page the client from
 `https://irt.io/client/5.js`, the same code as `@irtio/client` on npm,
 so `web/schema.js` imports `"@irtio/client"` in the page and in the room
 alike, and nothing is built. A click calls `move`, which rejects while
-the connection is down; the next click tries again.
+the connection is down; the next click tries again. A dot jumps to where
+it's moved: smoothing it with
+[`room.interpolate()`](/docs/client/room-client/interpolate) needs ticks
+to smooth between, so it throws in this room, which has no `tickRate`.
 
-`"main"` is a room URL relative to the page's project URL, which the
-`irt-project` meta tag declares: under `irt dev` it's the local server,
-such as `http://127.0.0.1:7350/dots/`, and on the deployed site
-`https://rooms.irt.io/dots/`, so the same code connects to the local
-room or the live one. A page hosted elsewhere writes the tag itself; see
-[Hosting your page](/docs/hosting/pages).
+The script is inline, so the page is one file, and nothing typechecks
+it. Moved into a module of its own, such as `web/game.js`, and added to
+`tsconfig.json`'s `include`, it's checked as `web/schema.js` is, by
+`npm run typecheck` and by `irt deploy`. A
+package you add to the import map for it then needs its types installed
+as a devDependency, such as `npm install -D three @types/three`, or the
+check fails on the import. The page still loads the package through the
+import map: `node_modules` isn't deployed.
+
+`` `${PROJECT}main` `` is the room URL of the room `main`: under
+`irt dev` it's on the local server, such as
+`http://127.0.0.1:7350/dots/main`, and on the deployed site
+`https://rooms.irt.io/dots/main`, so the same code connects to the local
+room or the live one. The same `web/project.js` works for a page hosted
+elsewhere; see [Hosting your page](/docs/hosting/pages).
 
 `await connect(...)` resolves once the client holds the room's full
 state, so `room.state` and `room.private` are set from then on. The
@@ -320,24 +373,56 @@ site gets. Open it in two tabs and click: each tab is its own player. It
 restarts the room host when the room's files change, and serves a
 changed page at the next reload.
 
+Browsers slow a hidden tab's timers to about once a second and stop its
+animation frames, so in a game that moves on them only the front tab
+plays. To play two players by hand, open the two tabs in two windows
+side by side; for more, add bots, as in
+[Simulating players](/docs/tools/simulate).
+
 ## 7. Deploy
 
+Deploying needs an irt.io account and the project in it:
+
 ```sh
+npx @irtio/cli login
+npx @irtio/cli projects create dots
 npx @irtio/cli deploy
 ```
 
-This bundles the room into a build with the site's files, uploads it and makes it
+`irt login` prints a link to `https://app.irt.io/device` with a code
+filled in, which expires in 10 minutes, and waits. Open it in a browser
+signed in to your irt.io account and approve the code; the CLI then
+stores a token in `~/.config/irt/credentials.json`. If you don't have an
+account yet, sign up first, or run `irt login` again once you have one.
+A coding agent runs `irt login --no-wait` and, once you've approved the
+code, `irt login --finish`; see [`irt login`](/docs/tools/cli#irt-login-and-irt-logout).
+Then `irt projects create dots` creates
+the project in your account. If `dots` is taken, pick another and set
+it as `project` in `irt.config.ts` and in both URLs in `web/project.js`. An account on Hobby has at most
+2 projects, so to make a third, delete one with `irt projects delete`
+or move to a plan that allows more; see [Plans](/docs/hosting/plans).
+
+`irt deploy` bundles the room into a build with the site's files, uploads it and makes it
 live, then prints the site's address, `https://dots.irt-serve.com`, and
 the project URL its rooms are under, `https://rooms.irt.io/dots/`. The
 site can be hosted anywhere else as well; see [Hosting your
 page](/docs/hosting/pages). The first client
-to connect creates the room, as under `irt dev`, because
-`players.createRooms` is on in `irt.config.ts`. With it off, connecting
+to connect creates the room, as under `irt dev`, because the project
+setting `players.createRooms` is on by default. With it off, connecting
 to a room that was never created closes with 4002, and rooms are created
 with `irt rooms create <id>` or by your backend; see
 [Games without a backend](/docs/guides/no-backend). See
 [Builds and deploys](/docs/hosting/builds) for what a deploy does to clients
 and rooms.
+
+Every account can deploy. An account on Hobby with no credit, as a new
+one is,
+runs on [free usage](/docs/hosting/plans#free-usage): 1 room awake at a
+time, 4 connections in a room and 2 room-hours a day, and a connection
+past a limit closes with 4016. Credit, including a gift link's, lifts
+those limits at once: a `standard` room then takes 64 connections, and
+usage past 2 room-hours a day is paid from credit. `irt whoami` prints
+the account's balance.
 
 ## Common mistakes
 
@@ -354,11 +439,17 @@ and rooms.
   private state or `room.state`.
 - **Creating a second entity for a player in `onJoin()`.** After a room
   host crash the old one is still there; find it first.
+- **Reading `room.entities.all(kind)` as an array.** It returns an
+  iterator: its `length` is `undefined`, not a count, and nothing throws.
+  Spread it, `[...room.entities.all(Player)]`, to count or sort, or loop
+  with `for...of` as `web/index.html` does. `npm run typecheck` reports
+  the mistake; `npm test` doesn't.
 - **Writing a client entity.** Entities on the client are read-only; a
   write throws. Send a message, or use [prediction](/docs/client/guides/prediction)
   for the local player.
 - **Calling `send()` before `connect()` resolves.** It throws an
   `InvalidStateError`, as `WebSocket.send()` does while connecting. Await
   `connect()` first.
-- **Advancing nothing in a test.** State updates go out at the end of a
-  tick, so assert after `await t.host.tick()`.
+- **Advancing nothing in a test.** Test time moves only when the test
+  moves it, so assert after `await t.settle()`, as step 4 does.
+  `t.host.tick()` throws in this room, which has no `tickRate`.

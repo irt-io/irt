@@ -1,6 +1,6 @@
 ---
 title: "Prediction: render() method"
-description: The render() method of the Prediction interface returns the predicted entity's fields for drawing, with recent mispredictions smoothed away.
+description: The render() method of the Prediction interface returns a root's fields for drawing, with recent mispredictions smoothed away.
 section: Client API
 order: 1
 api: Client API
@@ -9,7 +9,7 @@ kind: method
 since: "5.0"
 ---
 
-The **`render()`** method of the [`Prediction`](/docs/client/prediction) interface returns fields of the predicted entity for drawing: the prediction a tick behind its newest step, between the steps either side, so the entity moves smoothly at any frame rate, plus a decaying share of recent mispredictions, so a correction eases in rather than jumps.
+The **`render()`** method of the [`Prediction`](/docs/client/prediction) interface returns fields of a [root](/docs/client/prediction/roots) for drawing, the primary root unless you name another: the prediction a tick behind its newest step, between the steps either side, so the entity moves smoothly at any frame rate, plus a decaying share of recent mispredictions, so a correction eases in rather than jumps.
 
 ## Syntax
 
@@ -24,20 +24,24 @@ render(fields, options)
 : An array of the names of the kind's numeric, `angle` and `quat` fields. Any other field is a type error.
 
 `options` Optional
-: An object with this property:
+: An object with any of these properties:
 
   `snapDistance`
   : A number. A misprediction of the listed numeric fields longer than this, measured as a Euclidean distance over them, is dropped instead of smoothed, as after a teleport, and so is the listed `quat` fields' with it.
+
+  `root`
+  : A root to draw, by entity or ID, such as a tank's turret. Defaults to the primary root, which [`entity`](/docs/client/prediction/entity) gives. Each root's mispredictions are smoothed on their own.
 
 ### Return value
 
 An object with each listed field: a number for a numeric or `angle` field, and a `Quat` for a `quat` field.
 
-Before the first input, it's the room's state of the entity. While `find` finds nothing, each listed field is `NaN`, `quat` fields included.
+Before the first input, it's the room's state of the root. While `find` doesn't find it, or for an ID that isn't a root, each listed field is `NaN`, `quat` fields included.
 
 ### Exceptions
 
-None.
+`TypeError`
+: Thrown if `root` names a root other than the primary one whose kind has no field of that name, since `fields` is typed by the primary root's kind.
 
 ## Description
 
@@ -69,7 +73,7 @@ const stepper = defineStepper<{ steer: number }>({
   },
 });
 
-const room = await connect("circuit", { schema });
+const room = await connect("https://rooms.irt.io/my-game/circuit", { schema });
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Kart)].find((k) => k.owner === r.player),
   sample: () => ({ steer: 0 }),
@@ -78,6 +82,41 @@ const me = room.predict(stepper, {
 function frame() {
   const kart = me.render(["x", "y", "heading"], { snapDistance: 30 });
   console.log(kart.x, kart.y, kart.heading);
+  requestAnimationFrame(frame);
+}
+frame();
+```
+
+### Drawing a tank's hull and turret
+
+A tank's hull and turret are both roots, since the player's input drives both. Each frame draws the hull, then the turret with `root`.
+
+```ts
+// tank-draw.ts
+import { connect, defineSchema, defineStepper, entity } from "@irtio/client";
+
+const Hull = entity("hull", { owner: "string", x: "f32", y: "f32", heading: "angle" });
+const Turret = entity("turret", { owner: "string", aim: "angle" });
+const schema = defineSchema({ entities: [Hull, Turret] });
+const stepper = defineStepper<{ throttle: number; traverse: number }>({
+  step(world, inputs, dt) {
+    for (const h of world.all(Hull)) h.x += (inputs.get(h.owner)?.throttle ?? 0) * 6 * dt;
+    for (const t of world.all(Turret)) t.aim += (inputs.get(t.owner)?.traverse ?? 0) * 2 * dt;
+  },
+});
+
+const room = await connect("https://rooms.irt.io/my-game/tank-range", { schema });
+const turret = () => [...room.entities.all(Turret)].find((t) => t.owner === room.player);
+const tank = room.predict(stepper, {
+  find: (r) => [[...r.entities.all(Hull)].find((h) => h.owner === r.player), turret()],
+  sample: () => ({ throttle: 1, traverse: 0 }),
+});
+
+function frame() {
+  const hull = tank.render(["x", "y", "heading"]);
+  const gun = turret();
+  const { aim } = gun ? tank.render(["aim"], { root: gun }) : { aim: 0 };
+  console.log(`hull at ${hull.x}, ${hull.y}, turret aimed ${hull.heading + aim}`);
   requestAnimationFrame(frame);
 }
 frame();

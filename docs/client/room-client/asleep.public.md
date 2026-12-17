@@ -19,7 +19,7 @@ A boolean. It's `true` from the [`sleep` event](/docs/client/room-client/sleep-e
 
 A room sleeps when its code calls [`room.hibernate({ keepConnections: true })`](/docs/room/room/hibernate). While it sleeps, the connection stays open and [`readyState`](/docs/client/room-client/readystate) stays `"open"`. Messages, calls and owner writes the client sends meanwhile wake the room and reach it after; unreliable messages and inputs are dropped. The client pings every 15 seconds instead of every 2.
 
-When the room wakes, `asleep` is `false` again and the [`wake` event](/docs/client/room-client/wake-event) fires, once the client holds the room's full state.
+When the room wakes, `asleep` is `false` again and the [`wake` event](/docs/client/room-client/wake-event) fires, once the client holds the room's full state. Until then it stays `true`, so a page that reads it each frame doesn't draw the state from before the sleep as live.
 
 ## Examples
 
@@ -31,7 +31,7 @@ A turn-based board game's room sleeps between moves. The client shows that the r
 // board.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 const show = () => console.log(room.asleep ? "Waiting for the next move" : "Your move");
 room.addEventListener("sleep", show);
 room.addEventListener("wake", show);

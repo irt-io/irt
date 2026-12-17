@@ -31,10 +31,13 @@ create(kind, values, options)
 : An object with any of these properties:
 
   `id`
-  : The entity's ID, an integer from 2 to `MAX_ENTITY_ID` (2^32 − 1) that no live entity has. Without it, the entity gets the next automatic ID.
+  : The entity's ID, an integer from 2 to `MAX_ENTITY_ID` (`0xFFEF_FFFF`) that no live entity has. Without it, the entity gets the next automatic ID. Not allowed in a stepper's step.
 
   `owner`
   : The player ID of the player who owns the entity from the start, a non-empty string of at most `MAX_PLAYER_ID` (256) characters. Without it, the room owns it.
+
+  `by`
+  : In a stepper's step, the player whose input made the entity, which must be in the step's `inputs`; required there, and not allowed anywhere else. That player's client predicts the entity; see [Predicted spawns](/docs/client/guides/prediction#predicted-spawns).
 
 ### Return value
 
@@ -43,17 +46,19 @@ The new [`RoomEntity`](/docs/room/room-entity).
 ### Exceptions
 
 `Error`
-: Thrown if `kind` isn't in the room's schema, or is its shared or private state kind; if `id` is taken by a live entity; if the kind is hidden and `owner` is given; or, for a kind with a key, if the key is missing, `""` or taken by a live entity of the kind. The message names the entity that has the ID or key.
+: Thrown if `kind` isn't in the room's schema, or is its shared or private state kind; if `id` is taken by a live entity; if the kind is hidden and `owner` is given; or, for a kind with a key, if the key is missing, `""` or taken by a live entity of the kind. The message names the entity that has the ID or key. In a step, also thrown if `by` is missing or has no input this tick, if `id` is given, if the kind is hidden, or if `by`'s input already made 64 entities in the step; outside a step, if `by` is given.
 
 `TypeError`
-: Thrown if `values` names a field the kind doesn't have, if a value has the wrong type or if `owner` isn't a valid player ID.
+: Thrown if `values` names a field the kind doesn't have, or if `owner` isn't a valid player ID.
 
 `RangeError`
-: Thrown if `id` is out of range or not an integer, if a number is out of its field's range or a value is over its size limit, or if the entity would be over 61,376 bytes encoded.
+: Thrown if `id` is out of range or not an integer, if the entity would be over 61,376 bytes encoded, or, without `id`, if the room has used every automatic ID up to `MAX_ENTITY_ID`.
 
 ## Description
 
-Automatic IDs start at 2, since 0 and 1 are the shared and private state, and each is above every ID the room has used, so an automatic ID is never reused. An explicit `id` lets the room and its clients compute an entity's ID, such as a chunk's from its coordinates. An automatic ID created earlier can take an ID you meant to compute, so create entities with computed IDs first, in [`onCreate()`](/docs/room/room-definition/oncreate). A deleted entity's ID can be given to a new one with `id`, even in the same tick.
+A value its field can't hold, such as `NaN` for an `f32` or `1.5` for a `u8`, is refused and logged, and that field starts at its default; see [field values](/docs/room/room-entity#field-values).
+
+Automatic IDs start at 2, since 0 and 1 are the shared and private state, and each is above every ID the room has used, so an automatic ID is never reused. The IDs above `MAX_ENTITY_ID` are kept for clients' predicted spawns. An explicit `id` lets the room and its clients compute an entity's ID, such as a chunk's from its coordinates. An automatic ID created earlier can take an ID you meant to compute, so create entities with computed IDs first, in [`onCreate()`](/docs/room/room-definition/oncreate). A deleted entity's ID can be given to a new one with `id`, even in the same tick.
 
 An entity created and deleted before the next state update sends nothing to clients.
 

@@ -1,8 +1,7 @@
 import { createTestHost, testRoom } from "@irtio/testing";
 import { describe, expect, it, vi } from "vitest";
 import { type Bot, MAX_BOT_DATA, MAX_BOTS } from "./bots.js";
-import { PROTOCOL_VERSION } from "@irtio/protocol";
-import { defineRoom, defineSchema, defineStepper, entity, isBot, MAX_PRESENCE, PRESENCE_GRACE, type HookContext, type Room } from "./index.js";
+import { defineRoom, defineSchema, defineStepper, entity, isBot, PRESENCE_GRACE, type HookContext, type Room } from "./index.js";
 
 const Car = entity("car", { owner: "string", x: "f32" });
 const schema = defineSchema({ entities: [Car] });
@@ -102,30 +101,6 @@ describe("bots", () => {
     expect(players(alice)).toEqual(["alice", "bob"]);
     expect(bob.view(Car).map((c) => c.owner).sort()).toEqual(["alice", "bob"]);
   });
-
-  it("give their seat to a person who finds presence at its cap", async () => {
-    const log: string[] = [];
-    const def = defineRoom({ tickRate: 20,
-      bots: { idle: {} },
-      onCreate: ({ room }) => void room.bots.add("idle"),
-      onPlayerLeave: (player) => void log.push(`leave ${player}`),
-    });
-    const room = testRoom(def, { settings: { rooms: { size: "extra-large" } } });
-    await room.connect({ player: "alice" });
-    // Opened on the room itself, since a thousand test clients take most of a minute to connect.
-    const runtime = room.host.runtime("room")!;
-    for (let i = 2; i < MAX_PRESENCE; i++) runtime.open(1_000_000 + i, `p${i}`, null, { protocol: PROTOCOL_VERSION, resume: 0 });
-    expect(room.live.presence.size).toBe(MAX_PRESENCE);
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    const last = await room.connect({ player: "last" });
-    await room.host.tick();
-    const logged = errors.mock.calls.map((c) => String(c[0]));
-    errors.mockRestore();
-    expect(log).toContain("leave bot:1");
-    expect(room.live.bots.size).toBe(0);
-    expect(last.client.presence.get("last")?.connected).toBe(true);
-    expect(logged).toEqual([]);
-  }, 20_000);
 
   it("come back after a wake with their data, and get no onPlayerLeave at hibernate", async () => {
     const log: string[] = [];

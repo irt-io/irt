@@ -3,11 +3,12 @@ import { defineRoom, defineSchema, defineStepper, entity, type Room, type Steppe
 import { describe, expect, it } from "vitest";
 import { DeterminismError, testRoom } from "./index.js";
 
-const Runner = entity("runner", { owner: "string", x: "f32", y: "f32", vx: "f32", boost: "f32" }, { key: "owner", ownerOnly: ["boost"] });
+const Runner = entity("runner", { owner: "string", x: "f32", y: "f32", vx: "f32", boost: "f32" }, { key: "owner", restricted: ["boost"] });
 const Wall = entity("wall", { x: "f32" });
 const Coin = entity("coin", { x: "f32" });
+const Pet = entity("pet", { owner: "string", x: "f32" }, { key: "owner" });
 const Input = entity("input", { dx: "f32", jump: "bool" });
-const schema = defineSchema({ entities: [Runner, Wall, Coin], input: Input });
+const schema = defineSchema({ entities: [Runner, Wall, Coin, Pet], input: Input });
 type Move = { dx: number; jump: boolean };
 
 /** Moves each runner by its input, stopping short of any wall in the way. */
@@ -157,7 +158,7 @@ describe("checkDeterminism", () => {
   });
 
   it("finds a step that reads a field the client holds as its default", async () => {
-    // Each runner is slowed by the other's boost, an owner-only field.
+    // Each runner is slowed by the other's boost, a restricted field.
     const t = testRoom(
       room((w, i, dt) =>
         walk(w, i, dt, (r, world) => {
@@ -171,7 +172,7 @@ describe("checkDeterminism", () => {
     await t.host.tick();
     const e = await failure(t.checkDeterminism({ clients: [ada], find, input, ticks: 5 }));
     expect(e.differences.map((d) => d.field)).toEqual(["x"]);
-    expect(e.causes[0]).toMatch(/read runner \d+'s boost, which the client holds as 0 and the room as 0\.5: an owner-only or restricted field/);
+    expect(e.causes[0]).toMatch(/read runner \d+'s boost, which the client holds as 0 and the room as 0\.5: a restricted field/);
   });
 
   it("finds a step that reads entities outside the client's interest", async () => {
@@ -188,6 +189,31 @@ describe("checkDeterminism", () => {
     // Ada reaches the wall at 30 only in the room.
     expect(e.differences.map((d) => d.field)).toEqual(["x"]);
     expect(e.causes[0]).toMatch(/iterated wall, and the room's world has wall \d+ that the client doesn't hold: outside its interest/);
+  });
+
+  it("passes a step that edits another entity and reads it again by ID, as a prediction runs it", async () => {
+    const def = room(
+      (w, i, dt) =>
+        walk(w, i, dt, (r, world) => {
+          (world.get(2) as unknown as { x: number }).x = 5;
+          if ((world.get(2) as unknown as { x: number }).x === 5) r.y += 0.25;
+        }),
+      {
+        onCreate({ room: r }: { room: Room<any, any> }) {
+          r.entities.create(Coin, { x: 1 }, { id: 2 });
+        },
+      },
+    );
+    const t = testRoom(def);
+    const ada = await t.connect({ player: "ada" });
+    await t.checkDeterminism({ clients: [ada], find, input, ticks: 50 });
+
+    const u = testRoom(def);
+    const predicting = await u.connect({ player: "ada" });
+    let tick = 0;
+    const me = predicting.predict(def.stepper!, { find: (r) => r.entities.get(Runner, r.player), sample: () => input(++tick, "ada") as Move });
+    await u.host.tick(200);
+    expect(me.mispredictions).toBe(0);
   });
 
   it("finds a step that looks up an entity the client doesn't hold", async () => {
@@ -256,6 +282,94 @@ describe("checkDeterminism", () => {
     expect(released).toHaveLength(2);
   });
 
+  describe("with several roots", () => {
+    /** Walks the runners, and moves each player's pet by the same input, with `jitter` added. */
+    const herd = (jitter: () => number) =>
+      room(
+        (w, i, dt) => {
+          walk(w, i, dt);
+          for (const p of w.all(Pet)) {
+            if (w.roots && !w.roots.includes(p.id)) continue;
+            p.x += (i.get(p.owner)?.dx ?? 0) * 2 * dt + jitter();
+          }
+        },
+        {
+          onJoin(conn, { room: r }: { room: Room<any, any> }) {
+            r.entities.create(Runner, { owner: conn.player }, { owner: conn.player });
+            r.entities.create(Pet, { owner: conn.player, x: 5 }, { owner: conn.player });
+          },
+        },
+      );
+    const both = (c: RoomClient<any, any, any>) => [c.entities.get(Runner, c.player)!, c.entities.get(Pet, c.player)!];
+
+    it("passes a step that drives every root as the room does", async () => {
+      const t = testRoom(herd(() => 0));
+      const ada = await t.connect({ player: "ada" });
+      const bo = await t.connect({ player: "bo" });
+      await t.checkDeterminism({ clients: [ada, bo], find: both, input, ticks: 40 });
+      expect(t.live.entities.get(Pet, "ada")!.x).toBeGreaterThan(5);
+    });
+
+    it("names a root other than the first when it differs", async () => {
+      const t = testRoom(herd(() => Math.random()));
+      const ada = await t.connect({ player: "ada" });
+      const e = await failure(t.checkDeterminism({ clients: [ada], find: both, input, ticks: 5 }));
+      expect(e.kind).toBe("pet");
+      expect(e.differences.map((d) => d.field)).toEqual(["x"]);
+    });
+  });
+
+  describe("with attached entities", () => {
+    /** A coin that follows ada's runner, `wobble` off it, and the stepper that says it's attached when `says`. */
+    const carried = (wobble: () => number, says: boolean, onlyRoom = false) =>
+      room(
+        (w, i, dt) => {
+          walk(w, i, dt);
+          if (onlyRoom && w.roots) return;
+          const ada = [...w.all(Runner)].find((r) => r.owner === "ada");
+          for (const c of w.all(Coin)) if (ada) c.x = ada.x + 1 + wobble();
+        },
+        {
+          onCreate({ room: r }: { room: Room<any, any> }) {
+            r.entities.create(Coin, { x: 1 });
+          },
+        },
+        says ? { attached: (w) => [...w.all(Coin)].map((c) => c.id) } : {},
+      );
+
+    it("passes a body that follows its root exactly", async () => {
+      const t = testRoom(carried(() => 0, true));
+      const ada = await t.connect({ player: "ada" });
+      await t.checkDeterminism({ clients: [ada], find, input, ticks: 40 });
+    });
+
+    it("compares the entities the stepper says are attached, and only those, with the room's", async () => {
+      const off = testRoom(carried(() => Math.random(), false));
+      await off.checkDeterminism({ clients: [await off.connect({ player: "ada" })], find, input, ticks: 5 });
+
+      const t = testRoom(carried(() => Math.random(), true));
+      const ada = await t.connect({ player: "ada" });
+      const e = await failure(t.checkDeterminism({ clients: [ada], find, input, ticks: 5 }));
+      expect(e.kind).toBe("coin");
+      expect(e.differences.map((d) => d.field)).toEqual(["x"]);
+      expect(e.causes.some((c) => /Math\.random/.test(c))).toBe(true);
+    });
+
+    it("fails when the room moves an attached entity the client's step leaves", async () => {
+      const t = testRoom(carried(() => 0, true, true));
+      const ada = await t.connect({ player: "ada" });
+      const e = await failure(t.checkDeterminism({ clients: [ada], find, input, ticks: 5 }));
+      expect(e.kind).toBe("coin");
+      expect(e.differences).toEqual([{ field: "x", room: expect.any(Number), client: 1 }]);
+    });
+  });
+
+  it("takes roots the client doesn't hold yet as absent, as a prediction does", async () => {
+    const t = testRoom(room((w, i, dt) => walk(w, i, dt)));
+    const ada = await t.connect({ player: "ada" });
+    await t.checkDeterminism({ clients: [ada], find: (c) => [find(c), c.entities.get(Runner, "nobody"), find(c)], input, ticks: 10 });
+  });
+
   it("needs a room with a stepper", async () => {
     const t = testRoom(defineRoom({ schema, tickRate: 20 }));
     const ada = await t.connect({ player: "ada" });
@@ -289,6 +403,20 @@ describe("input sequence numbers", () => {
     first.stop();
     ada.predict(walker.stepper as Stepper<Move>, { find, sample: () => ran });
     await t.host.tick(10);
+  });
+
+  it("reach the room from a check on clients still predicting, which stops their predictions first", async () => {
+    const t = testRoom(walker);
+    const ada = await t.connect({ player: "ada" });
+    const bo = await t.connect({ player: "bo" });
+    // The predictions send inputs ahead of the room, which the check's, walking the other way, mustn't meet.
+    const predictions = [ada, bo].map((c) => c.predict(walker.stepper as Stepper<Move>, { find, sample: () => ({ dx: -1, jump: false }) }));
+    await t.host.tick(10);
+    await t.checkDeterminism({ clients: [ada, bo], find, input: () => ran, ticks: 5 });
+    expect(predictions.map((p) => p.running)).toEqual([false, false]);
+    const before = x(t);
+    await t.checkDeterminism({ clients: [ada, bo], find, input: () => ran, ticks: 5 });
+    expect(x(t)).toBeCloseTo(before + 5 * 4 * (1 / 20), 4);
   });
 
   it("reach the room from checks run one after another and after a prediction", async () => {

@@ -95,6 +95,39 @@ describe("assertions", () => {
     );
   });
 
+  it("expectNoVisibilityLeaks and expectConverged work out keys from a keysOf by kind", async () => {
+    const Spy = entity("spy", { owner: "string", target: "string" }, { restricted: ["target"] });
+    const side = new Map([["alice", "red"], ["bob", "blue"]]);
+    const t = testRoom(
+      defineRoom({
+        tickRate: 20,
+        schema: defineSchema({ entities: [Runner, Spy] }),
+        interest: { keysOf: { runner: (r) => [side.get(r.owner)!], spy: () => ["all"] }, subscriptionsOf: (c) => [side.get(c.player)!, "all"] },
+        audiences: { keysOf: { spy: (s) => [side.get(s.owner)!] }, subscriptionsOf: (c) => [side.get(c.player)!] },
+        onJoin(conn, { room }) {
+          room.entities.create(Runner, { owner: conn.player });
+          room.entities.create(Spy, { owner: conn.player, target: `${conn.player}'s target` });
+        },
+      }),
+    );
+    const alice = await t.connect({ player: "alice" });
+    await t.connect({ player: "bob" });
+    await t.host.tick();
+    t.expectNoVisibilityLeaks();
+    t.expectConverged();
+    expect(alice.view(Runner).map((r) => r.owner)).toEqual(["alice"]);
+
+    // The room's indexes keep bob's entities on blue, since they don't change, but the checks
+    // call keysOf afresh: alice should now hold his spy's target and his runner.
+    side.set("bob", "red");
+    await t.host.tick();
+    expect(() => t.expectConverged()).toThrow(/client "alice" \(connection 1\) in room test\/room.*: 2 entities differ[^]*spy \d+: the room has .*"bob's target".*"target":""/);
+    // And once alice is on blue, she sees bob's runner, which is red now.
+    side.set("alice", "blue");
+    await t.host.tick();
+    expect(() => t.expectNoVisibilityLeaks()).toThrow(/client "alice" \(connection 1\) in room test\/room sees runner/);
+  });
+
   it("expectUnderBandwidth leaves out the full update a join sends and catches a heavy tick", async () => {
     const t = testRoom(board);
     const alice = await t.connect({ player: "alice" });

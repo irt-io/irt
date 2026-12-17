@@ -22,7 +22,7 @@ Game code never constructs a `PresenceList`. The client makes one when it's cons
 : The number of entries. Read only.
 
 [`PresenceList.leader`](/docs/client/presence-list/leader)
-: The player who leads a native room, or `undefined` when none does or the client isn't connected. Read only. See the [`leader` event](/docs/client/presence-list/leader-event).
+: The player who leads a lobby or party, or `undefined` when none does or the client isn't connected. Read only. See the [`leader` event](/docs/client/presence-list/leader-event).
 
 ## Instance methods
 
@@ -46,7 +46,7 @@ Listen to these events with `addEventListener()`.
 : A player left the room.
 
 [`leader` event](/docs/client/presence-list/leader-event)
-: A native room's leader changed.
+: A lobby's or party's leader changed.
 
 ## Description
 
@@ -66,7 +66,7 @@ The client draws the list once it's connected, then redraws it whenever someone 
 // players.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 function draw(): void {
   const names = [...room.presence].map((entry) => `${entry.name || entry.player}${entry.connected ? "" : " (away)"}`);

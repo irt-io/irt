@@ -18,13 +18,17 @@ export interface RecordOptions {
 export interface ClipOptions {
   /** How many of the last seconds of the recording to keep, 1 to MAX_CLIP_SECONDS. */
   seconds: number;
-  /** The clip's ID, as for a replay's; a random one by default. */
+  /**
+   * The clip's ID, as for a replay's; a random one by default. A shared clip's ID is this
+   * followed by `-` and a random suffix, so it can't be guessed: this is at most
+   * MAX_SHARED_CLIP_LABEL characters, and `clip` returns the whole ID.
+   */
   id?: string;
   /**
    * Lets the project's players download the clip from the router with `loadClip`, with a guest
-   * or player token, until it's deleted. Off by default: only the project's API key and dashboard
-   * download it. A clip of a recording with `private` can't be shared, and a shared clip over
-   * MAX_SHARED_CLIP_BYTES is kept but not shared.
+   * or player token, until it expires a day after it's made. Off by default: only the project's
+   * API key and dashboard download it. A clip of a recording with `private` can't be shared, and
+   * a shared clip over MAX_SHARED_CLIP_BYTES is kept but not shared.
    */
   share?: boolean;
 }
@@ -38,6 +42,8 @@ export const MAX_REPLAY_CHUNK = 4 * 1024 * 1024;
 /** The least time between the starts of two recordings in a room. */
 export const RECORD_INTERVAL = 10_000;
 export const MAX_CLIP_SECONDS = 60;
+/** The longest `id` a shared clip takes, leaving room for `-` and randomReplayId's 12 characters. */
+export const MAX_SHARED_CLIP_LABEL = 51;
 /** The least time between two clips of a room. */
 export const CLIP_INTERVAL = 10_000;
 export const MAX_CLIPS_PER_REPLAY = 20;

@@ -2,7 +2,7 @@ import { TestClock, testRoom } from "@irtio/testing";
 import { decodePart, decodeServer, encodeChanges, encodeClient, type ClientMessage, PART_RESUME, PROTOCOL_VERSION } from "@irtio/protocol";
 import { describe, expect, it } from "vitest";
 import type { HostFrame } from "./frames.js";
-import { RoomHost } from "./host.js";
+import { type Clock, FLUSH_WINDOW, RoomHost } from "./host.js";
 import { CallRejected, defineCalls, defineRoom, defineSchema, entity } from "./index.js";
 
 const Piece = entity("piece", { owner: "string", x: "i32" }, { writable: ["x"] });
@@ -43,6 +43,72 @@ const board = defineRoom({
 const pieceOf = (c: { view(k: typeof Piece): Record<string, unknown>[] }, player: string) => c.view(Piece).find((p) => p.owner === player)! as { x: number };
 
 describe("a room without ticks", () => {
+  it("flushes a change after a quiet spell as its code yields, and a stream of changes once a window", async () => {
+    let t = 1000;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    let id = 0;
+    const clock: Clock = {
+      now: () => t,
+      wall: () => t,
+      setTimeout: (fn, ms) => (timers.set(++id, { at: t + Math.max(0, ms), fn }), id),
+      clearTimeout: (h) => void timers.delete(h as number),
+      moves: true,
+    };
+    const advance = async (ms: number) => {
+      const until = t + ms;
+      for (;;) {
+        const next = [...timers.entries()].filter(([, x]) => x.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        timers.delete(next[0]);
+        t = Math.max(t, next[1].at);
+        next[1].fn();
+        await new Promise((r) => setImmediate(r));
+      }
+      t = until;
+      await new Promise((r) => setImmediate(r));
+    };
+    const frames: { at: number; f: HostFrame }[] = [];
+    const host = new RoomHost({ default: board }, (f) => frames.push({ at: t, f }), clock);
+    const room = { project: "p", id: "r", generation: 1 };
+    host.handle({ type: "start-room", room, base: new Uint8Array(), log: [], joinCode: null, maxSpeakers: null });
+    await new Promise((r) => setImmediate(r));
+    host.handle({ type: "open", room, connection: 1, player: "alice", meta: "", schemaHash: schema.hash, client: { protocol: PROTOCOL_VERSION, resume: 0 } });
+    await advance(100);
+    const add = () =>
+      host.handle({ type: "data", room, connection: 1, flags: 0, payload: encodeClient({ type: "message", flags: 1, payload: new TextEncoder().encode('{"add":1}') }) });
+    const appends = () => frames.filter(({ f }) => f.type === "store-append");
+
+    const quiet = appends().length;
+    add();
+    await Promise.resolve();
+    expect(appends().length, "flushed as the handler's task ended").toBe(quiet + 1);
+
+    for (let i = 0; i < 40; i++) {
+      add();
+      await Promise.resolve();
+      await advance(5);
+    }
+    await advance(FLUSH_WINDOW);
+    const stream = appends().slice(quiet + 1);
+    expect(stream.length).toBe(Math.ceil((40 * 5) / FLUSH_WINDOW));
+    for (let i = 1; i < stream.length; i++) expect(stream[i]!.at - stream[i - 1]!.at).toBeGreaterThanOrEqual(FLUSH_WINDOW);
+    expect(host.room("p", "r")!.state.moves).toBe(41);
+
+    // A sleep that comes while a flush is held for the window sends it, and the reply it holds.
+    const call = encodeClient({ type: "call", id: 1, name: "move", flags: 1, view: 0, payload: new TextEncoder().encode('{"to":3}') });
+    add();
+    await Promise.resolve();
+    host.handle({ type: "data", room, connection: 1, flags: 0, payload: call });
+    await Promise.resolve();
+    const before = appends().length;
+    host.handle({ type: "hibernate-room", room, sleep: true });
+    await advance(100);
+    expect(appends().length).toBe(before + 1);
+    expect(frames.map(({ f }) => f.type)).toContain("room-hibernated");
+    expect(frames.map(({ f }) => f.type)).not.toContain("room-stopped");
+    host.close();
+  });
+
   it("has no ticks: tickRate is 0 and t.tick() throws, while settle() still moves the clock", async () => {
     const room = testRoom(board);
     const alice = await room.connect({ player: "alice" });

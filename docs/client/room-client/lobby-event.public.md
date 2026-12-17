@@ -69,7 +69,7 @@ room.addEventListener("lobby", ({ detail: lobby }) => {
 });
 ```
 
-`serverTime()` is `undefined` before the client's first ping is answered, so the example falls back to the local clock.
+`serverTime()` is defined once `connect()` resolves, but its type allows `undefined`, which the example reads as the local clock.
 
 ## See also
 

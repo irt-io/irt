@@ -10,7 +10,7 @@ These are the tools for building, testing and running a project: the `irt` CLI t
 ## Pages
 
 [Deploying with the CLI](/docs/tools/cli)
-: Take a project from login to live with `irt login`, `init`, `dev`, `test`, `build`, `deploy` and `logs`.
+: Take a project from login to live with `irt login`, `init`, `dev`, `build`, `deploy` and `logs`.
 
 [Dev tools](/docs/tools/dev-tools)
 : The `irt dev` inspector, the per-room tick profiler, and simulated latency, jitter and loss.

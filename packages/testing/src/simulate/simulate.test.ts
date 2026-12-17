@@ -1,7 +1,9 @@
+import type { Prediction } from "@irtio/client";
+import type { World } from "@irtio/protocol";
 import { call, CallRejected, combine, defineCalls, defineRoom, defineSchema, defineStepper, entity, grid, type Interest, type Room, type RoomDefinition } from "@irtio/room";
 import { UNTICKED_REPLAY_RATE } from "@irtio/room/host";
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { type Behaviour, type Bot, chat, defineSimulation, idle, simulate, type Simulation, walk } from "./index.js";
+import { type Behaviour, type Bot, chat, defineSimulation, idle, simulate, type Simulation, summarize, walk } from "./index.js";
 import { UNTICKED_RATE } from "./script.js";
 
 const Runner = entity("runner", { owner: "string", x: "f32", y: "f32" });
@@ -90,12 +92,12 @@ const leaky = defineRoom({ tickRate: 20,
 });
 
 const Secret = entity("secret", { word: "string" }, { hidden: true });
-const Hand = entity("hand", { owner: "string", cards: "u32" }, { ownerOnly: ["cards"] });
+const Hand = entity("hand", { owner: "string", cards: "u32" }, { restricted: ["cards"] });
 const Stroke = entity("stroke", { pts: "bytes" });
 const Spark = entity("spark", { by: "string" });
 
 /**
- * A room that keeps a hidden secret and an owner-only field, grows a bytes field from messages
+ * A room that keeps a hidden secret and a restricted field, grows a bytes field from messages
  * between ticks, and creates and deletes an entity in each onJoin, so a crash churns it between two ticks.
  */
 const parlour = defineRoom({ tickRate: 20,
@@ -182,7 +184,45 @@ describe("simulate", () => {
     expect(result.passed).toBe(true);
   }, 30_000);
 
-  it("fails the script invariant, rather than throwing, when walk can't drive a stepper's input kind", async () => {
+  // After this crash the room's base falls due at 90443.333... ms, the last base's time plus the
+  // base interval, though the difference between the two rounds to just under the interval.
+  it("finishes a long run after a crash under a simulated network", async () => {
+    const Dot = entity("dot", { x: "f32" });
+    const dots = defineRoom({
+      schema: defineSchema({ entities: [Dot] }),
+      tickRate: 30,
+      onCreate({ room }) {
+        room.entities.create(Dot, { x: 0 });
+      },
+      onTick({ room }) {
+        for (const d of room.entities.all(Dot)) d.x = room.tick % 100;
+      },
+    });
+    const { result } = await traced(
+      defineSimulation(dots, {
+        players: 3,
+        ticks: 2700,
+        network: { rttMs: 120, jitterMs: 20, loss: 0.02 },
+        behaviour: [idle()],
+        async run(sim) {
+          await sim.wait(900);
+          await sim.crash();
+        },
+      }),
+    );
+    expect(result.invariants.filter((i) => i.status === "fail")).toEqual([]);
+    expect(result.invariants.find((i) => i.name === "convergence")).toMatchObject({ status: "pass", checks: 3 });
+  }, 20_000);
+
+  it("types a room with shared state beside behaviours typed for any room", () => {
+    const Match = entity("match", { phase: "u8", round: "u16" });
+    const match = defineRoom({ tickRate: 20, schema: defineSchema({ state: Match }), data: () => ({ rounds: 3 }) });
+    const sim = defineSimulation(match, { behaviour: [cursor], invariants: { rounds: ({ room }) => room.state.round <= room.data.rounds } });
+    expectTypeOf(sim.room).toEqualTypeOf<typeof match>();
+    expect(sim.room).toBe(match);
+  });
+
+  it("runs the bots idle with a hint when the default walk can't drive a stepper's input kind, and fails when walk is given", async () => {
     const Piece = entity("piece", { owner: "string", x: "i16", rot: "u8" });
     const turns = defineStepper<{ dx: number; rot: number; drop: number }>({
       parseInput: (raw) => raw as { dx: number; rot: number; drop: number },
@@ -200,7 +240,17 @@ describe("simulate", () => {
         room.entities.create(Piece, { owner: conn.player });
       },
     });
-    const { result } = await traced(defineSimulation(tetris, { players: 2, ticks: 40 }));
+    const { result: idled, lines } = await traced(defineSimulation(tetris, { players: 2, ticks: 40 }));
+    expect(idled.passed).toBe(true);
+    const hint =
+      "walk() predicts with { dx, dy } of -1, 0 or 1, which the input kind input can't hold (rot i8, drop u8), so the bots ran idle(); give them a behaviour that calls bot.predict with your input";
+    expect(idled.hints).toEqual([hint]);
+    expect(summarize(idled)).toContain(`  hint: ${hint}`);
+    expect(idled.invariants.find((i) => i.name === "prediction")!.detail).toBe("no bot predicted; give the bots a behaviour that calls bot.predict with your input");
+    expect(lines.find((l) => l.type === "start")).toMatchObject({ behaviours: ["idle"] });
+
+    const { result } = await traced(defineSimulation(tetris, { players: 2, ticks: 40, behaviour: walk() }));
+    expect(result.hints).toEqual([]);
     expect(result.invariants.find((i) => i.name === "script")).toMatchObject({
       status: "fail",
       failures: 2,
@@ -219,8 +269,8 @@ describe("simulate", () => {
     const { result: thrown } = await traced(defineSimulation(tetris, { players: 1, ticks: 40, behaviour: careless }));
     expect(thrown.passed).toBe(false);
     const first = thrown.invariants.find((i) => i.name === "script")!.first!;
-    expect(first.message).toMatch(/^tick \d+ threw outside the room: input input.rot must be an integer; the run stopped$/);
-    expect(first.stack).toMatch(/^TypeError: input input.rot must be an integer\n {4}at /);
+    expect(first.message).toMatch(/^tick \d+ threw outside the room: input kind input: the input sample\(\) returned has rot: 0\.5; rot must be an integer, not 0.5; the run stopped$/);
+    expect(first.stack).toMatch(/^TypeError: input kind input: the input sample\(\) returned has rot: 0\.5; rot must be an integer, not 0.5\n {4}at /);
   }, 30_000);
 
   it("fails the reconnects invariant when a reconnected client's view differs from every update the room sent", async () => {
@@ -267,10 +317,134 @@ describe("simulate", () => {
     const { result, lines } = await traced(defineSimulation(pushy, { players: 1, ticks: 100, maxMispredictions: 2 }));
     const prediction = result.invariants.find((i) => i.name === "prediction")!;
     expect(prediction.status, prediction.detail).toBe("fail");
-    expect(prediction.first!.message).toMatch(/^bot-1's prediction mispredicted 3 times, more than 2; the last at tick \d+ on entity \d+, in y by -5$/);
+    expect(prediction.first!.message).toMatch(
+      /^bot-1's prediction mispredicted 3 times within a minute, more than 2; the last at tick \d+ on entity \d+, in y by -5; give the stepper disturbed\(\) to leave out contacts with other players' entities$/,
+    );
     const traced3 = lines.filter((l) => l.type === "mispredict");
     expect(traced3.length).toBeGreaterThanOrEqual(3);
-    expect(traced3[0]).toEqual({ type: "mispredict", tick: expect.any(Number), player: "bot-1", entity: expect.any(Number), fields: ["y"], delta: { y: -5 } });
+    expect(traced3[0]).toEqual({ type: "mispredict", tick: expect.any(Number), player: "bot-1", entity: expect.any(Number), fields: ["y"], delta: { y: -5 }, contact: false });
+  }, 30_000);
+
+  it("leaves out of the prediction count a respawn the bot snaps, as drift does", async () => {
+    const Racer = entity("racer", { owner: "string", x: "f32", spawns: "u16" });
+    const race = defineStepper<{ dx: number }>({
+      step(world, inputs, dt) {
+        for (const r of world.all(Racer)) r.x += (inputs.get(r.owner)?.dx ?? 0) * 40 * dt;
+      },
+    });
+    const track = defineRoom({
+      tickRate: 20,
+      schema: defineSchema({ entities: [Racer] }),
+      stepper: race,
+      onJoin(conn, { room }) {
+        room.entities.create(Racer, { owner: conn.player }, { owner: conn.player });
+      },
+      onTick({ room }) {
+        if (room.tick % 25 !== 0) return;
+        for (const r of room.entities.all(Racer)) {
+          r.x = 0;
+          r.spawns += 1;
+        }
+      },
+    });
+    const racer = (snaps: boolean): Behaviour => ({
+      name: "racer",
+      start(bot) {
+        bot.data.seen = 0;
+        bot.data.prediction = bot.predict(bot.stepper!, { sample: () => ({ dx: 1 }) });
+      },
+      tick(bot) {
+        const p = bot.data.prediction as Prediction<{ dx: number }, typeof Racer>;
+        if (!snaps || !p.entity || p.entity.spawns === bot.data.seen) return;
+        bot.data.seen = p.entity.spawns;
+        p.snap();
+      },
+    });
+
+    const unsnapped = await traced(defineSimulation(track, { players: 2, ticks: 200, maxMispredictions: 0, behaviour: racer(false) }));
+    expect(unsnapped.result.invariants.find((i) => i.name === "prediction")!.status).toBe("fail");
+
+    const { result, lines } = await traced(defineSimulation(track, { players: 2, ticks: 200, maxMispredictions: 0, behaviour: racer(true) }));
+    const prediction = result.invariants.find((i) => i.name === "prediction")!;
+    expect(prediction.status, prediction.first?.message).toBe("pass");
+    expect(prediction.detail).toMatch(/^0 mispredictions, at most 0 within a minute for one bot \(allowed 0\), not counting \d+ the bots snapped$/);
+    const snapped = lines.filter((l) => l.type === "snap");
+    expect(snapped.length).toBeGreaterThanOrEqual(14);
+    expect(snapped[0]).toEqual({ type: "snap", tick: expect.any(Number), player: expect.any(String), entity: expect.any(Number), mispredictions: 1 });
+  }, 30_000);
+
+  it("holds mispredictions to a rate, so a long run may have more than one minute allows", async () => {
+    const nudged = (every: number) =>
+      defineRoom({
+        tickRate: 10,
+        schema,
+        stepper,
+        onJoin(conn, { room }) {
+          room.entities.create(Runner, { owner: conn.player, x: 100, y: 100 }, { owner: conn.player });
+        },
+        onTick({ room }) {
+          if (room.tick % every === 0) for (const r of room.entities.all(Runner)) r.y = Math.min(200, r.y + 5);
+        },
+      });
+    // Two nudges 65 s apart: never more than one within a minute.
+    const apart = await simulate(defineSimulation(nudged(650), { players: 1, ticks: 1400, maxMispredictions: 1 }));
+    const prediction = apart.invariants.find((i) => i.name === "prediction")!;
+    expect(prediction.status, prediction.first?.message).toBe("pass");
+    expect(prediction.detail).toBe("2 mispredictions, at most 1 within a minute for one bot (allowed 1)");
+
+    const close = await simulate(defineSimulation(nudged(250), { players: 1, ticks: 600, maxMispredictions: 1 }));
+    expect(close.invariants.find((i) => i.name === "prediction")!.first?.message).toMatch(/^bot-1's prediction mispredicted 2 times within a minute, more than 1;/);
+  }, 30_000);
+
+  it("leaves out of the prediction count mispredictions from contact with other players' entities", async () => {
+    const Car = entity("car", { owner: "string", x: "f32" });
+    const bump = (contacts: boolean) => {
+      return defineStepper<{ dx: number; dy: number }>({
+        step(world, inputs, dt) {
+          const cars = [...world.all(Car)].sort((a, b) => a.id - b.id);
+          for (const c of cars) c.x = Math.min(10, Math.max(0, c.x + (inputs.get(c.owner)?.dx ?? 0) * 20 * dt));
+          for (const a of cars) {
+            for (const b of cars) {
+              const gap = b.x - a.x;
+              if (a.id >= b.id || Math.abs(gap) >= 1) continue;
+              const mid = (a.x + b.x) / 2;
+              const side = gap >= 0 ? 1 : -1;
+              a.x = mid - side / 2;
+              b.x = mid + side / 2;
+            }
+          }
+        },
+        // The cars of other players, which this client steps without their input.
+        ...(contacts && {
+          disturbed: (world: World, members: ReadonlySet<number>) =>
+            [...members].filter((id) => {
+              const me = world.get(id) as unknown as { owner: string; x: number } | undefined;
+              return me !== undefined && [...world.all(Car)].some((c) => c.owner !== me.owner && Math.abs(c.x - me.x) < 1.5);
+            }),
+        }),
+      });
+    };
+    const track = (contacts: boolean) =>
+      defineRoom({
+        tickRate: 20,
+        schema: defineSchema({ entities: [Car] }),
+        stepper: bump(contacts),
+        onJoin(conn, { room }) {
+          room.entities.create(Car, { owner: conn.player, x: room.connections.size * 1.2 }, { owner: conn.player });
+        },
+      });
+
+    const blind = await simulate(defineSimulation(track(false), { players: 4, ticks: 400, maxMispredictions: 0 }));
+    expect(blind.invariants.find((i) => i.name === "prediction")!.status).toBe("fail");
+
+    const { result, lines } = await traced(defineSimulation(track(true), { players: 4, ticks: 400, maxMispredictions: 0 }));
+    const prediction = result.invariants.find((i) => i.name === "prediction")!;
+    expect(prediction.status, prediction.first?.message).toBe("pass");
+    expect(prediction.detail).toMatch(/^0 mispredictions, at most 0 within a minute for one bot \(allowed 0\), not counting \d+ from contact with other players' entities$/);
+    expect(lines.filter((l) => l.type === "mispredict").every((l) => l.contact === true)).toBe(true);
+    expect(result.hints).toEqual([
+      expect.stringMatching(/^\d+ of one bot's mispredictions within a minute were left out as contact, more than the 0 allowed; if the stepper's disturbed\(\) reports more than real contact, they hide real ones$/),
+    ]);
   }, 30_000);
 
   it("fails the visibility invariant when a client sees what its interest excludes", async () => {
@@ -285,6 +459,128 @@ describe("simulate", () => {
     expect(first.entities![0]).toMatchObject({ kind: "runner", room: { owner: expect.any(String) }, client: { owner: expect.any(String) } });
     expect(first.message).toMatch(/^bot-\d sees runner \d+, which its interest excludes at tick \d+$/);
     expect(lines.find((l) => l.type === "failure")).toEqual({ type: "failure", ...first });
+  }, 30_000);
+
+  it("counts a misprediction as contact only when the roots touched another player's entity within a quarter second of it", async () => {
+    const Kart = entity("kart", { owner: "string", x: "f32" });
+    // disturbed() reports the roots in the steps of ticks `from` to `from + 1`; the room nudges every kart at tick 100.
+    const nudged = (from: number) => {
+      let stepping = 0;
+      return defineRoom({
+        tickRate: 20,
+        schema: defineSchema({ entities: [Kart] }),
+        stepper: defineStepper<{ dx: number }>({
+          step(world, inputs, dt, tick) {
+            stepping = tick;
+            for (const k of world.all(Kart)) k.x += (inputs.get(k.owner)?.dx ?? 0) * dt;
+          },
+          disturbed: (_world, members) => (stepping >= from && stepping <= from + 1 ? [...members] : []),
+        }),
+        onJoin(conn, { room }) {
+          room.entities.create(Kart, { owner: conn.player }, { owner: conn.player });
+        },
+        onTick({ room }) {
+          if (room.tick === 100) for (const k of room.entities.all(Kart)) k.x += 5;
+        },
+      });
+    };
+    const still: Behaviour = { name: "still", start: (bot) => void bot.predict(bot.stepper!, { sample: () => ({ dx: 0 }) }) };
+    // A second of round trip, so the prediction steps ticks past 110 before the room's state of tick 100 reaches it.
+    const run = (from: number) => traced(defineSimulation(nudged(from), { players: 1, ticks: 200, maxMispredictions: 0, behaviour: still, network: { rttMs: 1000 } }));
+
+    const near = await run(102);
+    expect(near.lines.filter((l) => l.type === "mispredict").map((l) => l.contact)).toEqual([true]);
+    expect(near.result.invariants.find((i) => i.name === "prediction")!.status).toBe("pass");
+
+    const far = await run(110);
+    expect(far.lines.filter((l) => l.type === "mispredict").map((l) => l.contact)).toEqual([false]);
+    expect(far.result.invariants.find((i) => i.name === "prediction")!.status).toBe("fail");
+
+    const never = await run(1000);
+    expect(never.lines.filter((l) => l.type === "mispredict").map((l) => l.contact)).toEqual([false]);
+    expect(never.result.invariants.find((i) => i.name === "prediction")!.status).toBe("fail");
+  }, 30_000);
+
+  it("runs a class stepper's methods on the stepper itself, and hints when its disturbed() doesn't return an array", async () => {
+    const Kart = entity("kart", { owner: "string", x: "f32" });
+    class Track {
+      readonly #speed = 4;
+      readonly #answer: (ids: number[]) => unknown;
+      constructor(answer: (ids: number[]) => unknown) {
+        this.#answer = answer;
+      }
+      step(world: World, inputs: ReadonlyMap<string, { dx: number; dy: number }>, dt: number) {
+        for (const k of world.all(Kart)) k.x += (inputs.get(k.owner)?.dx ?? 0) * this.#speed * dt;
+      }
+      attached(): readonly number[] {
+        return [].slice(0, this.#speed);
+      }
+      disturbed(): readonly number[] {
+        return this.#answer([]) as readonly number[];
+      }
+    }
+    const track = (answer: (ids: number[]) => unknown) =>
+      defineRoom({
+        tickRate: 20,
+        schema: defineSchema({ entities: [Kart] }),
+        stepper: new Track(answer),
+        onJoin(conn, { room }) {
+          room.entities.create(Kart, { owner: conn.player }, { owner: conn.player });
+        },
+      });
+
+    const result = await simulate(defineSimulation(track((ids) => ids), { players: 2, ticks: 100 }));
+    expect(result.invariants.find((i) => i.name === "script")!.status, result.invariants.find((i) => i.name === "script")!.detail).toBe("pass");
+    expect(result.invariants.find((i) => i.name === "prediction")!.status).toBe("pass");
+    expect(result.hints).toEqual([]);
+
+    const set = await simulate(defineSimulation(track((ids) => new Set(ids)), { players: 1, ticks: 20 }));
+    expect(set.hints).toEqual(["the stepper's disturbed() failed on the prediction's bubble, so no misprediction was counted as contact: it returned a Set, not an array of entity IDs"]);
+  }, 30_000);
+
+  it("fails the visibility invariant when a client holds restricted fields its audiences don't give it", async () => {
+    const Agent = entity("agent", { owner: "string", team: "string", secret: "u8" }, { restricted: ["secret"] });
+    // Each player's team flips every 2 seconds. The leaky room's keysOf reads the team from a table
+    // the room changes without touching the agent, so the room keeps the agent's old key and its
+    // old team goes on getting its secret.
+    const spies = (leaky: boolean) => {
+      const table = new Map<string, string>();
+      const teamOf = (player: string) => (leaky ? table.get(player) : undefined) ?? "none";
+      return defineRoom({
+        tickRate: 20,
+        schema: defineSchema({ entities: [Agent] }),
+        audiences: {
+          keysOf: (agent) => [leaky ? teamOf(agent.owner as string) : (agent.team as string)],
+          subscriptionsOf: (conn, { room }) => [leaky ? teamOf(conn.player) : ([...room.entities.all(Agent)].find((a) => a.owner === conn.player)?.team ?? "none")],
+        },
+        onJoin(conn, { room }) {
+          const team = room.connections.size % 2 === 0 ? "red" : "blue";
+          table.set(conn.player, team);
+          room.entities.create(Agent, { owner: conn.player, team, secret: room.connections.size }, { owner: conn.player });
+        },
+        onTick({ room }) {
+          if (room.tick % 40 !== 0) return;
+          const agents = [...room.entities.all(Agent)];
+          const a = agents[(room.tick / 40) % agents.length]!;
+          const team = a.team === "red" ? "blue" : "red";
+          table.set(a.owner, team);
+          if (!leaky) a.team = team;
+        },
+      });
+    };
+
+    const sound = await simulate(defineSimulation(spies(false), { players: 4, ticks: 200, behaviour: idle() }));
+    const checked = sound.invariants.find((i) => i.name === "visibility")!;
+    expect(checked.status, checked.first?.message).toBe("pass");
+    expect(checked.detail).toMatch(/^\d+ client views checked against the room's restricted fields$/);
+
+    const { result } = await traced(defineSimulation(spies(true), { players: 4, ticks: 200, behaviour: idle() }));
+    const visibility = result.invariants.find((i) => i.name === "visibility")!;
+    expect(visibility.status).toBe("fail");
+    expect(visibility.first!.message).toMatch(
+      /^bot-\d holds agent \d+'s restricted secret, which it has no access to at tick \d+: it doesn't own the entity and shares no audience key with it$/,
+    );
+    expect(visibility.first!.entities![0]).toMatchObject({ kind: "agent", client: { secret: expect.any(Number) } });
   }, 30_000);
 
   it("fails on errors the room logs and on the script's own invariants", async () => {
@@ -350,6 +646,41 @@ describe("simulate", () => {
     expect(honest.invariants.find((i) => i.name === "cheats")).toMatchObject({ status: "skip", detail: "no bot cheated; set cheaters or call bot.cheat" });
   }, 30_000);
 
+  it("checks writes and cheats to the writable fields of private state", async () => {
+    const Aim = entity("aim", { tx: "f32", ty: "u8" }, { writable: ["tx", "ty"] });
+    const range = defineRoom({ tickRate: 20,
+      schema: defineSchema({ private: Aim }),
+      writes: {
+        aim: (write) => ({
+          ...(write.tx === undefined ? {} : { tx: Math.min(100, Math.max(0, write.tx)) }),
+          ...(write.ty === undefined ? {} : { ty: Math.min(100, write.ty) }),
+        }),
+      },
+    });
+    const aim: Behaviour = {
+      name: "aim",
+      tick(bot) {
+        if (bot.random() >= 0.1) return;
+        const me = bot.client.private as unknown as { tx: number } | undefined;
+        if (me) bot.write(me as never, { tx: (me.tx + 7) % 120 });
+      },
+    };
+    const { result } = await traced(defineSimulation(range, { players: 3, ticks: 300, cheaters: 2, behaviour: aim }));
+    const byName = Object.fromEntries(result.invariants.map((i) => [i.name, i]));
+    expect(byName["owned-writes"]).toMatchObject({ status: "pass" });
+    expect(byName["owned-writes"]!.checks).toBeGreaterThan(10);
+    expect(byName.cheats).toMatchObject({ status: "pass" });
+    expect(byName.cheats!.checks).toBeGreaterThan(5);
+    expect(byName.prediction!.detail).toBe("no bot predicted; the bots ran aim and cheat, which don't call bot.predict");
+
+    const { result: walked } = await traced(defineSimulation(range, { players: 1, ticks: 20 }));
+    expect(walked.invariants.find((i) => i.name === "prediction")!.detail).toBe("no bot predicted; the bots ran walk, and the room has no stepper for walk to predict with");
+
+    const open = defineRoom({ ...range, writes: undefined });
+    const { result: opened } = await traced(defineSimulation(open, { players: 2, ticks: 200, cheaters: 1, behaviour: idle() }));
+    expect(opened.invariants.find((i) => i.name === "cheats")!.first!.message).toMatch(/^bot-1 cheated, writing aim 1\.t[xy] = .* the room applied it: aim has no write handler/);
+  }, 30_000);
+
   it("fails the convergence invariant when a client ends the run holding what the room never sent", async () => {
     const Sign = entity("sign", { lines: "json" });
     const quiet = defineRoom({ tickRate: 20,
@@ -390,6 +721,13 @@ describe("simulate", () => {
     });
   }, 30_000);
 
+  it("holds room state to what the room's size holds unless maxRoomState says otherwise", async () => {
+    const { result: standard } = await traced(defineSimulation(parlour, { players: 1, ticks: 20, behaviour: draw }));
+    expect(standard.invariants.find((i) => i.name === "limits")!.detail).toMatch(/\(allowed 8388608\)/);
+    const { result: set } = await traced(defineSimulation(parlour, { players: 1, ticks: 20, behaviour: draw, maxRoomState: 4096 }));
+    expect(set.invariants.find((i) => i.name === "limits")!.detail).toMatch(/\(allowed 4096\)/);
+  }, 30_000);
+
   it("is deterministic for a seed", async () => {
     const sim = (seed: number) => defineSimulation(field, { players: 4, ticks: 100, seed, drops: 1, network: { rttMs: 60, jitterMs: 30, loss: 0.1 }, behaviour: [walk(), chat(), cursor] });
     const strip = (lines: Record<string, unknown>[]) => lines.map(({ wall: _, ...l }) => l);
@@ -423,6 +761,203 @@ describe("simulate", () => {
     expect(lines.filter((l) => l.type === "reconnected").map((l) => l.player).sort()).toEqual(["bot-1", "bot-2", "late"]);
     expect(result.invariants.find((i) => i.name === "reconnects")).toMatchObject({ status: "pass", checks: 3 });
   }, 30_000);
+
+  it("goes on with the bots a full room let in, tracing the ones it refused", async () => {
+    const lines: Record<string, unknown>[] = [];
+    const small = defineRoom({ tickRate: 20, schema });
+    const result = await simulate(defineSimulation(small, { players: 4, ticks: 10, behaviour: idle() }), {
+      config: { rooms: { default: { maxPlayers: 2 } } },
+      trace: (l) => lines.push(l),
+    });
+    expect(result.passed).toBe(true);
+    expect(lines.filter((l) => l.type === "join").map((l) => l.player)).toEqual(["bot-1", "bot-2"]);
+    expect(lines.filter((l) => l.type === "refused")).toEqual([
+      expect.objectContaining({ player: "bot-3", code: expect.any(Number), reason: expect.stringContaining("full") }),
+      expect.objectContaining({ player: "bot-4" }),
+    ]);
+  });
+
+  it("runs a room by the ID and join code it needs, and says why the room refused or closed a bot", async () => {
+    const seen: { id?: string; code?: string | null } = {};
+    const district = defineRoom({
+      tickRate: 20,
+      schema,
+      onCreate({ room }) {
+        seen.id = room.id;
+        seen.code = room.joinCode;
+      },
+      onJoin(conn, { room }) {
+        if (room.id !== "d_0_0") throw new CallRejected(`${room.id} isn't a district of the world`);
+        if (room.joinCode === null) room.kick(conn, "this room needs a join code");
+      },
+      onTick({ room }) {
+        if (room.tick !== 20) return;
+        for (const conn of room.connections.values()) if (conn.player === "bot-2") room.kick(conn, "caught cheating");
+      },
+    });
+
+    const lines: Record<string, unknown>[] = [];
+    const stray = await simulate(defineSimulation(district, { players: 2, ticks: 10, behaviour: idle() }), { trace: (l) => lines.push(l) });
+    expect(stray.closed).toEqual([
+      { player: "bot-1", tick: expect.any(Number), code: 4006, reason: "the room kicked this connection (sim isn't a district of the world)", refused: true },
+      { player: "bot-2", tick: expect.any(Number), code: 4006, reason: "the room kicked this connection (sim isn't a district of the world)", refused: true },
+    ]);
+    expect(lines.at(-1)).toMatchObject({ type: "end", closed: stray.closed });
+    expect(summarize(stray)).toContain("  bot-1 was refused at tick 0 with 4006: the room kicked this connection (sim isn't a district of the world)");
+
+    const codeless = await simulate(defineSimulation(district, { players: 1, ticks: 10, roomId: "d_0_0", behaviour: idle() }));
+    expect(codeless.closed).toEqual([expect.objectContaining({ player: "bot-1", reason: "the room kicked this connection (this room needs a join code)" })]);
+
+    lines.length = 0;
+    const result = await simulate(defineSimulation(district, { players: 3, ticks: 40, roomId: "d_0_0", joinCode: true, behaviour: idle() }), { trace: (l) => lines.push(l) });
+    expect(seen).toEqual({ id: "d_0_0", code: expect.stringMatching(/^[A-Z0-9]{6}$/) });
+    expect(lines[0]).toMatchObject({ type: "start", room: "d_0_0", joinCode: true });
+    expect(lines.filter((l) => l.type === "join").map((l) => l.player)).toEqual(["bot-1", "bot-2", "bot-3"]);
+    expect(result.closed).toEqual([{ player: "bot-2", tick: expect.any(Number), code: 4006, reason: "caught cheating", refused: false }]);
+    expect(lines.find((l) => l.type === "closed")).toEqual({ type: "closed", tick: result.closed[0]!.tick, player: "bot-2", code: 4006, reason: "caught cheating" });
+    expect(summarize(result)).toContain(`  bot-2 was closed at tick ${result.closed[0]!.tick} with 4006: caught cheating`);
+
+    await expect(simulate(defineSimulation(district, { roomId: "no/slash" }))).rejects.toThrow('roomId is "no/slash"; give 1 to 64 characters of A-Z, a-z, 0-9, _ and -');
+    // @ts-expect-error not a boolean
+    await expect(simulate(defineSimulation(district, { joinCode: "yes" }))).rejects.toThrow('joinCode is "yes"; give true or false');
+    await expect(
+      simulate(defineSimulation(district, { roomId: "d_0_0", joinCode: true }), { settings: { players: { createRooms: false } } }),
+    ).rejects.toThrow(expect.objectContaining({ name: "SimulationError", message: expect.stringMatching(/^simulate creates room d_0_0 with a join code as a client's createRoom\(\) does, which failed: /) }));
+
+    const stopping = defineRoom({
+      tickRate: 20,
+      schema,
+      onTick({ room }) {
+        if (room.tick === 10) throw new Error("no map");
+      },
+    });
+    const stopped = await simulate(defineSimulation(stopping, { players: 3, ticks: 40, behaviour: idle() }));
+    expect(stopped.closed.map((c) => c.code)).toEqual([4007, 4007, 4007]);
+    const summary = summarize(stopped);
+    expect(summary.filter((l) => /^ {2}(bot-\d was closed|the room stopped at)/.test(l))).toEqual(["  the room stopped at tick 9, closing 3 bots with 4007: room stopped"]);
+  }, 30_000);
+
+  it("fails limits when the room stops on room state past its size, with the size's limit by default", async () => {
+    const Blob = entity("blob", { data: "bytes" });
+    const big = defineRoom({
+      tickRate: 20,
+      schema: defineSchema({ state: Score, entities: [Blob] }),
+      onTick({ room }) {
+        if (room.tick === 3) for (let i = 0; i < 220; i++) room.entities.create(Blob, { data: new Uint8Array(48 * 1024) });
+      },
+    });
+    const sized = await simulate(defineSimulation(defineRoom({ tickRate: 20, schema }), { players: 1, ticks: 5, behaviour: idle() }), {
+      config: { rooms: { default: { size: "large" } } },
+    });
+    expect(sized.invariants.find((i) => i.name === "limits")?.detail).toMatch(/\(allowed 16777216\)/);
+    const lines: Record<string, unknown>[] = [];
+    const result = await simulate(defineSimulation(big, { players: 1, ticks: 20, behaviour: idle() }), { trace: (l) => lines.push(l) });
+    expect(result.passed).toBe(false);
+    const limits = result.invariants.find((i) => i.name === "limits")!;
+    expect(limits.status).toBe("fail");
+    expect(limits.detail).toMatch(/^the room stopped: RangeError: new blob would grow room state to 8\.\d+ MB, past this room's limit of 8 MB;/);
+    expect(lines.some((l) => l.type === "stopped")).toBe(true);
+    expect(lines.at(-1)).toMatchObject({ type: "end", passed: false });
+    // The runtime's own "room stopped" log isn't a second failure.
+    expect(result.invariants.filter((i) => i.status === "fail").map((i) => i.name)).toEqual(["limits"]);
+
+    const early = defineRoom({
+      tickRate: 20,
+      schema,
+      onCreate() {
+        throw new Error("no map");
+      },
+    });
+    const stopped = await simulate(defineSimulation(early, { players: 1, ticks: 5, behaviour: idle() }));
+    expect(stopped.invariants.filter((i) => i.status === "fail").map((i) => [i.name, i.failures])).toEqual([["room-errors", 1]]);
+    expect(stopped.invariants.find((i) => i.name === "limits")?.detail).toMatch(/\(allowed 8388608\)/);
+  });
+
+  it("runs for seconds at the room's tick rate, and refuses fields it doesn't have", async () => {
+    const ticked = defineRoom({ tickRate: 20, schema });
+    const result = await simulate(defineSimulation(ticked, { players: 1, seconds: 0.5, behaviour: idle() }));
+    expect(result.ticks).toBe(10);
+    await expect(simulate(defineSimulation(ticked, { players: 1, seconds: 1, ticks: 5 }))).rejects.toThrow("defineSimulation() takes ticks or seconds, not both");
+    await expect(simulate(defineSimulation(ticked, { ticks: 2.5 }))).rejects.toThrow("ticks is 2.5; give a whole number of ticks above 0");
+    // @ts-expect-error a misspelt field
+    await expect(simulate(defineSimulation(ticked, { tick: 5 }))).rejects.toThrow(/^defineSimulation\(\) has no field "tick"; its fields are players, ticks, seconds,/);
+  });
+
+  it("runs the room as its type in the config says, with the env it's given", async () => {
+    const seen: { maxPlayers?: number; level?: string } = {};
+    const sized = defineRoom({
+      tickRate: 20,
+      schema,
+      onCreate({ room, env }) {
+        seen.maxPlayers = room.maxPlayers;
+        seen.level = env.LEVEL;
+      },
+    });
+    const result = await simulate(defineSimulation(sized, { players: 1, ticks: 10, behaviour: idle() }), {
+      config: { rooms: { default: { size: "large", maxPlayers: 100 } } },
+      env: { LEVEL: "hard" },
+    });
+    expect(result.passed).toBe(true);
+    expect(seen).toEqual({ maxPlayers: 100, level: "hard" });
+  });
+
+  it("times the room's own code apart from simulate's, and copies only what changed of a large room state", async () => {
+    const Chunk = entity("chunk", { data: "bytes" });
+    const world = defineRoom({
+      tickRate: 20,
+      schema: defineSchema({ entities: [Chunk] }),
+      onCreate({ room }) {
+        for (let i = 0; i < 128; i++) room.entities.create(Chunk, { data: new Uint8Array(16 * 1024).fill(i) });
+      },
+      onTick({ room }) {
+        const chunk = [...room.entities.all(Chunk)][room.tick % 128]!;
+        chunk.patch("data", room.tick % 1024, new Uint8Array([room.tick % 256]));
+      },
+    });
+    const result = await simulate(defineSimulation(world, { players: 2, ticks: 60, behaviour: idle() }));
+    expect(result.passed).toBe(true);
+    expect(result.wall.room.p50).toBeGreaterThan(0);
+    // Copying 2 MB of room state at each update took tens of milliseconds.
+    expect(result.wall.overhead.p50).toBeLessThan(15);
+    const lines = summarize(result);
+    expect(lines.some((l) => l.startsWith("  room's own time per tick: p50 "))).toBe(true);
+    expect(lines.some((l) => l.startsWith("  simulate's own time per tick: p50 "))).toBe(true);
+  });
+
+  it("finds bytes room code changed in place, which no client was sent", async () => {
+    const Chunk = entity("chunk", { data: "bytes" });
+    const Clock = entity("clock", { tick: "u32" });
+    const world = defineRoom({
+      tickRate: 20,
+      schema: defineSchema({ state: Clock, entities: [Chunk] }),
+      onCreate({ room }) {
+        room.entities.create(Chunk, { data: new Uint8Array(64) });
+      },
+      onTick({ room }) {
+        // Other writes keep updates coming, each recorded with the chunk as the room holds it.
+        room.state.tick = room.tick;
+        if (room.tick === 30) [...room.entities.all(Chunk)][0]!.data[3] = 9;
+      },
+    });
+    const result = await simulate(defineSimulation(world, { players: 1, ticks: 60, behaviour: idle() }));
+    expect(result.invariants.find((i) => i.name === "convergence")!.status).toBe("fail");
+  });
+
+  it("holds room state to its limit with json grown in place", async () => {
+    const Log = entity("log", { lines: "json" });
+    const room = defineRoom({
+      tickRate: 20,
+      schema: defineSchema({ state: Log }),
+      onCreate({ room }) {
+        room.state.lines = [];
+      },
+      onTick({ room }) {
+        (room.state.lines as string[]).push("x".repeat(1000));
+      },
+    });
+    const result = await simulate(defineSimulation(room, { players: 1, ticks: 220, behaviour: idle(), maxRoomState: 100_000 }));
+    expect(result.invariants.find((i) => i.name === "limits")!.status).toBe("fail");
+  });
 
   it("lets a bot call the room's calls as the client does", async () => {
     const Count = entity("count", { n: "u16" });
@@ -458,6 +993,8 @@ describe("simulate", () => {
       players: 2,
       behaviours: ["walk"],
       network: null,
+      room: "sim",
+      joinCode: false,
       interest: true,
       stepper: true,
       invariants: ["visibility", "prediction", "owned-writes", "room-errors", "limits", "reconnects", "convergence", "cheats", "bandwidth", "script"],
@@ -479,6 +1016,8 @@ describe("simulate", () => {
       firstFailure: null,
       traffic: result.traffic,
       wall: result.wall,
+      hints: [],
+      closed: [],
     });
   }, 30_000);
 });
@@ -987,5 +1526,40 @@ describe("simulate a room without ticks", () => {
     // Every bot after every step: the run's ticks and the 22 settling ticks of the write window.
     expect(byName.visibility!.checks).toBe(3 * (40 + 22));
     expect(byName.convergence!.checks).toBe(3);
+  }, 30_000);
+
+  it.each(KINDS)("passes convergence when room code writes an entity as it moves it to another player, in a room $kind", async ({ tickRate }) => {
+    const Cue = entity("cue", { x: "f32" }, { writable: ["x"] });
+    const passes = defineCalls({ pass: call() });
+    const pool = defineRoom({
+      schema: defineSchema({ entities: [Cue], calls: passes }),
+      onJoin(conn, { room }) {
+        if (room.entities.count === 0) room.entities.create(Cue, {}, { owner: conn.player });
+      },
+      calls: {
+        pass(_args, { room }) {
+          const cue = [...room.entities.all(Cue)][0]!;
+          const next = [...room.connections.values()].find((c) => c.player !== room.entities.ownerOf(cue));
+          room.entities.setOwner(cue, next?.player);
+          cue.x += 1;
+        },
+      },
+    });
+    const { result } = await traced(
+      defineSimulation(at(pool, tickRate), {
+        players: 2,
+        ticks: 60,
+        behaviour: idle(),
+        async run(sim) {
+          await sim.wait(10);
+          const [a, b] = sim.bots as Bot<any, any, typeof passes>[];
+          await a!.calls.pass();
+          await sim.wait(10);
+          await b!.calls.pass();
+        },
+      }),
+    );
+    expect(result.invariants.filter((i) => i.status === "fail")).toEqual([]);
+    expect(result.invariants.find((i) => i.name === "convergence")).toMatchObject({ status: "pass", checks: 2 });
   }, 30_000);
 });

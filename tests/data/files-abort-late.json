@@ -1,0 +1,14 @@
+{
+  "name": "files: an upload written after its room gave it up is read and counted only until the sweep deletes it, 5 minutes after file.put, with URLs that expire by then",
+  "config": {"collections": {"maps": {"files": {"data": {}}}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "file.put", "collection": "maps", "field": "data", "bytes": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}, "expect": {"ok": true, "result": {"key": "*", "url": "*", "headers": {"content-length": "5", "content-type": "application/octet-stream", "if-none-match": "*", "x-amz-checksum-sha256": "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="}}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966410000, "request": {"op": "file.abort", "collection": "maps", "key": "$put.key"}, "expect": {"ok": true, "result": {"aborted": true}}, "upload": "hello"},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "file.get", "collection": "maps", "key": "$put.key"}, "expect": {"ok": true, "result": {"key": "*", "url": "*", "bytes": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "expiresAt": 1793966470000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966670000, "request": {"op": "file.get", "collection": "maps", "key": "$put.key", "expiresIn": 600}, "expect": {"ok": true, "result": {"key": "*", "url": "*", "bytes": 5, "sha256": "*", "expiresAt": 1793966700000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966699000, "request": {"op": "file.get", "collection": "maps", "key": "$put.key"}, "expect": {"ok": true, "result": {"key": "*", "url": "*", "bytes": 5, "sha256": "*", "expiresAt": 1793966700000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966699001, "request": {"op": "file.get", "collection": "maps", "key": "$put.key"}, "expect": {"ok": false, "error": {"code": "E_NOT_FOUND", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966700000, "request": {"op": "file.get", "collection": "maps", "key": "$put.key"}, "expect": {"ok": false, "error": {"code": "E_NOT_FOUND", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "maps", "id": "m", "value": 1, "files": {"data": {"key": "$put.key"}}}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}}
+  ]
+}

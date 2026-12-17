@@ -1,0 +1,21 @@
+{
+  "name": "scope room: a room-scoped write's once key is the room's own, and a repeat from an older generation is still answered",
+  "config": {"collections": {"chunks": {"scope": "room"}, "levels": {}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "at": 1793966400000, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1, "once": "save:c"}, "expect": {"ok": true, "result": {"id": "c", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 2000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1, "once": "save:c"}, "expect": {"ok": true, "result": {"id": "c", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1, "once": "save:c"}, "expect": {"ok": true, "result": {"id": "c", "version": 1, "replayed": true}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 2, "once": "save:c"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 3000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1, "once": "save:c"}, "expect": {"ok": true, "result": {"id": "c", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 3}, "expect": {"ok": true, "result": {"id": "c", "version": 2}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1, "once": "save:c"}, "expect": {"ok": true, "result": {"id": "c", "version": 1, "replayed": true}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.delete", "collection": "chunks", "id": "c", "once": "drop:c"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.delete", "collection": "chunks", "id": "c", "once": "drop:c"}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "levels", "id": "l", "value": 1, "once": "save:c"}, "expect": {"ok": true, "result": {"id": "l", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 2000}, "request": {"op": "entry.put", "collection": "levels", "id": "l", "value": 1, "once": "save:c"}, "expect": {"ok": true, "result": {"id": "l", "version": 1, "replayed": true}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.delete", "collection": "chunks", "id": "never", "once": "drop:never"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "never", "value": 1}, "expect": {"ok": true, "result": {"id": "never", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.delete", "collection": "chunks", "id": "never", "once": "drop:never"}, "expect": {"ok": true, "result": {"deleted": false, "replayed": true}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "never"}, "expect": {"ok": true, "result": {"id": "never", "value": 1, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}}
+  ]
+}

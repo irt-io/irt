@@ -1,4 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -84,6 +86,69 @@ it("runs from the built package as irt-playtest mcp, and closes Chromium when st
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline && processAlive(pid)) await new Promise((r) => setTimeout(r, 100));
   expect(processAlive(pid)).toBe(false);
+});
+
+it("serves the play tools on a local port for irt-playtest call, until stopped", async () => {
+  const bin = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
+  const served = spawn(process.execPath, [bin, "serve"], { cwd: project.root, stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    await new Promise<void>((done, fail) => {
+      served.stdout.on("data", (d) => String(d).includes("serving the play tools") && done());
+      served.once("exit", (code) => fail(new Error(`serve exited with ${code}`)));
+    });
+    const file = join(project.root, ".irt", "playtest", "serve.json");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{24}$/) });
+    // From a directory under the project, as a script in it would run.
+    const call = (...args: string[]) =>
+      new Promise<{ code: number; out: string; err: string }>((done) =>
+        execFile(process.execPath, [bin, "call", ...args], { cwd: join(project.root, "src") }, (e, out, err) => done({ code: (e as { code?: number } | null)?.code ?? 0, out, err })),
+      );
+    const joined = await call("play_join", '{"url":"/?room=served"}');
+    expect(joined.code).toBe(0);
+    expect(JSON.parse(joined.out)).toMatchObject({ player: "p1", room: "served", describe: { me: { x: 100 } } });
+    const look = JSON.parse((await call("play_look", '{"player":"p1"}')).out);
+    expect(look.screenshots).toHaveLength(1);
+    expect(readFileSync(look.screenshots[0]).subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+    const bad = await call("play_describe", '{"player":"p9"}');
+    expect(bad.code).toBe(1);
+    expect(JSON.parse(bad.out)).toMatchObject({ player: "p9", error: expect.any(String) });
+    expect((await call("play_describe", "{player}")).err).toMatch(/^irt-playtest: the arguments aren't JSON/);
+    const unknown = await call("play_nope", "{}");
+    expect(unknown.code).toBe(1);
+    expect(JSON.parse(unknown.out).error).toMatch(/play_nope/);
+    expect(JSON.parse((await call("play_describe", "{}")).out).error).toMatch(/player/);
+    const listed = JSON.parse((await call()).out) as { instructions: string; tools: { name: string }[] };
+    expect(listed.tools.map((t) => t.name)).toContain("play_join");
+    expect(listed.instructions).toContain("play_listen");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const second = await new Promise<{ code: number | null; err: string }>((done) => {
+      const p = spawn(process.execPath, [bin, "serve"], { cwd: project.root, stdio: ["ignore", "ignore", "pipe"] });
+      let err = "";
+      p.stderr.on("data", (d) => (err += String(d)));
+      p.once("exit", (code) => done({ code, err }));
+    });
+    expect(second.code).toBe(1);
+    expect(second.err).toMatch(/already running for this project/);
+    expect(existsSync(file)).toBe(true);
+    served.kill("SIGINT");
+    await new Promise((r) => served.once("exit", r));
+    expect(existsSync(file)).toBe(false);
+    expect((await call("play_describe", '{"player":"p1"}')).err).toMatch(/^irt-playtest: no irt-playtest serve is running for this directory/);
+  } finally {
+    served.kill("SIGKILL");
+  }
+});
+
+it("refuses a --chromium path with nothing there, and a flag as its value", async () => {
+  const bin = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
+  const run = (...args: string[]) =>
+    new Promise<{ code: number; err: string }>((done) =>
+      execFile(process.execPath, [bin, ...args], { cwd: project.root }, (e, _out, err) => done({ code: (e as { code?: number } | null)?.code ?? 0, err })),
+    );
+  const missing = await run("serve", "--chromium", "/nowhere/chrome");
+  expect(missing.code).toBe(1);
+  expect(missing.err).toMatch(/^irt-playtest: there's no Chromium at \/nowhere\/chrome/);
+  expect((await run("mcp", "--chromium", "--port")).err).toMatch(/^usage/);
 });
 
 function processAlive(pid: number): boolean {

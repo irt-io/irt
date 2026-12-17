@@ -10,7 +10,7 @@ import { decodeRoomState } from "./store.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CLIENT_PROTOCOL, decodeFrame, encodeFrame, FrameReader, type HostFrame, type ParentFrame, ROOM_HOST_VERSION } from "./frames.js";
 import { type Clock, RoomHost } from "./host.js";
-import { defineRoom, defineSchema, entity } from "./index.js";
+import { CallRejected, defineRoom, defineSchema, entity } from "./index.js";
 import { LocalParent, MemoryStorage } from "./local.js";
 import { runRoomHost } from "./socket.js";
 import { startLocalServer } from "./server.js";
@@ -50,15 +50,39 @@ describe("room host socket frames", () => {
         size: "large",
         handoff: '{"lobby":"l1","players":[],"bots":[]}',
       },
+      {
+        type: "start-room",
+        room,
+        base: new Uint8Array(0),
+        log: [],
+        joinCode: null,
+        maxSpeakers: null,
+        meta: null,
+        creator: null,
+        roomType: null,
+        maxPlayers: 8,
+        size: "standard",
+        handoff: null,
+        reason: "api",
+        previous: '{"deletedAt":1765000000000,"reason":"retention"}',
+      },
       { type: "handoff", room, request: 4, json: '{"players":[],"bots":[],"stay":false}' },
       { type: "handoff-reply", room, request: 4, json: '{"error":"limit"}' },
       { type: "open", room, connection: 7, player: "alice", meta: '{"a":1}', schemaHash: 0x0123456789abcdefn },
       { type: "open", room, connection: 8, player: "bob", meta: "", schemaHash: 0xdeadbeefn, v10: true },
+      { type: "open", room, connection: 9, player: "cy", meta: "", schemaHash: 5n, client: { protocol: 11, resume: 0 }, handoff: { from: "town", data: '{"hp":3}', id: 2 ** 53 - 1 } },
+      { type: "open", room, connection: 10, player: "di", meta: "", schemaHash: 5n, client: { protocol: 11, resume: 0 }, handoff: { from: "lobby", data: null, id: 0 } },
+      { type: "open", room, connection: 11, player: "ed", meta: "", schemaHash: 5n, client: { protocol: 11, resume: 3 }, slept: true, handoff: { from: "town", data: null, id: 9 } },
+      { type: "open", room, connection: 12, player: "fay", meta: "", schemaHash: 5n, client: { protocol: 11, resume: 0 }, network: "Zm9vYmFyYmF6cXV4cXV1eA" },
+      { type: "open", room, connection: 13, player: "gil", meta: "", schemaHash: 5n, client: { protocol: 11, resume: 3 }, slept: true, handoff: { from: "town", data: null, id: 9 }, network: "Zm9vYmFyYmF6cXV4cXV1eA" },
+      { type: "network-ban", room, player: "guest:ab", until: 1_767_225_600_123 },
+      { type: "network-ban", room, player: "guest:ab", until: 0 },
       { type: "kick", room, connection: 7, code: 4004, reason: "hash 00000001 vs 00000002" },
       { type: "data", room, connection: 7, flags: 1, payload: new Uint8Array([9, 9]) },
       { type: "broadcast", room, except: 0, flags: 0, payload: new Uint8Array([4]) },
       { type: "api-reply", room, request: 2, ok: true, result: "{}" },
       { type: "room-stopped", room, reason: "boom" },
+      { type: "room-refused", room, reason: "no district d_9_9" },
       { type: "clip", room, id: "ace", seconds: 30 },
       { type: "clip", room, id: "final-2", seconds: 12, share: true },
     ];
@@ -76,6 +100,34 @@ describe("room host socket frames", () => {
     const shared = encodeFrame({ type: "clip", room, id: "ace", seconds: 30, share: true });
     expect(shared.length).toBe(unshared.length + 1);
     expect(shared.at(-1)).toBe(1);
+  });
+});
+
+describe("a start-room's previous", () => {
+  const seen = (start: Partial<Extract<ParentFrame, { type: "start-room" }>>) => {
+    let got: unknown = "not run";
+    const host = new RoomHost(
+      {
+        default: defineRoom({
+          onCreate: ({ previous }) => void (got = previous),
+          onWake: () => void (got = "woke"),
+        }),
+      },
+      () => {},
+    );
+    host.handle({ type: "start-room", room: { project: "p", id: "r", generation: 1 }, base: new Uint8Array(0), log: [], joinCode: null, maxSpeakers: null, ...start });
+    return new Promise((resolve) => setImmediate(() => resolve(got)));
+  };
+
+  it("reaches onCreate as an object", async () => {
+    const previous = '{"deletedAt":1765000000000,"reason":"retention"}';
+    expect(await seen({ size: "standard", previous })).toEqual({ deletedAt: 1765000000000, reason: "retention" });
+  });
+
+  it("is null when the parent sends none or one it can't read", async () => {
+    expect(await seen({})).toBeNull();
+    expect(await seen({ size: "standard", previous: '{"reason":"retention"}' })).toBeNull();
+    expect(await seen({ size: "standard", previous: "not json" })).toBeNull();
   });
 });
 
@@ -121,6 +173,141 @@ describe("the room host's timers", () => {
     }
     expect(fired).toBeLessThan(200);
     expect(frames.some((f) => f.type === "stats")).toBe(true);
+  });
+
+  it("says a room build whose schema doesn't name its SDK is on 5.5.1 or earlier", async () => {
+    const old = defineSchema({ state: Counter });
+    // As a build bundling @irtio/protocol 5.5.1 makes it.
+    Object.defineProperty(old, "sdk", { value: undefined });
+    const frames: HostFrame[] = [];
+    const host = new RoomHost({ default: defineRoom({ schema: old }) }, (f) => frames.push(f));
+    const room = { project: "p", id: "r", generation: 1 };
+    host.handle({ type: "start-room", room, base: new Uint8Array(0), log: [], joinCode: null, maxSpeakers: null });
+    await new Promise((resolve) => setImmediate(resolve));
+    host.handle({ type: "open", room, connection: 1, player: "alice", meta: "", schemaHash: 1n });
+    expect(frames.find((f) => f.type === "kick")).toMatchObject({ code: 4004, reason: expect.stringMatching(/; the room build's SDK is 5\.5\.1 or earlier$/) });
+    host.close();
+  });
+
+  it("stops a room whose tick throws past the room's own guards, and keeps the others ticking", async () => {
+    let t = 0;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    let id = 0;
+    const clock: Clock = {
+      now: () => t,
+      wall: () => t,
+      setTimeout: (fn, ms) => (timers.set(++id, { at: t + Math.max(0, ms), fn }), id),
+      clearTimeout: (h) => void timers.delete(h as number),
+    };
+    const frames: HostFrame[] = [];
+    const host = new RoomHost({ default: defineRoom({ schema, tickRate: 20 }) }, (f) => frames.push(f), clock);
+    for (const room of ["broken", "fine"]) {
+      host.handle({ type: "start-room", room: { project: "p", id: room, generation: 1 }, base: new Uint8Array(0), log: [], joinCode: null, maxSpeakers: null });
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    host.room("p", "broken")!.step = () => {
+      throw new TypeError("Cannot read properties of undefined (reading 'length')");
+    };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let fired = 0; fired < 100; fired++) {
+      const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next) break;
+      timers.delete(next[0]);
+      t = Math.max(t, next[1].at);
+      next[1].fn();
+    }
+    errors.mockRestore();
+    const stopped = frames.filter((f) => f.type === "room-stopped");
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]).toMatchObject({ room: { id: "broken" }, reason: expect.stringContaining("TypeError: Cannot read properties") });
+    expect(host.room("p", "broken")).toBeUndefined();
+    expect(host.room("p", "fine")!.tick).toBeGreaterThan(10);
+  });
+});
+
+describe("a room onCreate refuses", () => {
+  const room = { project: "p", id: "r", generation: 1 };
+  const still: Clock = { now: () => 0, wall: () => 0, setTimeout: () => undefined, clearTimeout: () => {} };
+
+  it("goes as room-refused to a parent that speaks socket 14 and as room-stopped to an older one, logging nothing", async () => {
+    const refusing = defineRoom({
+      schema,
+      onCreate() {
+        throw new CallRejected("no such room");
+      },
+    });
+    const errors: unknown[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...a) => void errors.push(a));
+    for (const [version, type] of [
+      [13, "room-stopped"],
+      [14, "room-refused"],
+    ] as const) {
+      const frames: HostFrame[] = [];
+      const host = new RoomHost({ default: refusing }, (f) => frames.push(f), still);
+      host.handle({ type: "parent-hello", version });
+      host.handle({ type: "start-room", room, base: new Uint8Array(0), log: [], joinCode: null, maxSpeakers: null });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(frames.filter((f) => f.type !== "room-host-hello")).toEqual([{ type, room, reason: "no such room" }]);
+      expect(host.room("p", "r")).toBeUndefined();
+    }
+    spy.mockRestore();
+    expect(errors).toEqual([]);
+  });
+
+  it("only from onCreate: a CallRejected from onWake stops the room", async () => {
+    const def = defineRoom({
+      schema,
+      onWake() {
+        throw new CallRejected("not now");
+      },
+    });
+    const first: HostFrame[] = [];
+    const created = new RoomHost({ default: def }, (f) => first.push(f), still);
+    created.handle({ type: "parent-hello", version: ROOM_HOST_VERSION });
+    created.handle({ type: "start-room", room, base: new Uint8Array(0), log: [], joinCode: null, maxSpeakers: null });
+    await new Promise((resolve) => setImmediate(resolve));
+    created.handle({ type: "hibernate-room", room });
+    await vi.waitFor(() => expect(first.some((f) => f.type === "room-hibernated")).toBe(true));
+    const { base } = first.find((f) => f.type === "room-hibernated") as Extract<HostFrame, { type: "room-hibernated" }>;
+
+    const frames: HostFrame[] = [];
+    const host = new RoomHost({ default: def }, (f) => frames.push(f), still);
+    host.handle({ type: "parent-hello", version: ROOM_HOST_VERSION });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    host.handle({ type: "start-room", room: { ...room, generation: 2 }, base, log: [], joinCode: null, maxSpeakers: null });
+    await new Promise((resolve) => setImmediate(resolve));
+    spy.mockRestore();
+    expect(frames.map((f) => f.type)).toContain("room-stopped");
+    expect(frames.map((f) => f.type)).not.toContain("room-refused");
+  });
+});
+
+describe("network bans in a room host", () => {
+  const room = { project: "p", id: "r", generation: 1 };
+  const still: Clock = { now: () => 0, wall: () => 0, setTimeout: () => undefined, clearTimeout: () => {} };
+
+  it("go only to a parent that speaks socket 12, which an older one would take for a protocol error", async () => {
+    for (const [version, sent] of [
+      [11, false],
+      [12, true],
+    ] as const) {
+      const frames: HostFrame[] = [];
+      const host = new RoomHost({ default: defineRoom({ schema }) }, (f) => frames.push(f), still);
+      host.handle({ type: "parent-hello", version });
+      host.handle({ type: "start-room", room, base: new Uint8Array(0), log: [], joinCode: null, maxSpeakers: null });
+      await new Promise((resolve) => setImmediate(resolve));
+      host.room("p", "r")!.ban("guest:ab", { for: 60_000, network: true });
+      host.room("p", "r")!.unban("guest:ab");
+      const bans = frames.filter((f) => f.type === "network-ban");
+      expect(bans).toEqual(
+        sent
+          ? [
+              { type: "network-ban", room, player: "guest:ab", until: 60_000 },
+              { type: "network-ban", room, player: "guest:ab", until: 0 },
+            ]
+          : [],
+      );
+    }
   });
 });
 
@@ -278,7 +465,7 @@ describe("room host on a Unix socket", () => {
     const other = defineSchema({ state: entity("counter", { n: "u16" }) });
     send({ type: "open", room, connection: 2, player: "bob", meta: "", schemaHash: other.hash, client: { protocol: PROTOCOL_VERSION, resume: 0 } });
     const hex = (n: bigint) => n.toString(16).padStart(16, "0");
-    expect(await next("kick")).toEqual({ type: "kick", room, connection: 2, code: 4004, reason: `hash ${hex(other.hash)} vs ${hex(schema.hash)}` });
+    expect(await next("kick")).toEqual({ type: "kick", room, connection: 2, code: 4004, reason: `hash ${hex(other.hash)} vs ${hex(schema.hash)}; the room build's SDK is ${schema.sdk}` });
     const payload = encodeClient({ type: "message", flags: FLAG_JSON, payload: new TextEncoder().encode('{"add":2}') });
     send({ type: "data", room, connection: 1, flags: 0, payload });
     // Alice's join update comes first, as soon as onJoin has run.
@@ -306,18 +493,21 @@ describe("room host on a Unix socket", () => {
 });
 
 describe("watchdog", () => {
-  it("kills a process whose event loop is blocked", async () => {
+  it("kills a process whose event loop is blocked, naming the room and hook that blocked it", async () => {
     // Inside the package, where vite-node may load it from.
     const cache = fileURLToPath(new URL("../node_modules/.cache/", import.meta.url));
     mkdirSync(cache, { recursive: true });
     const dir = mkdtempSync(join(cache, "irt-watchdog-"));
     const script = join(dir, "blocked.ts");
     const socketModule = fileURLToPath(new URL("./socket.ts", import.meta.url));
+    const outputModule = fileURLToPath(new URL("./output.ts", import.meta.url));
     writeFileSync(
       script,
       `import { startWatchdog } from ${JSON.stringify(socketModule)};
+import { runningHook, runningRoom } from ${JSON.stringify(outputModule)};
 startWatchdog(300);
-setTimeout(() => { const end = Date.now() + 5000; while (Date.now() < end) {} console.log("survived"); }, 100);
+const loop = () => { const end = Date.now() + 5000; while (Date.now() < end) {} console.log("survived"); };
+setTimeout(() => runningRoom({ room: "r1", type: "duel" }, () => runningHook("onTick", loop)), 100);
 `,
     );
     // vite-node's own script run with Node: Windows can't spawn the shim in node_modules/.bin.
@@ -332,7 +522,7 @@ setTimeout(() => { const end = Date.now() + 5000; while (Date.now() < end) {} co
     // Windows has no signals: a process killed there exits with code 1.
     if (process.platform === "win32") expect(code, out).toBe(1);
     else expect(signal, out).toBe("SIGKILL");
-    expect(out).toContain("event loop blocked");
+    expect(JSON.parse(out.split("\n").find((l) => l.includes("event loop blocked"))!)).toMatchObject({ room: "r1", type: "duel", hook: "onTick" });
     expect(out).not.toContain("survived");
     expect(Date.now() - started).toBeLessThan(5000);
   }, 20_000);
@@ -482,39 +672,80 @@ describe("local server", () => {
     back.close();
   });
 
-  it("rejects a client built against a different schema with 4004 and both hashes", async () => {
+  it("sends a joining client its first state only once an async onJoin settles, though presence changed before", async () => {
+    const Mine = entity("mine", { wins: "u32" });
+    const slow = defineSchema({ state: Counter, private: Mine });
+    const room = defineRoom({
+      schema: slow,
+      async onJoin(connection, { room }) {
+        // A real wait, as reading player data from disk is, while the room flushes presence.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        room.private(connection).wins = 1;
+      },
+    });
+    const server = await startLocalServer({ room, dataDir: mkdtempSync(join(tmpdir(), "irt-local-")), port: 0 });
+    servers.push(server);
+    const client = await connect(`${server.url}/demo/r1`, { schema: slow });
+    expect(client.private.wins).toBe(1);
+    client.close();
+  });
+
+  it("tells a new room's first client that the room is waking, as the router does, without calling it asleep", async () => {
+    const { server } = await start();
+    const client = new RoomClient(`${server.url}/demo/fresh`, { schema });
+    const seen: { readyState: string; asleep: boolean }[] = [];
+    client.addEventListener("waking", () => seen.push({ readyState: client.readyState, asleep: client.asleep }));
+    await client.ready;
+    expect(seen).toEqual([{ readyState: "waking", asleep: false }]);
+    expect(client.joinTime!.started).toBe(true);
+    expect(client.generation).toBe(1);
+    client.close();
+  });
+
+  it("tells a client of a room that doesn't exist that it's waking before closing with 4002, as the router does", async () => {
+    const { server } = await start(undefined, { players: { createRooms: false } });
+    const client = new RoomClient(`${server.url}/demo/missing`, { schema });
+    const events: string[] = [];
+    client.addEventListener("waking", () => events.push("waking"));
+    client.addEventListener("close", (e) => events.push(`close ${e.code}`));
+    await expect(client.ready).rejects.toMatchObject({ code: 4002 });
+    expect(events).toEqual(["waking", "close 4002"]);
+  });
+
+  it("rejects a client built against a different schema with 4004, both hashes and both SDK versions", async () => {
     const { server } = await start();
     const other = defineSchema({ state: entity("counter", { n: "u16" }) });
+    const hashes = `hash ${other.hash.toString(16).padStart(8, "0")} vs ${schema.hash.toString(16).padStart(8, "0")}`;
     await expect(connect(`${server.url}/demo/r1`, { schema: other })).rejects.toMatchObject({
       code: 4004,
-      message: `the client's schema differs from the room build's (hash ${other.hash.toString(16).padStart(8, "0")} vs ${schema.hash.toString(16).padStart(8, "0")}): rebuild and redeploy the client and room together`,
+      message: `the client's schema differs from the room build's (${hashes}; the room build's SDK is ${schema.sdk}; the client's SDK is ${other.sdk}): rebuild and redeploy the client and room together`,
     });
   });
 
   it("creates rooms, resolves join codes and lists public rooms over HTTP", async () => {
     const { server } = await start();
-    const created = await createRoom({ project: `${server.url}/demo/`, public: true, joinCode: true, meta: { mode: "duel" } });
+    const created = await createRoom(`${server.url}/demo/`, { public: true, joinCode: true, meta: { mode: "duel" } });
     expect(created.joinCode).toMatch(/^[A-HJ-NP-Z2-9]{6}$/);
-    expect(await joinByCode(created.joinCode!, { project: `${server.url}/demo/` })).toBe(created.url);
-    expect(await joinByCode(` ${created.joinCode!.toLowerCase()} `, { project: `${server.url}/demo/` })).toBe(created.url);
-    await expect(joinByCode("AAAAAA", { project: `${server.url}/demo/` })).rejects.toMatchObject({ code: 404 });
-    expect(await listPublic({ project: `${server.url}/demo/` })).toEqual([]);
+    expect(await joinByCode(`${server.url}/demo/`, created.joinCode!)).toBe(created.url);
+    expect(await joinByCode(`${server.url}/demo/`, ` ${created.joinCode!.toLowerCase()} `)).toBe(created.url);
+    await expect(joinByCode(`${server.url}/demo/`, "AAAAAA")).rejects.toMatchObject({ code: 404 });
+    expect(await listPublic(`${server.url}/demo/`)).toEqual([]);
     const client = await connect(`${server.url}/demo/${created.id}`, { schema });
-    expect(await listPublic({ project: `${server.url}/demo/` })).toEqual([{ id: created.id, url: created.url, players: 1, maxPlayers: 64, type: "default", meta: { mode: "duel" } }]);
+    expect(await listPublic(`${server.url}/demo/`)).toEqual([{ id: created.id, url: created.url, players: 1, maxPlayers: 64, type: "default", meta: { mode: "duel" } }]);
     client.close();
   });
 
   it("quick joins public rooms on disk over HTTP, and refuses it unless the project turns it on", async () => {
     const { server } = await start(undefined, { players: { quickJoin: true } });
     const base = server.url;
-    const duel = await createRoom({ project: `${base}/demo/`, public: true, joinCode: true, meta: { mode: "duel" } });
-    expect(await quickJoin({ project: `${base}/demo/`, meta: { mode: "duel" } })).toEqual(duel);
-    const created = await quickJoin({ project: `${base}/demo/`, meta: { mode: "race" } });
+    const duel = await createRoom(`${base}/demo/`, { public: true, joinCode: true, meta: { mode: "duel" } });
+    expect(await quickJoin(`${base}/demo/`, { meta: { mode: "duel" } })).toEqual(duel);
+    const created = await quickJoin(`${base}/demo/`, { meta: { mode: "race" } });
     expect(created.id).not.toBe(duel.id);
-    expect(await quickJoin({ project: `${base}/demo/`, meta: { mode: "race" } })).toEqual(created);
+    expect(await quickJoin(`${base}/demo/`, { meta: { mode: "race" } })).toEqual(created);
 
     const { server: off } = await start();
-    await expect(quickJoin({ project: `${off.url}/demo/` })).rejects.toMatchObject({ code: 403 });
+    await expect(quickJoin(`${off.url}/demo/`)).rejects.toMatchObject({ code: 403, message: expect.stringContaining("turn it on in irt.config.ts") });
   });
 });
 
@@ -562,14 +793,14 @@ describe("room types in local mode", () => {
       code: 4015,
       reason: "the build has no default room type; connect with one of its types: match, lobby",
     });
-    await expect(createRoom({ project: `${base}/demo/` })).rejects.toMatchObject({ code: 400, message: expect.stringContaining("the build has no default room type; name one of its types: match, lobby") });
-    await expect(createRoom({ project: `${base}/demo/`, type: "duel" })).rejects.toMatchObject({ code: 400 });
-    const { id } = await createRoom({ project: `${base}/demo/`, type: "match" });
+    await expect(createRoom(`${base}/demo/`)).rejects.toMatchObject({ code: 400, message: expect.stringContaining("the build has no default room type; name one of its types: match, lobby") });
+    await expect(createRoom(`${base}/demo/`, { type: "duel" })).rejects.toMatchObject({ code: 400 });
+    const { id } = await createRoom(`${base}/demo/`, { type: "match" });
     const client = await connect(`${base}/demo/${id}`, { type: "match", schema: Match });
     client.close();
   });
 
-  it("writes a type's maxPlayers, clamped to the room size, and retention into a new room's record", () => {
+  it("writes a type's maxPlayers, clamped to the room size, into a new room's record, but not its retention", () => {
     const storage = new MemoryStorage();
     const parent = new LocalParent({
       rooms: { default: counting, match: { room: match, size: "large", maxPlayers: 200, retention: "1d" }, duel: { room: match, maxPlayers: 200 } },
@@ -579,14 +810,16 @@ describe("room types in local mode", () => {
     });
     try {
       const m = parent.createRoom("demo", { type: "match" });
-      expect(storage.record("demo", m.id)).toMatchObject({ type: "match", maxPlayers: 200, retention: "1d" });
+      expect(storage.record("demo", m.id)).toMatchObject({ type: "match", maxPlayers: 200 });
+      // The room follows its type's retention as each build declares it.
+      expect(storage.record("demo", m.id)!.retention).toBeUndefined();
       // The project's standard size caps the duel type's inherited 200 at 64.
       const d = parent.createRoom("demo", { type: "duel" });
       expect(storage.record("demo", d.id)).toMatchObject({ type: "duel", maxPlayers: 64 });
       expect(storage.record("demo", d.id)!.retention).toBeUndefined();
       expect(() => parent.createRoom("demo", { type: "duel", maxPlayers: 65 })).toThrow("maxPlayers must be 1 to 64, the room size's connection limit");
       const own = parent.createRoom("demo", { type: "match", maxPlayers: 3 });
-      expect(storage.record("demo", own.id)).toMatchObject({ maxPlayers: 3, retention: "1d" });
+      expect(storage.record("demo", own.id)).toMatchObject({ maxPlayers: 3 });
       const plain = parent.createRoom("demo", {});
       expect(storage.record("demo", plain.id)).toMatchObject({ maxPlayers: null });
       expect(storage.record("demo", plain.id)!.type).toBeUndefined();
@@ -598,15 +831,15 @@ describe("room types in local mode", () => {
   it("quick joins and lists public rooms of the type asked for", async () => {
     const server = await start({ default: counting, match });
     const base = server.url;
-    const lobby = await createRoom({ project: `${base}/demo/`, public: true });
-    const duel = await createRoom({ project: `${base}/demo/`, type: "match", public: true });
-    expect(await quickJoin({ project: `${base}/demo/`, type: "match" })).toEqual(duel);
-    expect(await quickJoin({ project: `${base}/demo/` })).toEqual(lobby);
-    await expect(quickJoin({ project: `${base}/demo/`, type: "duel" })).rejects.toMatchObject({ code: 400 });
+    const lobby = await createRoom(`${base}/demo/`, { public: true });
+    const duel = await createRoom(`${base}/demo/`, { type: "match", public: true });
+    expect(await quickJoin(`${base}/demo/`, { type: "match" })).toEqual(duel);
+    expect(await quickJoin(`${base}/demo/`)).toEqual(lobby);
+    await expect(quickJoin(`${base}/demo/`, { type: "duel" })).rejects.toMatchObject({ code: 400 });
     const a = await connect(`${base}/demo/${lobby.id}`, { schema });
     const b = await connect(`${base}/demo/${duel.id}`, { type: "match", schema: Match });
-    expect(await listPublic({ project: `${base}/demo/`, type: "match" })).toEqual([{ id: duel.id, url: duel.url, players: 1, maxPlayers: 64, type: "match", meta: null }]);
-    expect((await listPublic({ project: `${base}/demo/` })).map((r) => r.type).sort()).toEqual(["default", "match"]);
+    expect(await listPublic(`${base}/demo/`, { type: "match" })).toEqual([{ id: duel.id, url: duel.url, players: 1, maxPlayers: 64, type: "match", meta: null }]);
+    expect((await listPublic(`${base}/demo/`)).map((r) => r.type).sort()).toEqual(["default", "match"]);
     a.close();
     b.close();
   });

@@ -10,6 +10,7 @@ import {
   type WritableOf,
   type Write,
 } from "@irtio/protocol";
+import { report } from "./error.js";
 
 /** A plain copy of a client entity: its ID, its kind's name and its fields' current values. */
 export type EntityJSON<K extends Kind<any> = Kind> = ValuesOf<K> & { id: number; kind: string };
@@ -81,6 +82,40 @@ function objectClass(kind: Kind): ObjectClass {
   return cls;
 }
 
+/** Past this depth keepEqual keeps nothing, so deep nesting can't overflow a small stack. */
+const KEEP_DEPTH = 64;
+
+/**
+ * `next` with each part structurally equal to the same part of `prev`, the whole included,
+ * replaced by prev's object. `next` is a freshly decoded json value, so it may be changed.
+ */
+function keepEqual(prev: unknown, next: unknown, depth = 0): unknown {
+  if (typeof prev !== "object" || prev === null || typeof next !== "object" || next === null || depth > KEEP_DEPTH) return next;
+  if (Array.isArray(next)) {
+    if (!Array.isArray(prev)) return next;
+    let same = prev.length === next.length;
+    for (let i = 0; i < next.length; i++) {
+      next[i] = keepEqual(prev[i], next[i], depth + 1);
+      same &&= next[i] === prev[i];
+    }
+    return same ? prev : next;
+  }
+  if (Array.isArray(prev)) return next;
+  const p = prev as Record<string, unknown>;
+  const n = next as Record<string, unknown>;
+  const prevKeys = Object.keys(p);
+  const keys = Object.keys(n);
+  let same = prevKeys.length === keys.length;
+  keys.forEach((k, i) => {
+    if (!Object.hasOwn(p, k)) return void (same = false);
+    const kept = keepEqual(p[k], n[k], depth + 1);
+    // defineProperty, as an own "__proto__" key from JSON.parse would make assignment set the prototype.
+    if (kept !== n[k]) Object.defineProperty(n, k, { value: kept });
+    same &&= prevKeys[i] === k && kept === p[k];
+  });
+  return same ? prev : next;
+}
+
 export type EntityEvent =
   | { type: "enter"; entity: ClientEntity }
   | { type: "change"; entity: ClientEntity; changed: string[] }
@@ -122,19 +157,30 @@ export class EntityStore {
     owner: new Map<Kind, Set<Listener>>(),
     leave: new Map<Kind, Set<Listener>>(),
   };
+  /**
+   * Entities applied whose enter event hasn't been emitted yet, which a late onEnter leaves to that
+   * event so it doesn't see them twice.
+   */
+  private readonly unannounced = new Set<ClientEntity>();
   /** Owner writes not yet sent, by entity ID and field index. */
   private readonly writes = new Map<number, Map<number, unknown>>();
   /**
-   * From client protocol 9, the fields of sent write messages the room hasn't said it applied, by
-   * entity, with the sequence of the last message that wrote each; undefined before.
+   * The fields of sent write messages the room hasn't said it applied, by entity, with the
+   * sequence of the last message that wrote each.
    */
-  private sent: Map<number, Map<number, number>> | undefined;
+  private sent = new Map<number, Map<number, number>>();
   /** The sequence of the last write message the room said it applied. */
   private applied = 0;
+  /** The entities the last clear dropped, which a full state's json values are compared with. */
+  private cleared: Map<number, Held> | undefined;
 
-  /** @internal `wrote` is called after each owner write, so the client can schedule sending it; `call` makes a call to the room. */
+  /**
+   * @internal `wrote` is called after each owner write, so the client can schedule sending it,
+   * and `call` makes a call to the room.
+   */
   constructor(
-    readonly schema: Schema,
+    /** @internal Set by a client given several schemas, at its first welcome, before any state. */
+    public schema: Schema,
     private readonly wrote: () => void = () => {},
     private readonly call: (name: string, args: unknown) => Promise<unknown> = () => Promise.reject(new Error("a replay can't make calls")),
   ) {}
@@ -216,8 +262,20 @@ export class EntityStore {
     return this.byId.get(id)?.kindIndex;
   }
 
+  /**
+   * Calls `fn` for each entity of `kind` in view now, then each time one enters. Removing it, or
+   * aborting `signal`, from inside `fn` stops the entities in view from being passed to it.
+   */
   onEnter<K extends Kind<any>>(kind: K, fn: (e: ClientEntity<K>) => void, opts?: ListenOptions): () => void {
-    return this.listen("enter", kind, fn as unknown as Listener, opts);
+    const added = !this.listeners.enter.get(kind)?.has(fn as unknown as Listener);
+    const off = this.listen("enter", kind, fn as unknown as Listener, opts);
+    const set = this.listeners.enter.get(kind)!;
+    if (!added) return off;
+    for (const e of [...(this.byKind.get(kind) ?? [])]) {
+      if (!set.has(fn as unknown as Listener)) break;
+      if (!this.unannounced.has(e)) fn(e as ClientEntity<K>);
+    }
+    return off;
   }
 
   onChange<K extends Kind<any>>(kind: K, fn: (e: ClientEntity<K>, changed: (keyof ValuesOf<K> & string)[]) => void, opts?: ListenOptions): () => void {
@@ -274,18 +332,14 @@ export class EntityStore {
     return out;
   }
 
-  /**
-   * @internal Starts or stops telling a correction from a write the room hasn't seen, as a
-   * connection of client protocol 9 or later can; a new connection starts from nothing sent.
-   */
-  trackWrites(on: boolean): void {
-    this.sent = on ? new Map() : undefined;
+  /** @internal A new connection starts from nothing sent. */
+  resetWrites(): void {
+    this.sent = new Map();
     this.applied = 0;
   }
 
   /** @internal The room was sent `writes` in write message `seq`. */
   sentWrites(seq: number, writes: readonly { id: number; fields: readonly number[] }[]): void {
-    if (!this.sent) return;
     for (const w of writes) {
       let fields = this.sent.get(w.id);
       if (!fields) this.sent.set(w.id, (fields = new Map()));
@@ -295,7 +349,7 @@ export class EntityStore {
 
   /** @internal The room applied every write message up to `seq`. */
   wroteUpTo(seq: number): void {
-    if (!this.sent || seq <= this.applied) return;
+    if (seq <= this.applied) return;
     this.applied = seq;
     for (const [id, fields] of this.sent) {
       for (const [f, s] of fields) if (s <= seq) fields.delete(f);
@@ -308,9 +362,10 @@ export class EntityStore {
     const events: EntityEvent[] = [];
     if (reset) events.push(...this.clear());
     for (const op of ops) {
-      if (op.op === "event") continue;
+      if (op.op === "event" || op.op === "spawn" || op.op === "held") continue;
       if (op.op === "enter") {
         const old = this.byId.get(op.id);
+        const prev = old ?? this.cleared?.get(op.id);
         if (old) {
           this.byKind.get(old.object.kind)!.delete(old.object);
           this.unindexKey(old);
@@ -319,6 +374,9 @@ export class EntityStore {
         }
         const kind = this.schema.kind(op.kind);
         const values = [...op.values];
+        // An entity sent again by a full update or a resume brings every field, so a json value
+        // that didn't change keeps its object, which a game may use as a memo or React dependency.
+        if (prev?.object.kind === kind) kind.fields.forEach((f, i) => f.type === "json" && (values[i] = keepEqual(prev.values[i], values[i])));
         const object = new (objectClass(kind))(op.id, kind, values, this);
         const held = { kindIndex: op.kind, values, object, owner: op.owner };
         this.byId.set(op.id, held);
@@ -326,6 +384,7 @@ export class EntityStore {
         if (!set) this.byKind.set(kind, (set = new Set()));
         set.add(object);
         this.indexKey(held);
+        this.unannounced.add(object);
         events.push({ type: "enter", entity: object });
       } else if (op.op === "leave") {
         const held = this.byId.get(op.id);
@@ -354,11 +413,12 @@ export class EntityStore {
           if (mine && f.writable) continue;
           // The room corrected the field before it applied a write of it on its way, or one not
           // sent yet: that write is newer, and the room corrects it in turn if it refuses it.
-          if (correct && this.sent && (this.sent.get(op.id)?.has(c.field) || this.writes.get(op.id)?.has(c.field))) continue;
+          if (correct && (this.sent.get(op.id)?.has(c.field) || this.writes.get(op.id)?.has(c.field))) continue;
           // A room built without the key, which hashes the same, can change it.
           const rekey = f.name === kind.key;
           if (rekey) this.unindexKey(held);
-          held.values[c.field] = "patches" in c ? applyPatches(held.values[c.field] as Uint8Array, c.patches) : c.value;
+          const prev = f.type === "json" ? this.cleared?.get(op.id) : undefined;
+          held.values[c.field] = "patches" in c ? applyPatches(held.values[c.field] as Uint8Array, c.patches) : prev?.object.kind === kind ? keepEqual(prev.values[c.field], c.value) : c.value;
           if (rekey) this.indexKey(held);
           if (correct) this.writes.get(op.id)?.delete(c.field);
           changed.push(f.name);
@@ -368,17 +428,29 @@ export class EntityStore {
         if (correct) events.push({ type: "correct", entity: held.object, changed });
       }
     }
+    if (reset) this.cleared = undefined;
     return events;
   }
 
-  /** @internal Drops every entity and unsent owner write, returning the entities' leave events. */
+  /**
+   * @internal Drops every entity and unsent owner write, returning the entities' leave events.
+   * Entities applied after keep the json values of those dropped that are equal, until an apply
+   * with `reset` or forgetCleared().
+   */
   clear(): EntityEvent[] {
     const events: EntityEvent[] = [...this.byId.values()].map((h) => ({ type: "leave" as const, entity: h.object }));
+    this.cleared = new Map(this.byId);
     this.byId.clear();
     this.byKind.clear();
     this.byKey.clear();
     this.writes.clear();
+    this.unannounced.clear();
     return events;
+  }
+
+  /** @internal Ends what clear() keeps for the entities applied after it. */
+  forgetCleared(): void {
+    this.cleared = undefined;
   }
 
   private indexKey(held: Held): void {
@@ -400,9 +472,16 @@ export class EntityStore {
   /** @internal */
   emit(events: readonly EntityEvent[]): void {
     for (const e of events) {
+      if (e.type === "enter") this.unannounced.delete(e.entity);
       const set = this.listeners[e.type].get(e.entity.kind);
       if (!set) continue;
-      for (const fn of [...set]) fn(e.entity, e.type === "change" || e.type === "correct" ? e.changed : []);
+      for (const fn of [...set]) {
+        try {
+          fn(e.entity, e.type === "change" || e.type === "correct" ? e.changed : []);
+        } catch (err) {
+          report(err);
+        }
+      }
     }
   }
 }

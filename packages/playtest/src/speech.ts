@@ -1,5 +1,6 @@
 import { type ChildProcess, fork, spawn } from "node:child_process";
-import type { Engine, EngineReply, EngineRequest } from "./speech-engines.js";
+import { createHash } from "node:crypto";
+import type { Engine, EnginePackages, EngineReply, EngineRequest } from "./speech-engines.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -40,6 +41,21 @@ export function cacheDir(env: NodeJS.ProcessEnv = process.env): string {
   if (env.IRT_PLAYTEST_CACHE) return env.IRT_PLAYTEST_CACHE;
   const base = env.XDG_CACHE_HOME || (process.platform === "win32" ? env.LOCALAPPDATA : undefined) || join(homedir(), process.platform === "darwin" ? "Library/Caches" : ".cache");
   return join(base!, "irt", "playtest");
+}
+
+// The packages the built-in engines run on, pinned with their dependencies by a lockfile, and
+// installed into the cache on first use rather than with @irtio/playtest, since with ONNX Runtime
+// they're most of its size.
+const ENGINES_SOURCE = fileURLToPath(new URL("../engines/", import.meta.url));
+
+/** Where in `cache` the built-in engines' packages are installed, a directory for each lockfile. */
+export function enginePackages(cache: string): EnginePackages {
+  const pkg = JSON.parse(readFileSync(join(ENGINES_SOURCE, "package.json"), "utf8")) as { dependencies: Record<string, string> };
+  const lock = createHash("sha256").update(readFileSync(join(ENGINES_SOURCE, "package-lock.json"))).digest("hex").slice(0, 8);
+  const name = Object.entries(pkg.dependencies)
+    .map(([p, version]) => `${p.split("/").at(-1)}-${version}`)
+    .join("+");
+  return { dir: join(cache, "engines", `${name}-${lock}`), source: ENGINES_SOURCE };
 }
 
 /** A mono 16-bit PCM WAV file of `samples`, -1 to 1. */
@@ -192,6 +208,7 @@ export function heard(text: string, voicing: Voicing): boolean {
 
 export type EngineStatus =
   | { state: "not loaded" }
+  | { state: "installing" }
   | { state: "downloading"; progress: number }
   | { state: "loading" }
   | { state: "ready"; engine: string }
@@ -243,6 +260,7 @@ export class Speech {
   private readonly statuses: Record<Engine, EngineStatus>;
   /** Failed loads in a row, by engine; a load that succeeds resets it. */
   private readonly failures: Record<Engine, number> = { listen: 0, speak: 0 };
+  private starts = 0;
   /** Bytes of each model file loaded so far and in all, by engine, for one progress figure. */
   private readonly files: Record<Engine, Map<string, { loaded: number; total: number }>> = { listen: new Map(), speak: new Map() };
   private readonly pending = new Map<number, Pending>();
@@ -282,6 +300,7 @@ export class Speech {
    * times in a row.
    */
   start(): void {
+    const attempt = ++this.starts;
     for (const what of ["listen", "speak"] as const) {
       const s = this.statuses[what];
       if (s.state === "failed" && this.failures[what] >= MAX_FAILURES) {
@@ -292,7 +311,7 @@ export class Speech {
       this.statuses[what] = { state: "loading" };
       this.files[what].clear();
       const m = what === "listen" ? LISTEN_MODEL : SPEAK_MODEL;
-      this.send({ type: "load", what, model: m.model, dtype: m.dtype, cacheDir: this.cache, threads: THREADS });
+      this.send({ type: "load", what, model: m.model, dtype: m.dtype, cacheDir: this.cache, engines: enginePackages(this.cache), attempt, threads: THREADS });
     }
   }
 
@@ -323,7 +342,10 @@ export class Speech {
   }
 
   private reply(m: EngineReply): void {
-    if (m.type === "progress") {
+    if (m.type === "installing" || m.type === "installed") {
+      const [from, to] = m.type === "installing" ? (["loading", "installing"] as const) : (["installing", "loading"] as const);
+      for (const what of ["listen", "speak"] as const) if (this.statuses[what].state === from) this.statuses[what] = { state: to };
+    } else if (m.type === "progress") {
       const files = this.files[m.what];
       files.set(m.file, { loaded: m.loaded, total: m.total });
       if (!m.downloading) return;
@@ -394,6 +416,7 @@ export class Speech {
     const s = this.statuses[what];
     const name = what === "listen" ? "speech recognition" : "speech synthesis";
     if (s.state === "ready") return undefined;
+    if (s.state === "installing") return `${name} is installing its engine, about 400 MB the first time`;
     if (s.state === "downloading") return `${name} is downloading its model (${s.progress}%)`;
     if (s.state === "failed") {
       const why = s.stopped ? `${name} stopped: ${s.error}` : `${name} failed to load: ${s.error}`;

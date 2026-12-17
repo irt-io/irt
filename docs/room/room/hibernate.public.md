@@ -48,9 +48,9 @@ A room on an older build wakes on the live one, so a room can call `hibernate()`
 
 With `keepConnections: true`, no one leaves, and time asleep costs no room-hours. It suits turn-based and board games, chat, presence pages and lobbies, where players stay connected but little happens.
 
-The room sleeps once no call or server API request is in flight, [`onAlarm()`](/docs/room/room-definition/onalarm) isn't running and no player's presence is in its grace. The host refuses while the room's alarm is due within 2 minutes. A room with [`sleep.after`](/docs/room/room-definition/sleep) in its definition asks again after its next idle period; one without it stays awake until it asks again.
+The room sleeps once no call or server API request is in flight, [`onAlarm()`](/docs/room/room-definition/onalarm) isn't running and no player's presence is in its grace. A pending alarm doesn't stop it, however near: the room wakes for the alarm at its time with its connections held. The host can refuse, as for an empty room whose retention is `"none"`, which is deleted once idle instead. A room with [`sleep.after`](/docs/room/room-definition/sleep) in its definition asks again after its next idle period; one without it stays awake until it asks again.
 
-`sleep.after` in the definition sleeps the room by itself once it has gone that long with no frame from any client but a ping, nothing sent, broadcast or stored, no call or server API request in flight and no player's presence in its grace. Prefer it to sleeping after every message: every wake is billed at least 10 seconds, so a room that sleeps after each message pays 10 seconds a message.
+`sleep.after` in the definition sleeps the room by itself once it has gone that long with no frame from any client but a ping, nothing sent, broadcast or stored, no call or server API request in flight and no player's presence in its grace. Prefer it to sleeping after every message: every wake is billed at least 30 seconds, so a room that sleeps after each message pays 30 seconds a message.
 
 A room that sleeps keeps every deadline in its [alarm](/docs/room/room/setalarm), not in `setTimeout` or by counting ticks, since neither runs while it sleeps. It keeps in room state, or rebuilds in [`onWake()`](/docs/room/room-definition/onwake), anything else it needs.
 
@@ -62,7 +62,7 @@ Presence, and each connection with its `data` as JSON of at most `MAX_SLEPT_DATA
 
 - A message, call, owner write or presence status from a held connection. The router holds it and delivers it after the wake, in order.
 - A held connection closing, so the others see the player leave. When the last held connection closes, the room stays asleep, and its next wake runs `onLeave()` for everyone it saved.
-- A new connection, the alarm or a server API call.
+- A new connection, an alarm or a server API call.
 
 Unreliable messages and inputs are dropped while the room sleeps, and the router answers pings.
 

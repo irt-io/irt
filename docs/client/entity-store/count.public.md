@@ -34,7 +34,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Card = entity("card", { suit: "u8", rank: "u8" });
 const schema = defineSchema({ entities: [Card] });
 
-const room = await connect("table-12", { schema });
+const room = await connect("https://rooms.irt.io/my-game/table-12", { schema });
 
 room.addEventListener("update", () => {
   console.log(`${room.entities.count} entities, ${[...room.entities.all(Card)].length} cards`);

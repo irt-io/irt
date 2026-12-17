@@ -106,7 +106,7 @@ export class RoomBrowser extends IrtElement<RoomBrowserLabels> {
     this.#error = "";
     this.update();
     try {
-      this.#rooms = await listPublic({ ...target(this), type: this.getAttribute("type") ?? undefined });
+      this.#rooms = await listPublic(target(this), { type: this.getAttribute("type") ?? undefined });
     } catch (e) {
       this.#error = failure(e);
     } finally {

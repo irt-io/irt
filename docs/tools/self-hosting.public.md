@@ -36,7 +36,7 @@ npx irt-room-host /srv/my-game
 ```
 
 Given a build directory, the room host serves each of its
-[room types](/docs/guides/concepts#rooms), native types included,
+[room types](/docs/guides/concepts#rooms), lobbies and parties included,
 with each type's own size, `maxPlayers` and retention, its site with the
 build's `site.crossOriginIsolated` and `site.spa`, and the settings declared in
 `irt.config.ts`. It also takes a single bundled room module in place of
@@ -63,14 +63,19 @@ one line per problem.
 | `IRT_PORT` | `7350` | Port for the client protocol on room URL paths, `/<project>/<room ID>`, the client HTTP API, `/healthz` and the site |
 | `IRT_HOSTNAME` | `127.0.0.1` | Address to listen on; `0.0.0.0` for every interface |
 | `IRT_DATA` | `.irt` | Directory for room state and join codes; it must be writable |
-| `IRT_SIGNING_KEYS` | the key in `$IRT_DATA/key` | Comma-separated HS256 secrets that verify [player tokens](/docs/http/player-tokens), each at least 32 characters |
+| `IRT_SIGNING_KEYS` | the key in `$IRT_DATA/signing-key` | Comma-separated HS256 secrets that verify [player tokens](/docs/http/player-tokens), each at least 32 characters |
 | `IRT_GUEST_KEY` | the key in `$IRT_DATA/key` | HS256 secret that signs and verifies guest tokens, at least 32 characters and not one of the signing keys |
+| `IRT_PUBLIC_URL` | the listen address | The address clients reach the room host at, such as `https://game.example.com`, with no path, for [public files'](/docs/room/guides/player-data#public-files) URLs |
 | `IRT_SETTINGS` | none | [Project settings](/docs/http#project-settings) as JSON, for those the build doesn't declare |
 | `IRT_SITE` | none | A site directory to serve, with a room module only |
 | `IRT_CROSS_ORIGIN_ISOLATED` | `0` | `1` serves `IRT_SITE` with COOP and COEP, with a room module only |
 | `IRT_LIVEKIT_URL` | none | A LiveKit server for voice, such as `wss://voice.example.com` |
 | `IRT_LIVEKIT_KEY`, `IRT_LIVEKIT_SECRET` | `devkey`, `secret` | That server's API key and secret |
+| `IRT_WEBHOOK_URL` | none | An `http` or `https` URL to send [webhooks](/docs/http/webhooks) to, such as `http://127.0.0.1:8787/irt-webhook` |
+| `IRT_WEBHOOK_SECRET` | the secret in `$IRT_DATA/webhook-secret` | The webhook secret that signs them, `whsec_` and standard base64; only with `IRT_WEBHOOK_URL`. Without it, the room host makes one on first use and prints it at each start |
 | `IRT_INSPECTOR` | `0` | `1` serves the [inspector](/docs/tools/dev-tools#inspector); it shows every player's private state, so leave it off on a server |
+| `IRT_EXIT_WITH_STDIN` | `0` | `1` drains and exits when stdin closes, as it does when the process that started the room host dies; `irt dev` sets it |
+| `IRT_RESET` | `0` | `1` deletes every room in `IRT_DATA`, with its room state and room-scoped entries, before serving, keeping player data, global and player collections, replays, clips and keys; `irt dev --reset` sets it. Left set, as in a unit file, it deletes every room on every start |
 
 Generate keys with `openssl rand -base64 32`. Your backend signs player
 tokens with a signing key exactly as it does for a hosted project.
@@ -95,8 +100,31 @@ Set `IRT_GUEST_KEY` so they keep working when `IRT_DATA` is lost or the
 room host moves to another machine. Changing it turns every returning
 guest into a new one.
 
-Without either variable, the room host generates a key in
-`$IRT_DATA/key` and uses it for both, as `irt dev` does.
+Without `IRT_GUEST_KEY`, the room host generates a guest key in
+`$IRT_DATA/key`, which signs only guest tokens. Without
+`IRT_SIGNING_KEYS`, it also generates a signing key in
+`$IRT_DATA/signing-key`, as base64 text, and logs where it is:
+
+```text
+{"level":"info","msg":"player tokens are verified with a generated signing key: ...","signingKey":"/data/signing-key"}
+```
+
+Sign player tokens with that file's text as the key:
+
+```ts
+import { readFileSync } from "node:fs";
+import { playerToken } from "@irtio/client/token";
+
+export function tokenFor(player: string): Promise<string> {
+  const key = readFileSync("/data/signing-key", "utf8").trim();
+  return playerToken({ key, project: "my-game", player });
+}
+```
+
+Like the guest key, it's lost with `IRT_DATA`, so a backend on another
+machine is better off with `IRT_SIGNING_KEYS`. A data directory from a
+room host before 5.6 has only `key`, which verified player tokens too;
+set `IRT_SIGNING_KEYS` to keep a backend's tokens working.
 
 ### Settings
 
@@ -111,7 +139,7 @@ IRT_SETTINGS='{"players":{"quickJoin":true},"rooms":{"size":"large"}}' npx irt-r
 
 ## Docker
 
-The repository has a Dockerfile that builds the room host on Node 24 and
+The [open-source repository](https://github.com/irt-io/irt) has a Dockerfile that builds the room host on Node 24 and
 runs it as an unprivileged user, with room state in a volume at `/data`
 and the build at `/build`:
 
@@ -142,7 +170,7 @@ game.example.com {
 ```
 
 Clients then use `https://game.example.com/<project>/` as their project
-URL, in the page's `irt-project` meta tag or as `project`, so a room is
+URL, the first parameter of the room-wide requests, so a room is
 `https://game.example.com/<project>/<room ID>`, and the site is served
 from the same origin. Behind a proxy, keep
 `IRT_HOSTNAME` at `127.0.0.1` so the room host is reachable only through
@@ -158,8 +186,8 @@ tries WebTransport once, fails, and uses WebSocket from then on.
 - **The protocol and the client SDKs.** `connect()`, `createRoom()`,
   `joinByCode()`, `listPublic()` and `quickJoin()` take room URLs and the
   project URL under the room host's address. A client switches between
-  hosted and self-hosted by the project URL alone, which a page's meta
-  tag holds.
+  hosted and self-hosted by the project URL alone, which a page keeps in
+  one constant.
 - **The room SDK.** The same build runs in both, with the same hooks,
   hibernation and wake, room state versions and migrations.
 - **Limits and close codes.** Message size and rate, connections per room
@@ -183,9 +211,17 @@ tries WebTransport once, fails, and uses WebSocket from then on.
   `IRT_DATA` rather than to object storage, and every change is appended
   there as it happens. Player data, collections and leaderboards are in
   SQLite at `IRT_DATA/data.sqlite`, written before each call answers.
-  Back up that directory; it is the only copy. `rooms.retention` other than
+  Back up that directory; it is the only copy. A full disk fails only the
+  writes it refuses, each logged: data calls with `E_UNAVAILABLE`, new
+  rooms with 503 or close code 1013, and room state saves. A room whose
+  state the disk refused keeps it in memory, running or hibernated, and
+  saves it once there's space. Hibernated rooms hold up to 256 MB this
+  way; past that, rooms keep running rather than hibernate. Stopping the
+  room host tries once more and logs the rooms whose state is lost. Run
+  one room host per data directory. `rooms.retention` other than
   `"none"` isn't enforced, so hibernated rooms are kept until you delete
-  them.
+  them. Nor is the day replays and clips are kept, or a room's limit of
+  20 replays and 100 clips.
 - **The client HTTP API only.** The room host serves room URL paths,
   `POST /v1/rooms`, `POST /v1/quick-join`, `GET /v1/codes/{project}/{code}`,
   `GET /v1/rooms/{project}`, `POST /v1/guest`, `POST /v1/data/{project}`,
@@ -194,10 +230,15 @@ tries WebTransport once, fails, and uses WebSocket from then on.
   cap, so put a proxy's limits in front of a public room host. Shared
   clips are kept in `IRT_DATA` with the room's replays. The [HTTP API](/docs/http)
   at `api.irt.io` isn't there: no server API calls into rooms, no room
-  deletion, no bans, and no logs or stats endpoints. Webhooks aren't sent.
+  deletion, no bans, and no logs or stats endpoints.
   Rooms are created only by clients, through `POST /v1/rooms`, join
   codes, quick join or connecting, so `players.createRooms` must be on;
   with it off, the only rooms are those already in `IRT_DATA`.
+- **Webhooks** go to `IRT_WEBHOOK_URL`, for the room and player events
+  the room host sees: `room.created`, `room.active`, `room.hibernated`,
+  `room.deleted`, `player.joined` and `player.left`. There's no
+  `build.rolled_back`, `usage.alert` or `billing.low_balance`. See
+  [Webhooks](/docs/http/webhooks#from-irt-dev-and-a-self-hosted-room-host).
 - **No hosted backend, no WebTransport, no metering, billing, spending
   limits or dashboard.** Close code 4009 never happens.
 - **Voice** needs a LiveKit server of your own, set by `IRT_LIVEKIT_URL`.

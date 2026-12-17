@@ -61,7 +61,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Round = entity("round", { number: "u8", winner: "string" });
 const schema = defineSchema({ state: Round });
 
-const room = await connect("quiz-night", { schema });
+const room = await connect("https://rooms.irt.io/my-game/quiz-night", { schema });
 const history: ReturnType<typeof room.state.toJSON>[] = [];
 
 room.entities.onChange(schema.state, (round, changed) => {

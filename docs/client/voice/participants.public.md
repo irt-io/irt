@@ -45,4 +45,4 @@ This player isn't in `participants`, so the list checks it separately.
 - [`participants` event](/docs/client/voice/participants-event)
 - [`Voice.speaking`](/docs/client/voice/speaking)
 - [`Voice.mutedPlayers`](/docs/client/voice/mutedplayers)
-- [Proximity voice](/docs/room/guides/voice#client)
+- [Voice chat](/docs/room/guides/voice#client)

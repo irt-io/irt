@@ -3,9 +3,12 @@ import {
   type LobbyCheckType,
   type LobbySettings,
   MAX_ROOM_TYPES,
+  type PartySettings,
   type ProjectSettings,
   type ResolvedLobby,
-  resolveLobby,
+  resolveLobbyType,
+  type Retention,
+  type RoomSize,
   type RoomTypeSettings,
   SettingsError,
   validateRoomType,
@@ -18,23 +21,25 @@ export function isSlug(s: string): boolean {
   return /^(?!www$)(?!.*--)[a-z][a-z0-9-]{1,38}[a-z0-9]$/.test(s);
 }
 
-export type { LobbySettings, ProjectSettings, Retention, RoomSize, RoomTypeSettings } from "@irtio/protocol";
-
-/**
- * A native room type, with no room code: optionally the module whose default export is its
- * schema, for entity kinds, and `tickRate`, 20 by default, which a type without entity kinds
- * only reports. With `lobby` it's a lobby, which gathers players and hands them off.
- */
-export type NativeRoomType = { native: true; schema?: string; tickRate?: number; lobby?: LobbySettings; room?: undefined };
+export type { LobbySettings, PartySettings, ProjectSettings, Retention, RoomSize, RoomTypeSettings } from "@irtio/protocol";
 
 /**
  * A room type in irt.config.ts: its room module, the module with its own size, `maxPlayers` or
- * retention, or a native room with no room code.
+ * retention, a lobby, or a party. Lobbies and parties run with no room code.
  */
-export type RoomTypeConfig = string | (RoomTypeSettings & { room: string }) | (RoomTypeSettings & NativeRoomType);
+export type RoomTypeConfig =
+  | string
+  | (RoomTypeSettings & { room: string })
+  | { lobby: LobbySettings; retention?: Retention }
+  | { party: PartySettings; retention?: Retention };
 
-/** A room type with its config resolved: a standard type's module path, or a native type. */
-export type RoomType = RoomTypeSettings & ({ room: string; native?: undefined } | NativeRoomType);
+/**
+ * A room type with its config resolved: a standard type's module path, or a lobby or party as
+ * the native type it runs as, with its size and its lobby settings as the manifest carries them.
+ */
+export type RoomType =
+  | (RoomTypeSettings & { room: string; native?: undefined })
+  | { native: true; size: RoomSize | "small"; retention?: Retention; lobby: ResolvedLobby; room?: undefined; maxPlayers?: undefined };
 
 /** A project's irt.config.ts. Paths are relative to the file. */
 export interface IrtConfig {
@@ -50,6 +55,13 @@ export interface IrtConfig {
     dir: string;
     /** A shell command that builds the site into `dir`, run before each deploy and by irt dev. */
     build?: string;
+    /**
+     * Globs of the files, relative to the project, whose changes make irt dev rebuild the site,
+     * such as `["src/**", "index.html"]`; a directory's name covers what's under it. Without it,
+     * every file counts when there's a build command, except Markdown and files git ignores, and
+     * only `dir` when there isn't.
+     */
+    watch?: string[];
     /**
      * Serve the site with COOP and COEP, which SharedArrayBuffer needs: `true` sends COEP
      * `require-corp`, `"credentialless"` sends COEP `credentialless`. Default false.
@@ -91,12 +103,15 @@ export function validateConfig(v: unknown): IrtConfig {
   validateRooms(c.rooms);
   if (c.site !== undefined) {
     const s = c.site as Record<string, unknown>;
-    if (typeof s !== "object" || s === null) throw new SettingsError("site must be an object with dir, build, crossOriginIsolated and spa");
+    if (typeof s !== "object" || s === null) throw new SettingsError("site must be an object with dir, build, watch, crossOriginIsolated and spa");
     for (const k of Object.keys(s)) {
-      if (!["dir", "build", "crossOriginIsolated", "spa"].includes(k)) throw new SettingsError(`site.${k} isn't a field; site has dir, build, crossOriginIsolated and spa`);
+      if (!["dir", "build", "watch", "crossOriginIsolated", "spa"].includes(k)) throw new SettingsError(`site.${k} isn't a field; site has dir, build, watch, crossOriginIsolated and spa`);
     }
     if (typeof s.dir !== "string" || s.dir === "") throw new SettingsError('site.dir must name the directory of built site files, such as "dist"');
     if (s.build !== undefined && typeof s.build !== "string") throw new SettingsError("site.build must be a shell command");
+    if (s.watch !== undefined && !(Array.isArray(s.watch) && s.watch.length > 0 && s.watch.every((g) => typeof g === "string" && g !== ""))) {
+      throw new SettingsError('site.watch must be a non-empty array of globs relative to the project, such as ["src/**", "index.html"]');
+    }
     if (s.crossOriginIsolated !== undefined && typeof s.crossOriginIsolated !== "boolean" && s.crossOriginIsolated !== "credentialless") {
       throw new SettingsError('site.crossOriginIsolated must be true, false or "credentialless"');
     }
@@ -124,8 +139,10 @@ function validatePlaytest(v: unknown): void {
   }
 }
 
+const SHAPES = 'a room module path, {room, size?, maxPlayers?, retention?, joinCode?}, {lobby, retention?} or {party, retention?}';
+
 function validateRooms(v: unknown): void {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new SettingsError('rooms must be an object of room types by name, such as {lobby: "src/lobby.ts"}');
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new SettingsError('rooms must be an object of room types by name, such as {match: "src/match.ts"}');
   const names = Object.keys(v);
   if (names.length < 1 || names.length > MAX_ROOM_TYPES) throw new SettingsError(`rooms has ${names.length} room types; a build has 1 to ${MAX_ROOM_TYPES}`);
   const checked: Record<string, LobbyCheckType> = {};
@@ -137,48 +154,43 @@ function validateRooms(v: unknown): void {
       checked[name] = {};
       continue;
     }
-    if (typeof t !== "object" || t === null || Array.isArray(t)) {
-      throw new SettingsError(`${at} must be a room module path, {room, size?, maxPlayers?, retention?} or {native: true, schema?, tickRate?, ...}`);
-    }
+    if (typeof t !== "object" || t === null || Array.isArray(t)) throw new SettingsError(`${at} must be ${SHAPES}`);
     const o = t as Record<string, unknown>;
+    const kinds = (["room", "lobby", "party"] as const).filter((k) => o[k] !== undefined);
+    if (kinds.length !== 1) throw new SettingsError(`${at} must be ${SHAPES}, with one of room, lobby and party`);
+    const kind = kinds[0]!;
+    const allowed = kind === "room" ? ["room", "size", "maxPlayers", "retention", "joinCode"] : [kind, "retention"];
     for (const k of Object.keys(o)) {
-      if (!["room", "native", "schema", "tickRate", "lobby", "size", "maxPlayers", "retention"].includes(k)) {
-        throw new SettingsError(`${at}.${k} isn't a field; a room type has room or native, size, maxPlayers and retention, and a native one schema, tickRate and lobby`);
+      if (!allowed.includes(k)) {
+        const why = kind === "room" ? "a room module declares its own schema and tick rate" : `a ${kind} has no room code, and its size comes from ${kind}.maxPlayers`;
+        throw new SettingsError(`${at}.${k} isn't a field of this room type; it must be ${SHAPES}, and ${why}`);
       }
     }
-    if ((o.room === undefined) === (o.native === undefined)) throw new SettingsError(`${at} needs room, its room module, or native: true, but not both`);
-    if (o.room !== undefined && (typeof o.room !== "string" || o.room === "")) throw new SettingsError(`${at}.room must name its room module, such as "src/${name}.ts"`);
-    if (o.native !== undefined && o.native !== true) throw new SettingsError(`${at}.native is ${JSON.stringify(o.native)}; it must be true, for a native room type with no room code`);
-    if (o.native) {
-      if (o.schema !== undefined && (typeof o.schema !== "string" || o.schema === "")) {
-        throw new SettingsError(`${at}.schema must name the module whose default export is the type's schema, such as "src/schema.ts"`);
-      }
-      const rate = o.tickRate;
-      if (rate !== undefined && (typeof rate !== "number" || !Number.isInteger(rate) || rate < 1 || rate > 60)) {
-        throw new SettingsError(`${at}.tickRate is ${JSON.stringify(rate)}; a native room ticks 1 to 60 times a second, though room code's defineRoom takes up to 120`);
-      }
-    } else if (o.schema !== undefined || o.tickRate !== undefined) {
-      throw new SettingsError(`${at}.${o.schema !== undefined ? "schema" : "tickRate"} is only for a native room type; a room module declares its own`);
-    } else if (o.lobby !== undefined) {
-      throw new SettingsError(`${at}.lobby is only for a native room type; room code with its own lobby uses room.handoff`);
+    if (kind === "room") {
+      if (typeof o.room !== "string" || o.room === "") throw new SettingsError(`${at}.room must name its room module, such as "src/${name}.ts"`);
+      validateRoomType(name, o as RoomTypeSettings, false, at);
+      const settings = o as RoomTypeSettings;
+      checked[name] = { size: settings.size, maxPlayers: settings.maxPlayers };
+      continue;
     }
-    validateRoomType(name, o as RoomTypeSettings, o.native === true, at);
-    const settings = o as RoomTypeSettings;
-    checked[name] = { native: o.native === true, size: settings.size, maxPlayers: settings.maxPlayers, lobby: o.lobby === undefined ? undefined : resolveLobby(o.lobby, `${at}.lobby`, settings.size) };
+    const { size, lobby } = resolveLobbyType(kind, o[kind], `${at}.${kind}`);
+    validateRoomType(name, { size, retention: o.retention as Retention | undefined }, true, at);
+    checked[name] = { native: true, size, lobby };
   }
   checkLobbies(checked, "rooms");
 }
 
-/** Each lobby type's settings with every default filled in, as the manifest carries them. */
-export function resolvedLobbies(config: IrtConfig): Record<string, ResolvedLobby> {
-  const out: Record<string, ResolvedLobby> = {};
-  for (const [name, t] of Object.entries(roomTypes(config))) if (t.native && t.lobby) out[name] = resolveLobby(t.lobby, `rooms.${name}.lobby`, t.size);
-  return out;
-}
-
 /** The config's room types by name. */
 export function roomTypes(config: IrtConfig): Record<string, RoomType> {
-  return Object.fromEntries(Object.entries(config.rooms).map(([name, t]) => [name, typeof t === "string" ? { room: t } : t]));
+  return Object.fromEntries(
+    Object.entries(config.rooms).map(([name, t]): [string, RoomType] => {
+      if (typeof t === "string") return [name, { room: t }];
+      if ("room" in t) return [name, t];
+      const kind = "lobby" in t ? "lobby" : "party";
+      const { size, lobby } = resolveLobbyType(kind, "lobby" in t ? t.lobby : t.party, `rooms.${name}.${kind}`);
+      return [name, { native: true, size, ...(t.retention !== undefined && { retention: t.retention }), lobby }];
+    }),
+  );
 }
 
 /** Declares a project's config in irt.config.ts. Throws when a field is invalid. */

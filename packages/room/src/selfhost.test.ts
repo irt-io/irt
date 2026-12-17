@@ -1,9 +1,10 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "@irtio/client";
+import { playerToken as clientToken } from "@irtio/client/token";
 import { decodeServer, encodeClient, kindRules, manifestKinds, PROTOCOL_VERSION } from "@irtio/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
@@ -57,6 +58,7 @@ describe("room host config", () => {
     expect(config).toEqual({
       types: { default: { module: join(dir, "room", "index.mjs") } },
       server: { dataDir: data, port: 7350, hostname: "127.0.0.1", signingKeys: undefined, guestKey: undefined, settings: undefined, site: undefined, livekit: undefined, inspector: false },
+      exitWithStdin: false,
     });
   });
 
@@ -107,6 +109,18 @@ describe("room host config", () => {
       'IRT_INSPECTOR is "yes"; it must be 1 or 0',
     ]);
     expect(found.join("\n")).not.toContain("short");
+  });
+
+  it("names IRT_PUBLIC_URL for public files, with a site or without", () => {
+    expect(hostConfig([buildDir({})], { IRT_DATA: tempDir("irt-data-"), IRT_PUBLIC_URL: "https://game.example.com" })).toMatchObject({
+      server: { publicUrl: "https://game.example.com" },
+    });
+  });
+
+  it("refuses an IRT_PUBLIC_URL with a path", () => {
+    expect(problems([buildDir({})], { IRT_DATA: tempDir("irt-data-"), IRT_PUBLIC_URL: "https://game.example.com/my-game/" })).toEqual([
+      'IRT_PUBLIC_URL is "https://game.example.com/my-game/"; it must be an http:// or https:// address with no path, such as https://game.example.com',
+    ]);
   });
 
   it("rejects settings that aren't settings", () => {
@@ -242,7 +256,7 @@ function hello(
   });
 }
 
-function playerToken(key: string, claims: Record<string, unknown> = {}): string {
+function playerToken(key: string | Uint8Array, claims: Record<string, unknown> = {}): string {
   const iat = Math.floor(Date.now() / 1000);
   return signToken(key, { sub: "alice", aud: "demo", iat, exp: iat + 3600, ...claims });
 }
@@ -313,6 +327,26 @@ describe("self-hosted tokens", () => {
     expect(await hello(rotated, playerToken(KEY_A))).toMatchObject({ closed: 4001 });
     expect(await hello(rotated, playerToken(KEY_B))).toMatchObject({ player: "alice" });
   }, SERVERS_TIMEOUT);
+
+  it("generates a signing key as text a backend signs with, apart from the guest key", async () => {
+    const dataDir = tempDir("irt-data-");
+    const server = await start({ dataDir });
+    expect(server.signingKeyFile).toBe(join(dataDir, "signing-key"));
+    const key = readFileSync(server.signingKeyFile!, "utf8");
+    expect(key).toMatch(/^[A-Za-z0-9+/]{43}=$/);
+    expect(await hello(server, await clientToken({ key, project: "demo", player: "alice" }))).toMatchObject({ player: "alice" });
+    expect(await hello(server, playerToken(readFileSync(join(dataDir, "key")))), "the guest key signs no player tokens").toMatchObject({ closed: 4001 });
+
+    const again = await start({ dataDir });
+    expect(readFileSync(again.signingKeyFile!, "utf8")).toBe(key);
+    expect((await start({ signingKeys: [KEY_A] })).signingKeyFile).toBeUndefined();
+  }, SERVERS_TIMEOUT);
+
+  it("refuses to start with a signing key file too short to be one", async () => {
+    const dataDir = tempDir("irt-data-");
+    writeFileSync(join(dataDir, "signing-key"), "\n");
+    await expect(start({ dataDir })).rejects.toThrow(`${join(dataDir, "signing-key")} holds a signing key of 0 characters`);
+  });
 
   it("accepts tokens signed before aud, which name the project in prj", async () => {
     const server = await start({ signingKeys: [KEY_A], guestKey: GUEST });
@@ -398,6 +432,47 @@ describe("self-hosted tokens", () => {
   });
 });
 
+describe("self-hosted connections", () => {
+  let server: LocalServer | undefined;
+  afterEach(async () => {
+    await server?.close();
+    server = undefined;
+  });
+
+  /** A WebSocket to room r1 that has had its welcome. */
+  function joined(server: LocalServer, player: string): Promise<WebSocket> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(`${server.url.replace(/^http/, "ws")}/demo/r1`);
+      ws.on("open", () => ws.send(encodeClient({ type: "hello", version: PROTOCOL_VERSION, project: "demo", room: "r1", token: playerToken(KEY_A, { sub: player }), schemaHash: schema.hash })));
+      ws.on("message", (data: Buffer) => {
+        if (decodeServer(new Uint8Array(data)).type === "welcome") resolve(ws);
+      });
+      ws.on("close", (code) => reject(new Error(`closed with ${code}`)));
+    });
+  }
+
+  it("drops a connection it hasn't heard from, and keeps a quiet one that answers its pings", async () => {
+    server = await startLocalServer({ room: counting, port: 0, dataDir: tempDir("irt-data-"), signingKeys: [KEY_A], guestKey: GUEST, silentDrop: 2000 });
+    const connections = () => server!.parent.runningRooms().find((r) => r.id === "r1")?.connections;
+    // Alice's link stalls as soon as she's in: she reads nothing, so no pong answers the server's pings.
+    const joining = performance.now();
+    const alice = await joined(server, "alice");
+    alice.pause();
+    const bob = await joined(server, "bob");
+    let bobClosed = false;
+    bob.on("close", () => (bobClosed = true));
+    while (connections() === 2 && performance.now() - joining < 30_000) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(connections()).toBe(1);
+    expect(performance.now() - joining).toBeGreaterThanOrEqual(2000);
+    // Bob, who sends nothing but answers pings, outlasts the deadline twice over.
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    expect(connections()).toBe(1);
+    expect(bobClosed).toBe(false);
+    bob.close();
+    alice.terminate();
+  }, 60_000);
+});
+
 describe("irt-room-host", () => {
   const children: ChildProcess[] = [];
   afterEach(() => {
@@ -437,6 +512,7 @@ describe("irt-room-host", () => {
     mkdirSync(join(dir, "room"));
     mkdirSync(join(dir, "site"));
     writeFileSync(join(dir, "site", "index.html"), "<p>site</p>");
+    writeFileSync(join(dir, "site", "Theme.OGG"), "");
     writeFileSync(
       join(dir, "room", "index.ts"),
       `import { defineRoom, defineSchema, entity } from "@irtio/room";
@@ -452,8 +528,10 @@ export default defineRoom({
     const first = await run([dir], env);
     expect(await (await fetch(`${first.url}/healthz`)).text()).toBe("ok");
     expect(await (await fetch(first.url)).text()).toBe("<p>site</p>");
+    expect((await fetch(`${first.url}/Theme.OGG`)).headers.get("content-type"), "as the sites Worker types it").toBe("audio/ogg");
     const resolved = await fetch(`${first.url}/demo/r1`, { headers: { accept: "application/json" } });
     expect(resolved.status, "a client dials the room URL itself").toBe(204);
+    expect((await fetch(`${first.url}/v1/region`)).status, "a client sends the HTTP API here, with no 404 in the page's console").toBe(204);
     await expect(connect(`${first.url}/demo/r1`, { schema })).rejects.toMatchObject({ code: 4001 });
     const client = await connect(`${first.url}/demo/r1`, { schema, token: playerToken(KEY_A) });
     expect(client.player).toBe("alice");
@@ -475,6 +553,18 @@ export default defineRoom({
     expect(back.state.n).toBe(2);
     expect(back.generation).toBe(2);
     back.close();
+  }, 30_000);
+
+  it("logs the signing key it generates, and serves the build's pages as its site has them", async () => {
+    const dir = buildDir({ project: "my-game" });
+    mkdirSync(join(dir, "site"));
+    writeFileSync(join(dir, "site", "index.html"), "<head></head>");
+    const host = await run([dir], { IRT_PORT: "0", IRT_DATA: join(dir, "data") });
+    const deadline = Date.now() + 5000;
+    while (!host.output().includes('"signingKey"') && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    const line = host.output().split("\n").find((l) => l.includes('"signingKey"'));
+    expect(JSON.parse(line!)).toMatchObject({ level: "info", msg: expect.stringContaining("playerToken()"), signingKey: join(dir, "data", "signing-key") });
+    expect(await (await fetch(host.url)).text()).toBe("<head></head>");
   }, 30_000);
 
   it("exits with every config problem and code 2", async () => {

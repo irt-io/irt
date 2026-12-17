@@ -1,9 +1,9 @@
-import type { Kind, ValuesOf } from "@irtio/protocol";
+import type { Kind, Quat, ValuesOf } from "@irtio/protocol";
 import type { Entities, Rec } from "./entities.js";
 
-/** The names of a kind's number and bool fields, the ones a history can record. */
+/** The names of a kind's number, bool and quat fields, the ones a history can record. */
 export type RecordableField<K extends Kind<any>> = {
-  [N in keyof ValuesOf<K>]: ValuesOf<K>[N] extends number | boolean ? N : never;
+  [N in keyof ValuesOf<K>]: ValuesOf<K>[N] extends number | boolean | Quat ? N : never;
 }[keyof ValuesOf<K>] &
   string;
 
@@ -18,11 +18,11 @@ export type PastEntity<K extends Kind<any> = Kind<any>, F extends string = strin
 
 /**
  * Declares fields of `kind` for a room to record each tick, for lag compensation. List it in
- * the room's `history` and read it back with `room.rewind`. The fields must be number or bool
- * fields; each costs 8 bytes per entity per recorded tick. A rewind between two ticks
- * interpolates every number field, integer ones included, as the client's interpolation draws
- * them, so a discrete number such as a team reads as 1.5 at the tick it changes: record fields
- * that move continuously, or round what you read.
+ * the room's `history` and read it back with `room.rewind`. The fields must be number, bool or
+ * quat fields; each costs 8 bytes per entity per recorded tick, and a quat 32. A rewind between
+ * two ticks interpolates every number and quat field, integer ones included, as the client's
+ * interpolation draws them, so a discrete number such as a team reads as 1.5 at the tick it
+ * changes: record fields that move continuously, or round what you read.
  */
 export function defineHistory<K extends Kind<any>, const F extends RecordableField<K>>(kind: K, fields: readonly F[]): History<K, F> {
   if (fields.length === 0) throw new TypeError(`a history of ${kind.name} needs at least one field`);
@@ -31,8 +31,8 @@ export function defineHistory<K extends Kind<any>, const F extends RecordableFie
     const i = kind.fieldIndex.get(name);
     if (i === undefined) throw new TypeError(`${kind.name} has no field ${JSON.stringify(name)} to record`);
     const type = kind.fields[i]!.type;
-    if (type === "string" || type === "bytes" || type === "json" || type === "quat") {
-      throw new TypeError(`${kind.name}.${name} is a ${type} field; a history records only number and bool fields`);
+    if (type === "string" || type === "bytes" || type === "json") {
+      throw new TypeError(`${kind.name}.${name} is a ${type} field; a history records only number, bool and quat fields`);
     }
     if (seen.has(name)) throw new TypeError(`a history of ${kind.name} lists ${name} twice`);
     seen.add(name);
@@ -68,6 +68,11 @@ interface Recorder {
   readonly fields: readonly number[];
   readonly bools: readonly boolean[];
   readonly angles: readonly boolean[];
+  readonly quats: readonly boolean[];
+  /** Where each field's values start in a tick's slot, a quat's x, y, z and w taking four. */
+  readonly at: readonly number[];
+  /** The numbers in a tick's slot. */
+  readonly width: number;
   readonly live: Map<Rec, Track>;
   dead: Track[];
 }
@@ -88,12 +93,19 @@ export class RoomHistory {
     for (const h of histories) {
       const fields = h.fields.map((n) => h.kind.fieldIndex.get(n)!);
       const type = (i: number) => h.kind.fields[i]!.type;
-      this.recorders.set(h, { fields, bools: fields.map((i) => type(i) === "bool"), angles: fields.map((i) => type(i) === "angle"), live: new Map(), dead: [] });
+      const quats = fields.map((i) => type(i) === "quat");
+      const at: number[] = [];
+      let width = 0;
+      for (const q of quats) {
+        at.push(width);
+        width += q ? 4 : 1;
+      }
+      this.recorders.set(h, { fields, bools: fields.map((i) => type(i) === "bool"), angles: fields.map((i) => type(i) === "angle"), quats, at, width, live: new Map(), dead: [] });
     }
   }
 
   private trackBytes(r: Recorder): number {
-    return this.ticks * r.fields.length * 8 + TRACK_BYTES;
+    return this.ticks * r.width * 8 + TRACK_BYTES;
   }
 
   /** Records the entities as the state update of `tick` sent them. */
@@ -109,7 +121,7 @@ export class RoomHistory {
         const size = this.trackBytes(r);
         r.dead = r.dead.filter((t) => t.to >= oldest || ((this.bytes -= size), false));
       }
-      const n = r.fields.length;
+      const n = r.width;
       const at = (tick % this.ticks) * n;
       for (const rec of this.entities.ofKind(h.kind)) {
         let track = r.live.get(rec);
@@ -123,7 +135,19 @@ export class RoomHistory {
           track = { rec, from: tick, to: tick, values: new Float64Array(this.ticks * n) };
           r.live.set(rec, track);
         }
-        for (let i = 0; i < n; i++) track.values[at + i] = Number(rec.values[r.fields[i]!]);
+        for (let i = 0; i < r.fields.length; i++) {
+          const v = rec.values[r.fields[i]!];
+          const to = at + r.at[i]!;
+          if (!r.quats[i]) {
+            track.values[to] = Number(v);
+            continue;
+          }
+          const q = v as Quat;
+          track.values[to] = q.x;
+          track.values[to + 1] = q.y;
+          track.values[to + 2] = q.z;
+          track.values[to + 3] = q.w;
+        }
         track.to = tick;
       }
     }
@@ -156,14 +180,16 @@ export class RoomHistory {
         out.set(id, a);
         continue;
       }
-      const x = a as unknown as Record<string, number>;
-      const y = b as unknown as Record<string, number>;
+      const x = a as unknown as Record<string, unknown>;
+      const y = b as unknown as Record<string, unknown>;
       const e: Record<string, unknown> = { id };
       h.fields.forEach((name, i) => {
         if (r.bools[i]) e[name] = x[name];
+        else if (r.quats[i]) e[name] = nlerp(x[name] as Quat, y[name] as Quat, f);
         else {
-          const d = y[name]! - x[name]!;
-          e[name] = x[name]! + (r.angles[i] ? shortArc(d) : d) * f;
+          const from = x[name] as number;
+          const d = (y[name] as number) - from;
+          e[name] = from + (r.angles[i] ? shortArc(d) : d) * f;
         }
       });
       out.set(id, Object.freeze(e) as PastEntity);
@@ -184,13 +210,15 @@ export class RoomHistory {
 
   private recorded(h: History, r: Recorder, tick: number): Map<number, PastEntity> {
     const out = new Map<number, PastEntity>();
-    const at = (tick % this.ticks) * r.fields.length;
+    const at = (tick % this.ticks) * r.width;
     const add = (track: Track) => {
       if (track.from > tick || track.to < tick) return;
       const e: Record<string, unknown> = { id: track.rec.id };
       r.fields.forEach((_, i) => {
-        const v = track.values[at + i]!;
-        e[h.fields[i]!] = r.bools[i] ? v !== 0 : v;
+        const from = at + r.at[i]!;
+        const v = track.values[from]!;
+        if (r.quats[i]) e[h.fields[i]!] = Object.freeze({ x: v, y: track.values[from + 1]!, z: track.values[from + 2]!, w: track.values[from + 3]! });
+        else e[h.fields[i]!] = r.bools[i] ? v !== 0 : v;
       });
       out.set(track.rec.id, Object.freeze(e) as PastEntity);
     };
@@ -203,4 +231,15 @@ export class RoomHistory {
 // The client's interpolation takes angle differences the same way; the room can't import it.
 function shortArc(d: number): number {
   return d - 2 * Math.PI * Math.round(d / (2 * Math.PI));
+}
+
+// As the client's interpolation draws a quat, the short way round.
+function nlerp(a: Quat, b: Quat, t: number): Quat {
+  const s = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0 ? -1 : 1;
+  const x = a.x + (s * b.x - a.x) * t;
+  const y = a.y + (s * b.y - a.y) * t;
+  const z = a.z + (s * b.z - a.z) * t;
+  const w = a.w + (s * b.w - a.w) * t;
+  const n = Math.hypot(x, y, z, w);
+  return Object.freeze({ x: x / n, y: y / n, z: z / n, w: w / n });
 }

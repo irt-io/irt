@@ -59,4 +59,4 @@ room.addEventListener("reconnecting", () => {
 
 - [`RoomClient.voice`](/docs/client/room-client/voice)
 - [`peers` event](/docs/client/room-client/peers-event)
-- [Proximity voice](/docs/room/guides/voice#client)
+- [Voice chat](/docs/room/guides/voice#client)

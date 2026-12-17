@@ -68,7 +68,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Match = entity("match", { home: "u8", away: "u8", clock: "u16" });
 const schema = defineSchema({ state: Match });
 
-const room = await connect("final", { schema });
+const room = await connect("https://rooms.irt.io/my-game/final", { schema });
 
 room.entities.onChange(schema.state, (match, changed) => {
   if (changed.includes("home") || changed.includes("away")) console.log(`${match.home} : ${match.away}`);

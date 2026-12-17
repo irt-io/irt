@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type BuildManifest, defineSchema, type LobbySettings, manifestKinds, type ManifestRoomType, type ResolvedLobby, resolveLobby, type RoomTypeSettings, type Schema } from "@irtio/protocol";
+import { type BuildManifest, defineSchema, manifestKinds, type ManifestRoomType, type NativeLobbySettings, type ResolvedLobby, resolveLobby, type RoomTypeSettings, type Schema } from "@irtio/protocol";
 import { decodeFrame, encodeFrame, FrameReader, type HostFrame, type ParentFrame, type RoomAddress } from "./frames.js";
 import type { Clock } from "./host.js";
 import type { ParentedHost } from "./local.js";
@@ -16,7 +16,7 @@ export interface NativeRoomType {
   schema?: Schema;
   /** 1 to 60. Default 20. */
   tickRate?: number;
-  lobby?: LobbySettings | ResolvedLobby;
+  lobby?: NativeLobbySettings | ResolvedLobby;
 }
 
 /** How often the native room core is asked for `stats`, as the native room host sends them. */
@@ -106,7 +106,9 @@ export class NativeHost implements ParentedHost {
   handle(f: ParentFrame): void {
     // The handshake is the shell's, and there is no socket to shake hands over.
     if (this.closed || f.type === "parent-hello") return;
-    const frame = encodeFrame(f);
+    // The native room host speaks version 11, before an `open` carried a handoff's arrival or
+    // the client's network.
+    const frame = encodeFrame(f.type === "open" ? { ...f, handoff: undefined, network: undefined } : f);
     this.call((core) => core.irt_handle(this.input(core, frame), frame.length, this.clock.now(), this.clock.wall()));
   }
 
@@ -176,7 +178,7 @@ export class NativeHost implements ParentedHost {
           : this.clock.setTimeout(() => {
               this.timerAt = -1;
               this.call((core) => core.irt_run(this.clock.now(), this.clock.wall()));
-            }, at - this.clock.now());
+            }, Math.max(0, at - this.clock.now()));
     }
     if (this.rooms.size === 0) {
       this.clock.clearTimeout(this.stats);

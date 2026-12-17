@@ -1,0 +1,21 @@
+{
+  "name": "once: a delete that found nothing keeps its key, so a repeat doesn't delete what was written since",
+  "config": {"collections": {"rewards": {}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "player.delete", "player": "ada", "key": "reward", "once": "cleanup:ada:1"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "reward", "value": 1}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r2"}, "request": {"op": "player.delete", "player": "ada", "key": "reward", "once": "cleanup:ada:1"}, "expect": {"ok": true, "result": {"deleted": false, "replayed": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "reward"}, "expect": {"ok": true, "result": {"value": 1, "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "gone", "once": "cleanup:ada:2"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "gone", "value": 2}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "gone", "once": "cleanup:ada:2"}, "expect": {"ok": true, "result": {"deleted": false, "replayed": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "other", "once": "cleanup:ada:2"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.get", "player": "ada", "key": "gone"}, "expect": {"ok": true, "result": {"value": 2, "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "rewards", "id": "chest", "once": "cleanup:chest"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.put", "collection": "rewards", "id": "chest", "value": 1}, "expect": {"ok": true, "result": {"id": "chest", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r2"}, "request": {"op": "entry.delete", "collection": "rewards", "id": "chest", "once": "cleanup:chest"}, "expect": {"ok": true, "result": {"deleted": false, "replayed": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.delete", "collection": "rewards", "id": "chest", "version": 0, "once": "cleanup:chest"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "entry.get", "collection": "rewards", "id": "chest"}, "expect": {"ok": true, "result": {"id": "chest", "value": 1, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1794052800001, "request": {"op": "entry.delete", "collection": "rewards", "id": "chest", "once": "cleanup:chest"}, "expect": {"ok": true, "result": {"deleted": true}}}
+  ]
+}

@@ -1,4 +1,5 @@
 import { readProblem } from "@irtio/protocol";
+import { checkToken, tokenProblem } from "./data.js";
 import { IrtError } from "./error.js";
 import { movedUrl, resolveProject, roomUrl } from "./url.js";
 
@@ -12,6 +13,18 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): 
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     promise.then(resolve, reject);
   });
+}
+
+async function fromFunction(token: () => string | Promise<string>): Promise<string> {
+  let fresh: unknown;
+  try {
+    fresh = await token();
+  } catch (e) {
+    throw new Error(`the token function failed: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+  }
+  const why = tokenProblem(fresh);
+  if (why) throw new Error(`the token function ${why}`);
+  return fresh as string;
 }
 
 /** Each API base's nearest region, asked once a page. */
@@ -44,22 +57,28 @@ export function apiBase(base: string, fetchFn: typeof fetch = (...args) => fetch
 
 /** What every room-wide request takes, as `fetch` takes a `RequestInit`. */
 export interface RoomsInit {
-  /** The project URL, such as `https://rooms.irt.io/my-game/`; the page's `irt-project` meta tag when left out. */
-  project?: string | URL;
-  /** A player token; guests leave it out. */
-  token?: string;
+  /** A player token, or a function that returns one or a Promise of one; guests leave it out. */
+  token?: string | (() => string | Promise<string>);
   /** Aborts the request, rejecting with an AbortError. */
   signal?: AbortSignal;
 }
 
-async function request<T>(init: RoomsInit, method: string, path: (slug: string) => string, body?: (slug: string) => unknown): Promise<{ json: T; project: string }> {
-  const { project, base, slug } = resolveProject(init.project);
+async function request<T>(
+  target: string | URL,
+  init: RoomsInit,
+  method: string,
+  path: (slug: string) => string,
+  body?: (slug: string) => unknown,
+): Promise<{ json: T; project: string }> {
+  const { project, base, slug } = resolveProject(target);
+  checkToken("the request", init.token);
   const headers: Record<string, string> = {};
-  if (init.token) headers.authorization = `Bearer ${init.token}`;
   if (body !== undefined) headers["content-type"] = "application/json";
   const p = path(slug);
   let res: Response;
   try {
+    const token = typeof init.token === "function" ? await untilAborted(fromFunction(init.token), init.signal) : init.token;
+    if (token) headers.authorization = `Bearer ${token}`;
     res = await fetch(`${await untilAborted(apiBase(base), init.signal)}${p}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body(slug)), signal: init.signal });
   } catch (e) {
     if (init.signal?.aborted) throw new IrtError(0, `${method} ${p} was aborted`, String(init.signal.reason ?? ""), "AbortError");
@@ -83,31 +102,34 @@ export interface RoomRef {
 /**
  * Creates a room from the client, for games without a backend, of room `type`, else the build's
  * `default` type. `maxPlayers` caps its connections, from 1 to its size's connection limit; past
- * it, connecting closes with 4003.
+ * it, connecting closes with 4003. `code` is a join code of the game's own, refused with 409 when
+ * a room has it.
  */
 export async function createRoom(
-  init: RoomsInit & { id?: string; type?: string; public?: boolean; joinCode?: boolean; meta?: unknown; maxPlayers?: number } = {},
+  project: string | URL,
+  init: RoomsInit & { id?: string; type?: string; public?: boolean; joinCode?: boolean; code?: string; meta?: unknown; maxPlayers?: number } = {},
 ): Promise<RoomRef> {
-  const { json, project } = await request<{ id: string; joinCode: string | null }>(init, "POST", () => "/v1/rooms", (slug) => ({
+  const { json, project: url } = await request<{ id: string; joinCode: string | null }>(project, init, "POST", () => "/v1/rooms", (slug) => ({
     project: slug,
     id: init.id,
     type: init.type,
     public: init.public,
     joinCode: init.joinCode,
+    code: init.code,
     meta: init.meta,
     maxPlayers: init.maxPlayers,
   }));
-  return { id: json.id, url: roomUrl(project, json.id), joinCode: json.joinCode };
+  return { id: json.id, url: roomUrl(url, json.id), joinCode: json.joinCode };
 }
 
 /**
  * Returns the URL of the room a join code names, in any case and with surrounding spaces
  * ignored. Rejects with a NotFoundError, status 404, when no room has the code.
  */
-export async function joinByCode(code: string, init: RoomsInit = {}): Promise<string> {
+export async function joinByCode(project: string | URL, code: string, init: RoomsInit = {}): Promise<string> {
   const normal = code.trim().toUpperCase();
-  const { json, project } = await request<{ room: string }>(init, "GET", (slug) => `/v1/codes/${encodeURIComponent(slug)}/${encodeURIComponent(normal)}`);
-  return roomUrl(project, json.room);
+  const { json, project: url } = await request<{ room: string }>(project, init, "GET", (slug) => `/v1/codes/${encodeURIComponent(slug)}/${encodeURIComponent(normal)}`);
+  return roomUrl(url, json.room);
 }
 
 /**
@@ -117,14 +139,17 @@ export async function joinByCode(code: string, init: RoomsInit = {}): Promise<st
  * `meta` and this call's `maxPlayers`. The room's slot is held for 10 seconds for this client to
  * connect. Needs `players.quickJoin`.
  */
-export async function quickJoin(init: RoomsInit & { type?: string; meta?: Record<string, unknown>; maxPlayers?: number } = {}): Promise<RoomRef> {
-  const { json, project } = await request<{ id: string; joinCode: string | null }>(init, "POST", () => "/v1/quick-join", (slug) => ({
+export async function quickJoin(
+  project: string | URL,
+  init: RoomsInit & { type?: string; meta?: Record<string, unknown>; maxPlayers?: number } = {},
+): Promise<RoomRef> {
+  const { json, project: url } = await request<{ id: string; joinCode: string | null }>(project, init, "POST", () => "/v1/quick-join", (slug) => ({
     project: slug,
     type: init.type,
     meta: init.meta,
     maxPlayers: init.maxPlayers,
   }));
-  return { id: json.id, url: roomUrl(project, json.id), joinCode: json.joinCode };
+  return { id: json.id, url: roomUrl(url, json.id), joinCode: json.joinCode };
 }
 
 /** A room in the public list. `maxPlayers` is its own player limit, else its size's connection limit. */
@@ -138,8 +163,8 @@ export interface PublicRoom {
 }
 
 /** Lists the project's active public rooms, of room `type` when given. */
-export async function listPublic(init: RoomsInit & { type?: string } = {}): Promise<PublicRoom[]> {
+export async function listPublic(project: string | URL, init: RoomsInit & { type?: string } = {}): Promise<PublicRoom[]> {
   const type = init.type ? `&type=${encodeURIComponent(init.type)}` : "";
-  const { json, project } = await request<{ rooms: Omit<PublicRoom, "url">[] }>(init, "GET", (slug) => `/v1/rooms/${encodeURIComponent(slug)}?public${type}`);
-  return json.rooms.map((r) => ({ ...r, url: roomUrl(project, r.id) }));
+  const { json, project: url } = await request<{ rooms: Omit<PublicRoom, "url">[] }>(project, init, "GET", (slug) => `/v1/rooms/${encodeURIComponent(slug)}?public${type}`);
+  return json.rooms.map((r) => ({ ...r, url: roomUrl(url, r.id) }));
 }

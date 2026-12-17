@@ -32,7 +32,7 @@ defineRoom({
 
 ### Return value
 
-None, or a `Promise`, which the room doesn't wait for.
+None, or a `Promise`. A room about to hibernate or go to sleep waits up to 5 seconds for it, and for the data calls it started, awaited or not; otherwise the room doesn't wait for it.
 
 ### Exceptions
 

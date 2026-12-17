@@ -1,7 +1,7 @@
 import { testRoom } from "@irtio/testing";
 import { encodeChanges, encodeClient } from "@irtio/protocol";
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { defineCalls, defineRoom, defineSchema, entity, PRESENCE_GRACE, type RoomEntity } from "./index.js";
+import { call, defineCalls, defineRoom, defineSchema, entity, PRESENCE_GRACE, type RoomEntity } from "./index.js";
 
 const Cursor = entity("cursor", { x: "f32", y: "f32", color: "u8" }, { writable: ["x", "y"] });
 const Card = entity("card", { x: "f32", face: "u8" }, { writable: ["x"] });
@@ -175,6 +175,156 @@ describe("ownership", () => {
     expect(() => (card!.x = 8)).toThrow(/owner, which is the room/);
   });
 
+  describe("moving an entity's owner", () => {
+    const Pen = entity("pen", { x: "f32", y: "f32", ink: "u8" }, { writable: ["x", "y"] });
+    const pens = defineSchema({ entities: [Pen], calls: defineCalls({ pass: call({ to: "string", bump: "f32" }), juggle: call() }) });
+    const penRoom = (tickRate: number | undefined, interest: boolean) =>
+      testRoom(
+        defineRoom({
+          schema: pens,
+          tickRate,
+          ...(interest && { interest: { keysOf: () => ["all"], subscriptionsOf: () => ["all"] } }),
+          onJoin(conn, { room: r }) {
+            if (r.entities.count === 0) r.entities.create(Pen, { x: 1 }, { owner: conn.player });
+          },
+          writes: {
+            pen(write) {
+              return write.x === 50 ? undefined : write;
+            },
+          },
+          calls: {
+            pass({ to, bump }, { room: r }) {
+              const pen = [...r.entities.all(Pen)][0]!;
+              r.entities.setOwner(pen, to === "" ? undefined : to);
+              pen.x += bump;
+              if (bump !== 0) pen.ink += 1;
+            },
+            juggle(_args, { room: r }) {
+              const pen = [...r.entities.all(Pen)][0]!;
+              const owner = r.entities.ownerOf(pen);
+              r.entities.setOwner(pen, "bob");
+              r.entities.setOwner(pen, owner);
+              pen.x += 4;
+            },
+          },
+        }),
+      );
+    const players = async (room: ReturnType<typeof penRoom>) => [await room.connect({ player: "alice" }), await room.connect({ player: "bob" }), await room.connect({ player: "carol" })] as const;
+
+    it("sends a former owner without access none of the restricted fields it could write", async () => {
+      const Hand = entity("hand", { cards: "u8", shown: "u8" }, { writable: ["cards", "shown"], restricted: ["cards"] });
+      const room = testRoom(
+        defineRoom({
+          schema: defineSchema({ entities: [Hand], calls: defineCalls({ pass: call() }) }),
+          onJoin(conn, { room: r }) {
+            if (r.entities.count === 0) r.entities.create(Hand, { cards: 9, shown: 1 }, { owner: conn.player });
+          },
+          calls: {
+            pass(_args, { room: r }) {
+              r.entities.setOwner([...r.entities.all(Hand)][0]!, "bob");
+            },
+          },
+        }),
+      );
+      const alice = await room.connect({ player: "alice" });
+      const bob = await room.connect({ player: "bob" });
+      const [hand] = alice.mine(Hand);
+      hand!.shown = 3;
+      hand!.cards = 4;
+      await room.settle();
+      const seen: number[] = [];
+      alice.client.entities.onChange(Hand, (h, fields) => fields.includes("cards") && seen.push(h.cards));
+      await room.settle(alice.client.calls.pass());
+      expect(bob.view(Hand)).toEqual([expect.objectContaining({ cards: 4, shown: 3 })]);
+      expect(alice.view(Hand)).toEqual([expect.objectContaining({ cards: 0, shown: 3 })]);
+      expect(seen).toEqual([0]);
+    });
+
+    for (const tickRate of [undefined, 20]) {
+      for (const interest of [false, true]) {
+        const where = `${tickRate ? "with" : "without"} ticks, ${interest ? "with" : "without"} interest`;
+
+        it(`sends the former owner the room's write made as ownership moves, ${where}`, async () => {
+          const room = penRoom(tickRate, interest);
+          const [alice, bob, carol] = await players(room);
+          const changed: string[][] = [];
+          alice.client.entities.onChange(Pen, (_pen, fields) => changed.push(fields));
+          await room.settle(alice.client.calls.pass({ to: "bob", bump: 4 }));
+          for (const c of [alice, bob, carol]) expect(c.view(Pen)).toEqual([expect.objectContaining({ x: 5, y: 0, ink: 1 })]);
+          // The room's y with the owner op, and x and ink with the update's changes.
+          expect(changed).toEqual([["y"], ["x", "ink"]]);
+          expect(alice.mine(Pen)).toEqual([]);
+          await room.settle(bob.client.calls.pass({ to: "carol", bump: 4 }));
+          for (const c of [alice, bob, carol]) expect(c.view(Pen)).toEqual([expect.objectContaining({ x: 9, ink: 2 })]);
+        });
+
+        it(`sends the former owner the room's values over a write refused as ownership moves, ${where}`, async () => {
+          const room = penRoom(tickRate, interest);
+          const [alice, bob, carol] = await players(room);
+          const [pen] = alice.mine(Pen);
+          // The handler refuses the whole write.
+          pen!.x = 50;
+          pen!.y = 7;
+          await room.settle(alice.client.calls.pass({ to: "bob", bump: 0 }));
+          for (const c of [alice, bob, carol]) expect(c.view(Pen)).toEqual([expect.objectContaining({ x: 1, y: 0 })]);
+        });
+
+        it(`sends the former owner the room's values over a write that reaches the room after the move, ${where}`, async () => {
+          const room = penRoom(tickRate, interest);
+          const [alice, bob, carol] = await players(room);
+          const [pen] = alice.mine(Pen);
+          pen!.x = 20;
+          await room.settle(bob.client.calls.pass({ to: "", bump: 0 }));
+          await room.settle();
+          const x = (room.live.entities.get(pen!.id) as unknown as { x: number }).x;
+          for (const c of [alice, bob, carol]) expect(c.view(Pen)[0]!.x).toBe(x);
+        });
+
+        it(`sends the former owner a bytes field patched as ownership moves whole, over a refused write, ${where}`, async () => {
+          const Slate = entity("slate", { data: "bytes" }, { writable: ["data"] });
+          const room = testRoom(
+            defineRoom({
+              schema: defineSchema({ entities: [Slate], calls: defineCalls({ pass: call() }) }),
+              tickRate,
+              ...(interest && { interest: { keysOf: () => ["all"], subscriptionsOf: () => ["all"] } }),
+              onJoin(conn, { room: r }) {
+                if (r.entities.count === 0) r.entities.create(Slate, { data: new Uint8Array(16) }, { owner: conn.player });
+              },
+              writes: {
+                slate() {
+                  return undefined;
+                },
+              },
+              calls: {
+                pass(_args, { room: r }) {
+                  const slate = [...r.entities.all(Slate)][0]!;
+                  r.entities.setOwner(slate, "bob");
+                  slate.patch("data", 0, new Uint8Array([9]));
+                },
+              },
+            }),
+          );
+          const alice = await room.connect({ player: "alice" });
+          const bob = await room.connect({ player: "bob" });
+          alice.mine(Slate)[0]!.data = new Uint8Array(16).fill(7);
+          await room.settle(alice.client.calls.pass());
+          const want = new Uint8Array(16);
+          want[0] = 9;
+          for (const c of [alice, bob]) expect([...(c.client.entities.all(Slate).next().value!.data as Uint8Array)]).toEqual([...want]);
+        });
+
+        it(`corrects an owner the entity left and came back to in one update, ${where}`, async () => {
+          const room = penRoom(tickRate, interest);
+          const [alice, bob, carol] = await players(room);
+          await room.settle(bob.client.calls.juggle());
+          for (const c of [alice, bob, carol]) expect(c.view(Pen)[0]!.x).toBe(5);
+          expect(alice.mine(Pen)).toHaveLength(1);
+          alice.expectCorrected(alice.mine(Pen)[0]!.id, "x");
+        });
+      }
+    }
+  });
+
   it("gives a player an entity of a kind with no writable fields, and refuses its writes", async () => {
     const room = testRoom(
       defineRoom({ tickRate: 20,
@@ -245,6 +395,54 @@ describe("ownership", () => {
     await room.host.tick();
     expect(alice.mine(Cursor)).toHaveLength(1);
     expect(alice.view(Cursor)).toHaveLength(1);
+  });
+
+  it("tells a write handler how long since the room applied that connection's last writes to the entity", async () => {
+    const seen: string[] = [];
+    const room = testRoom(
+      defineRoom({
+        ...cursors,
+        writes: {
+          cursor(write, { elapsed }) {
+            seen.push(`${JSON.stringify(write)} ${elapsed}`);
+            return write.x === -1 ? undefined : write;
+          },
+        },
+      }),
+    );
+    const alice = await room.connect({ player: "alice" });
+    await room.host.tick();
+    const cursor = () => alice.mine(Cursor)[0]!;
+    cursor().x = 1;
+    await room.host.tick(2);
+    // Writes bunched into one apply, one message or several, reach the handler as one.
+    const raw = (changes: { field: number; value: number }[]) => encodeClient({ type: "write", writes: [{ id: cursor().id, changes: encodeChanges(Cursor, changes) }] });
+    alice.client.sendRaw(raw([{ field: 0, value: 2 }]), false);
+    alice.client.sendRaw(raw([{ field: 1, value: 7 }]), false);
+    await room.host.tick(3);
+    // A rejected write isn't applied, so the next one counts from the last applied.
+    cursor().x = -1;
+    await room.host.tick(2);
+    cursor().x = 3;
+    await room.host.tick(2);
+    alice.drop();
+    await alice.reconnected();
+    cursor().x = 4;
+    await room.host.tick(2);
+    cursor().x = 5;
+    await room.host.tick(2);
+    const live = [...room.live.entities.all(Cursor)][0]!;
+    room.live.entities.setOwner(live, undefined);
+    room.live.entities.setOwner(live, "alice");
+    await room.host.tick(2);
+    cursor().x = 6;
+    await room.host.tick(2);
+    const [x2y7, rejected, x3, ...rest] = seen.slice(1);
+    expect(seen[0]).toBe('{"x":1} undefined');
+    expect(x2y7).toMatch(/^\{"x":2,"y":7\} 100(\.0*1)?$/);
+    expect([rejected, x3]).toEqual(['{"x":-1} 150', '{"x":3} 250']);
+    // Reconnecting, or being given the entity again, starts over.
+    expect(rest).toEqual(['{"x":4} undefined', '{"x":5} 100', '{"x":6} undefined']);
   });
 
   it("logs and rejects a write when its write handler throws", async () => {
@@ -323,6 +521,93 @@ describe("ownership", () => {
   });
 });
 
+describe("stale writes", () => {
+  /** Alice's raw write of the card's x, numbered `seq`, as a client that had applied update `update` sends it. */
+  const write = (id: number, x: number, seq: number, update?: number) =>
+    encodeClient({ type: "write", writes: [{ id, changes: encodeChanges(Card, [{ field: 0, value: x }]) }], seq, update });
+
+  async function cardRoom() {
+    const room = testRoom(cursors);
+    const alice = await room.connect({ player: "alice" });
+    alice.send({ card: true });
+    await room.host.tick();
+    alice.send({ give: "alice" });
+    await room.host.tick();
+    const card = [...room.live.entities.all(Card)][0]!;
+    return { room, alice, card };
+  }
+
+  it("drops a write sent before the update that moved its entity, and corrects the owner", async () => {
+    const { room, alice, card } = await cardRoom();
+    const before = alice.client.update;
+    room.live.entities.setOwner(card, "bob");
+    await room.host.tick();
+    room.live.entities.setOwner(card, "alice");
+    await room.host.tick();
+    alice.client.sendRaw(write(card.id, 99, 100, before), false);
+    await room.host.tick();
+    expect(card.x).toBe(0);
+    alice.expectCorrected(card.id, "x");
+    alice.client.sendRaw(write(card.id, 5, 101, alice.client.update), false);
+    await room.host.tick();
+    expect(card.x).toBe(5);
+  });
+
+  it("refuses nothing for an owner that came back between two updates", async () => {
+    const { room, alice, card } = await cardRoom();
+    const before = alice.client.update;
+    room.live.entities.setOwner(card, "bob");
+    room.live.entities.setOwner(card, "alice");
+    await room.host.tick();
+    alice.client.sendRaw(write(card.id, 7, 100, before), false);
+    await room.host.tick();
+    expect(card.x).toBe(7);
+  });
+
+  it("stamps a change a join's update carries with that update, between ticks", async () => {
+    const { room, alice, card } = await cardRoom();
+    const before = alice.client.update;
+    room.live.entities.setOwner(card, "bob");
+    // Bob's join flushes the change before the next tick, under an update number of its own.
+    await room.connect({ player: "bob" });
+    room.live.entities.setOwner(card, "alice");
+    await room.host.tick();
+    expect(alice.client.update).toBeGreaterThan(before + 1);
+    alice.client.sendRaw(write(card.id, 8, 100, before + 1), false);
+    await room.host.tick();
+    expect(card.x).toBe(0);
+  });
+
+  it("checks a write again when the tick applies it", async () => {
+    const { room, alice, card } = await cardRoom();
+    alice.client.sendRaw(write(card.id, 9, 100, alice.client.update), false);
+    await room.host.advance(1);
+    room.live.entities.setOwner(card, "bob");
+    await room.connect({ player: "bob" });
+    room.live.entities.setOwner(card, "alice");
+    await room.host.tick();
+    expect(card.x).toBe(0);
+  });
+
+  it("applies a write of protocol 9, which names no update, as before", async () => {
+    const { room, alice, card } = await cardRoom();
+    room.live.entities.setOwner(card, "bob");
+    await room.host.tick();
+    room.live.entities.setOwner(card, "alice");
+    await room.host.tick();
+    alice.client.sendRaw(write(card.id, 4, 100), false);
+    await room.host.tick();
+    expect(card.x).toBe(4);
+  });
+
+  it("closes a connection with 4006 for an entity message, which only native rooms take", async () => {
+    const { room, alice, card } = await cardRoom();
+    alice.client.sendRaw(encodeClient({ type: "message", flags: 0, entity: card.id, payload: new Uint8Array([1]) }), false);
+    await room.host.tick();
+    expect(alice.closedWith).toBe(4006);
+  });
+});
+
 describe("declaring writable fields", () => {
   it("rejects a writable field the kind doesn't have", () => {
     expect(() => entity("bad", { x: "f32" }, { writable: ["y" as "x"] })).toThrow(/lists y as writable/);
@@ -339,8 +624,8 @@ describe("declaring writable fields", () => {
   });
 });
 
-describe("owner-only fields", () => {
-  const Car = entity("car", { x: "f32", vx: "f32", laps: "u8" }, { ownerOnly: ["vx"] });
+describe("restricted fields without audiences", () => {
+  const Car = entity("car", { x: "f32", vx: "f32", laps: "u8" }, { restricted: ["vx"] });
   const Cars = defineSchema({ entities: [Car] });
   const race = (interest: boolean) =>
     defineRoom({ tickRate: 20,
@@ -379,20 +664,37 @@ describe("owner-only fields", () => {
       for (const c of owned(alice)) expect(c.vx).toBe(live(c.id as number).vx);
       await room.host.tick(2);
       for (const c of owned(alice)) expect(c.vx).toBe(live(c.id as number).vx);
-      // Bob keeps the values he had while it was his, and gets no more.
+      // Bob lost access with ownership, so he holds the default.
       const was = others(bob)[0]!;
+      expect(was.vx).toBe(0);
       await room.host.tick(2);
       const now = bob.view(Car).find((c) => c.id === was.id)!;
-      expect(now.vx).toBe(was.vx);
+      expect(now.vx).toBe(0);
       expect(now.x).toBe(live(now.id as number).x);
     });
   }
 
-  it("change the schema hash only for kinds that use them", () => {
+  it("change the schema hash only for kinds that use them, as owner-only fields did", () => {
     const plain = defineSchema({ entities: [entity("car", { x: "f32", vx: "f32", laps: "u8" })] });
     expect(plain.hash).not.toBe(Cars.hash);
-    expect(defineSchema({ entities: [Wall] }).hash).toBe(defineSchema({ entities: [entity("wall", { x: "f32" }, { ownerOnly: [] })] }).hash);
-    expect(() => defineSchema({ state: entity("s", { a: "u8" }, { ownerOnly: ["a"] }) })).toThrow(/shared state/);
+    // The hash this schema had when vx was owner-only, so builds and their clients keep theirs.
+    expect(Cars.hash).toBe(0x8a9500c9d51aa034n);
+    expect(defineSchema({ entities: [Wall] }).hash).toBe(defineSchema({ entities: [entity("wall", { x: "f32" }, { restricted: [] })] }).hash);
+  });
+
+  it("take ownerOnly as restricted's old name, with the same hash, but not beside restricted", () => {
+    const old = entity("car", { x: "f32", vx: "f32", laps: "u8" }, { ownerOnly: ["vx"] });
+    expect(old.restricted).toBe(true);
+    expect(defineSchema({ entities: [old] }).hash).toBe(Cars.hash);
+    expect(() => entity("car", { vx: "f32" }, { ownerOnly: ["vx"], restricted: ["vx"] })).toThrow("car gives both restricted and ownerOnly, its old name; give only restricted");
+  });
+
+  it("refuse kinds no connection could have access to", () => {
+    expect(() => entity("car", { vx: "f32" }, { restricted: ["nope" as never] })).toThrow("car lists nope as restricted but has no such field");
+    expect(() => defineSchema({ state: entity("s", { a: "u8" }, { restricted: ["a"] }) })).toThrow(/shared state/);
+    expect(() => defineSchema({ private: entity("p", { a: "u8" }, { restricted: ["a"] }) })).toThrow(/private state, which only its player is sent; it can't have restricted fields/);
+    expect(() => defineSchema({ input: entity("i", { a: "u8" }, { restricted: ["a"] }) })).toThrow(/input kind, which has no owner; it can't have writable or restricted fields/);
+    expect(() => entity("pile", { a: "u8" }, { hidden: true, restricted: ["a"] })).toThrow(/pile is hidden/);
   });
 });
 

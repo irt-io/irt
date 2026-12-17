@@ -102,7 +102,7 @@ The room deals each player a hand in `onJoin()`, before `connect()` resolves. Th
 // hand.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("table-3");
+const room = await connect("https://rooms.irt.io/my-game/table-3");
 
 room.addEventListener("message", ({ data }) => {
   const m = data as { type?: string; cards?: string[] };

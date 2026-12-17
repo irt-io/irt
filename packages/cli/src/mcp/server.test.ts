@@ -34,6 +34,30 @@ function reply(method: string, url: string, body: unknown): { status: number; js
         status: 200,
         json: { slug: "demo", name: "Demo", region: "eu", liveBuild: "b2", settings: { rooms: { buildUpdate: "hibernate" } }, declaredBy: {} },
       };
+    case "GET /projects/demo/build-jobs":
+      return { status: 200, json: { jobs: [{ id: "j1", kind: "deploy", state: "failed", sha: "a1b2c3d4e5", error: "the build exited with 1" }] } };
+    case "GET /projects/demo/build-jobs/j1/log":
+      return {
+        status: 200,
+        json: {
+          lines: query.get("after") === "0" ? [{ seq: 1, at: "2026-12-01T10:00:03Z", step: "build", line: "error TS2304" }] : [],
+          next: 1,
+          state: "failed",
+          truncated: false,
+        },
+      };
+    case "GET /projects/demo/build-jobs/j1/tests":
+      return {
+        status: 200,
+        json: {
+          tests: [
+            { file: "src/room.test.ts", name: "race > counts a lap", status: "failed", message: "expected 2 to be 3" },
+            { file: "src/room.test.ts", name: "race > starts", status: "passed", message: null },
+          ],
+        },
+      };
+    case "POST /projects/demo/build-jobs":
+      return { status: 201, json: { id: "j2", sha: (body as { sha?: string })?.sha ?? "f00dfacebead", state: "queued", error: null } };
     case "GET /projects/demo/builds":
       return {
         status: 200,
@@ -148,8 +172,11 @@ const READ_TOOLS = [
   "tail_logs",
   "usage",
   "list_bans",
+  "list_build_jobs",
+  "get_build_job_log",
+  "get_build_job_tests",
 ];
-const WRITE_TOOLS = ["create_room", "delete_room", "send_room_message", "fetch_room", "make_build_live", "ban_player", "unban_player"];
+const WRITE_TOOLS = ["create_room", "delete_room", "send_room_message", "fetch_room", "start_build_job", "make_build_live", "ban_player", "unban_player"];
 
 describe("tools", () => {
   it("offers only read-only tools, and says how to turn on writes, unless writes are allowed", async () => {
@@ -296,6 +323,30 @@ describe("write tools", () => {
     const deleted = await call("delete_room", { id: "r1" });
     expect(deleted.text).toBe("deleted room r1 of demo");
     expect(deleted.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /projects/demo/rooms/r1"]);
+  });
+
+  it("lists build jobs and reads a job's log", async () => {
+    const { call } = await connect();
+    const jobs = JSON.parse((await call("list_build_jobs")).text);
+    expect(jobs[0].error).toBe("the build exited with 1");
+    const log = await call("get_build_job_log", { id: "j1" });
+    expect(log.text).toBe("2026-12-01T10:00:03Z build error TS2304\n\n[next: 1; the job failed]");
+    expect(log.calls.map((c) => c.path)).toEqual(["/projects/demo/build-jobs/j1/log?after=0"]);
+  });
+
+  it("reads a build job's tests, failures first", async () => {
+    const { call } = await connect();
+    const r = await call("get_build_job_tests", { id: "j1" });
+    expect(r.text).toBe("✗ src/room.test.ts › race > counts a lap\n    expected 2 to be 3\n✓ src/room.test.ts › race > starts");
+  });
+
+  it("starts a build job of the branch's head or of a commit", async () => {
+    const { call } = await connect({ allowWrites: true });
+    const head = await call("start_build_job");
+    expect(head.text).toContain("build job j2 of demo is queued, building f00dfac");
+    expect(head.calls[0]!.body).toEqual({});
+    const commit = await call("start_build_job", { sha: "abc1234" });
+    expect(commit.calls[0]!.body).toEqual({ sha: "abc1234" });
   });
 
   it("makes a build live and bans a player for a while", async () => {

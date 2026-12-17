@@ -43,7 +43,7 @@ The client shows a player's seat as empty once they have left the room, not when
 // seats.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("table-8");
+const room = await connect("https://rooms.irt.io/my-game/table-8");
 
 room.presence.addEventListener("change", ({ entry, changed }) => {
   if (changed.includes("connected") && !entry.connected) console.log(`holding ${entry.name || entry.player}'s seat`);

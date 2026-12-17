@@ -71,3 +71,36 @@ describe("errors", () => {
     expect(errors).toEqual([]);
   });
 });
+
+describe("the message rate limit", () => {
+  const counting = () => {
+    let heard = 0;
+    const def = defineRoom({
+      onMessage() {
+        heard++;
+      },
+    });
+    return { def, heard: () => heard };
+  };
+
+  it("passes 80 messages a second sent in bursts that arrive early or late", async () => {
+    const { def, heard } = counting();
+    const room = testRoom(def);
+    const alice = await room.connect({ player: "alice" });
+    for (const gap of [650, 1350, 700, 1300, 650]) {
+      for (let i = 0; i < 80; i++) alice.client.send(i);
+      await room.host.advance(gap);
+    }
+    expect(alice.events.filter((e) => e.startsWith("reconnecting"))).toEqual([]);
+    expect(heard()).toBe(400);
+  });
+
+  it("closes a connection with 4005 past 240 messages at once", async () => {
+    const room = testRoom(counting().def);
+    const alice = await room.connect({ player: "alice" });
+    await room.host.advance(1000);
+    for (let i = 0; i < 241; i++) alice.client.send(i);
+    await room.host.advance(10);
+    expect(alice.events.filter((e) => e.startsWith("reconnecting"))).toEqual(["reconnecting 4005"]);
+  });
+});

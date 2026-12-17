@@ -75,8 +75,10 @@ export function tokenFor(player: { id: string; name: string }, room?: string): P
 
 `keyId` puts the key's ID in the token's `kid`. `room` and `meta` are
 optional. The token lasts 24 hours unless
-`lifetime` sets fewer seconds; the client SDK reconnects with the same
-token, so a short lifetime ends a long session at its next reconnect.
+`lifetime` sets fewer seconds. A client given the token as a string
+reconnects with that same token, so a short lifetime ends a long session
+at its next reconnect; give the client a function instead, as
+[Giving the client a token](#giving-the-client-a-token) shows.
 `playerToken()` throws a `TypeError` for a player ID, `meta` or lifetime
 the router would refuse. Any JWT library that does HS256 works too, with
 the secret's UTF-8 bytes as the key, the key's ID as `kid` and the
@@ -86,9 +88,98 @@ Tokens signed before 26 November 2026 name the project in `prj` alone
 and have no `kid`. They're still accepted; sign new tokens with `aud`
 and `kid`. `playerToken()` writes `prj` as well as `aud`.
 
-Hand the token to your client, which passes it to the client SDK when it
-connects. A token that is invalid or expired closes the connection with
-close code 4001.
+## Giving the client a token
+
+Your page gets the token from your backend and passes it to
+[`connect()`](/docs/client/connect) as `token`. A token that is invalid
+or expired closes the connection with close code 4001.
+
+The router checks the token each time the client connects or
+reconnects. So that a page can stay open longer than one token lasts,
+pass a function as `token`. The client calls it on every connect and
+reconnect and sends what it returns, a string or a `Promise` that
+resolves with one:
+
+```ts
+// join-with-session.ts
+import { connect } from "@irtio/client";
+
+async function freshToken(): Promise<string> {
+  // Your backend checks the player's session and signs a token with playerToken()
+  const res = await fetch("/api/irt-token", { method: "POST" });
+  if (!res.ok) throw new Error(`the token endpoint answered ${res.status}`);
+  return res.text();
+}
+
+const room = await connect("https://rooms.irt.io/my-game/main", { token: freshToken });
+console.log(`joined as ${room.player}`);
+```
+
+An empty string or anything other than a string counts as a failure,
+as a throw or a rejection does. If it fails on the first connect,
+`connect()` rejects with an `IrtError` named `NetworkError`, with what
+it threw as `cause`. On a reconnect, the client counts it as a failed
+attempt and tries again with backoff, 250 ms doubling up to 10 seconds,
+until the function succeeds or the page closes the client. A function
+that never returns ends the first connect at `connect()`'s `timeout`,
+with a `TimeoutError`; on a reconnect it counts toward the 15 seconds
+the client gives a reconnect, after which it tries again. The client's
+player data, collection and leaderboard calls call it too, at most
+once for each call, and give up on it after 10 seconds.
+
+Pass the function itself, not a `Promise`: `token: freshToken`, not
+`token: freshToken()`. `connect()` rejects with a `TypeError` for a
+`token` that is neither a string nor a function.
+
+## Tokens under `irt dev`
+
+[`irt dev`](/docs/tools/cli#irt-dev---port-7350---no-watch---reset) verifies
+player tokens with a signing key of its own, which it generates on its
+first start in the project's `.irt/data/signing-key`, as base64 text,
+and keeps across restarts. It prints the key when it starts:
+
+```text
+irt dev: sign player tokens with the dev signing key 9vJ1x...=, or set IRT_SIGNING_KEYS
+```
+
+Give that key to your backend while it runs against `irt dev`, as
+`IRT_SIGNING_KEY` in the example above, and sign with the slug in
+`irt.config.ts` as `project`. `irt dev` doesn't check `kid`, so `keyId`
+can be left out or kept. The router knows only the project's own
+signing keys, so a token signed with the dev key never works on a
+deployed project.
+
+To verify with a key of your own instead, start `irt dev` with
+`IRT_SIGNING_KEYS`, a comma-separated list of secrets of at least 32
+characters each, with no key IDs. Make the key once and give the same
+one to your backend:
+
+```sh
+export IRT_SIGNING_KEY=$(openssl rand -base64 32)
+IRT_SIGNING_KEYS="$IRT_SIGNING_KEY" npx @irtio/cli dev
+```
+
+Start your backend from the same shell, so it signs with
+`process.env.IRT_SIGNING_KEY` as above.
+
+## Testing tokens locally
+
+[`irt dev`](/docs/tools/cli#irt-dev---port-7350) checks player tokens as
+the router does, against the secrets in the `IRT_SIGNING_KEYS`
+environment variable it starts with: one or more HS256 secrets,
+comma-separated, each at least 32 characters. Without it, `irt dev`
+checks them against a key of its own, kept in `.irt/data/key`, so a
+token signed with one of the project's signing keys closes with 4001.
+Start `irt dev` with the secret your backend signs with:
+
+```sh
+IRT_SIGNING_KEYS="$IRT_SIGNING_KEY" npx irt dev
+```
+
+In PowerShell, set it first: `$env:IRT_SIGNING_KEYS = $env:IRT_SIGNING_KEY`.
+The token's `aud` must be the project's slug from `irt.config.ts`, as
+when deployed; its `kid` doesn't matter locally. Guests are
+unaffected: `irt dev` signs their tokens with its own key either way.
 
 ## Guests
 
@@ -110,19 +201,22 @@ player must come through your backend.
 
 Three more settings let clients manage rooms themselves:
 
-- `players.createRooms`: clients may create rooms and join them by a 6-character
-  join code, and connecting to a room that doesn't exist creates it.
+- `players.createRooms`: clients may create rooms and join them by a join code,
+  and connecting to a room that doesn't exist creates it. With `"createRoom"`,
+  only `createRoom()` creates rooms.
 - `players.listPublic`: clients may list active public rooms, with their player
   count and `meta`. Hibernated rooms have no players and aren't listed.
   With `players.guests` off, listing needs a player token too, unless
   `players.listPublicWithoutToken` is on, which lets anyone list them.
-  Likewise `players.readLeaderboardsWithoutToken` lets anyone read
-  leaderboards with `clientRead: true`.
+  Leaderboards with `clientRead: true` need no token while guests are
+  on, and with guests off `players.readLeaderboardsWithoutToken` lets
+  anyone read them.
 - `players.quickJoin`, off by default: clients may join any public room with
   space whose `meta` matches, or a new public room when none has space. See
   [`quickJoin()`](/docs/client/one-page#room-wide-requests-for-games-without-a-backend).
-  It's for filling rooms with whoever comes; matchmaking by skill, parties
-  and queues is your backend's.
+  It's for filling rooms with whoever comes. Lobbies and parties are room
+  types; see [Lobbies and parties](/docs/room/guides/lobbies). Matchmaking
+  by skill or rating is your backend's.
 
 With `players.createRooms` off, only your backend creates rooms, through the
 [HTTP API](/docs/http#rooms). [Games without a backend](/docs/guides/no-backend)

@@ -55,7 +55,7 @@ The client sets a typing flag while the chat box has text in it, and clears it w
 // typing.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 let typing = false;
 
 export function onInput(text: string): void {

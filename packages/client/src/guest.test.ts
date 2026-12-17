@@ -93,13 +93,88 @@ function mintingRouter() {
 class FakeLocks {
   readonly asked: string[] = [];
   private readonly held = new Map<string, Promise<unknown>>();
-  request(name: string, fn: () => unknown): Promise<unknown> {
+  private readonly busy = new Set<string>();
+  request(name: string, opts: { ifAvailable?: boolean } | (() => unknown), cb?: (lock: object | null) => unknown): Promise<unknown> {
+    const fn = typeof opts === "function" ? opts : cb!;
+    if (typeof opts !== "function" && opts.ifAvailable) {
+      if (this.busy.has(name)) return Promise.resolve(fn(null));
+      this.busy.add(name);
+      const run = Promise.resolve(fn({ name }));
+      void run.finally(() => this.busy.delete(name));
+      return run;
+    }
     this.asked.push(name);
-    const run = (this.held.get(name) ?? Promise.resolve()).then(fn);
+    const run = (this.held.get(name) ?? Promise.resolve()).then(() => fn({ name }));
     this.held.set(name, run.catch(() => {}));
     return run;
   }
 }
+
+describe("duplicated tabs", () => {
+  /** A fresh copy of the client SDK, as another tab loads it, with its own sessionStorage. */
+  async function tab(storage: MemoryStorage) {
+    vi.stubGlobal("sessionStorage", storage);
+    vi.resetModules();
+    return (await import("./index.js")).RoomClient;
+  }
+
+  function copy(storage: MemoryStorage): MemoryStorage {
+    const c = new MemoryStorage();
+    for (const [k, v] of storage.items) c.setItem(k, v);
+    return c;
+  }
+
+  it("mint a new guest when another live tab holds the copied token", async () => {
+    vi.stubGlobal("navigator", { locks: new FakeLocks() });
+    const clock = new TestClock();
+    const r = mintingRouter();
+    const Original = await tab(session);
+    const first = new Original("https://rooms.irt.io/p/r", dev({ clock, dial: r.dial }));
+    await clock.advance(10);
+    expect(first.player).toBe("guest:1");
+
+    const duplicated = copy(session);
+    const Duplicate = await tab(duplicated);
+    const a = new Duplicate("https://rooms.irt.io/p/r", dev({ clock, dial: r.dial }));
+    const b = new Duplicate("https://rooms.irt.io/p/r", dev({ clock, dial: r.dial }));
+    await clock.advance(10);
+    expect([a.player, b.player]).toEqual(["guest:2", "guest:2"]);
+    expect(r.hellos).toEqual(["", "", guestToken("guest:2")]);
+    expect(duplicated.getItem("irt.guest.p")).toBe(guestToken("guest:2"));
+    expect(session.getItem("irt.guest.p")).toBe(guestToken("guest:1"));
+    first.close();
+    a.close();
+    b.close();
+  });
+
+  it("keep the tab's guest when no other live tab holds it, as after a reload", async () => {
+    vi.stubGlobal("navigator", { locks: new FakeLocks() });
+    session.setItem("irt.guest.p", guestToken("guest:kept"));
+    const clock = new TestClock();
+    const r = mintingRouter();
+    const Reloaded = await tab(session);
+    const client = new Reloaded("https://rooms.irt.io/p/r", dev({ clock, dial: r.dial }));
+    await clock.advance(10);
+    expect(r.hellos).toEqual([guestToken("guest:kept")]);
+    expect(client.player).toBe("guest:kept");
+    client.close();
+  });
+
+  it("stay one player with guest: browser", async () => {
+    vi.stubGlobal("navigator", { locks: new FakeLocks() });
+    const clock = new TestClock();
+    const r = mintingRouter();
+    const First = await tab(session);
+    const first = new First("https://rooms.irt.io/p/r", dev({ clock, dial: r.dial, guest: "browser" }));
+    await clock.advance(10);
+    const Second = await tab(copy(session));
+    const second = new Second("https://rooms.irt.io/p/r", dev({ clock, dial: r.dial, guest: "browser" }));
+    await clock.advance(10);
+    expect([first.player, second.player]).toEqual(["guest:1", "guest:1"]);
+    first.close();
+    second.close();
+  });
+});
 
 describe("concurrent guests", () => {
   it("take a Web Lock to mint a browser's guest, so tabs connecting together are one guest", async () => {
@@ -182,8 +257,8 @@ describe("concurrent guests", () => {
       if (url.endsWith("/v1/guest")) return Response.json({ token: guestToken(`data:${++posts}`) });
       return Response.json({ ok: true, result: null });
     });
-    const opts = { project: "https://rooms.irt.io/p/", guest: "browser" as const, fetch: fetch as typeof globalThis.fetch };
-    const players = Promise.all([dataClient(opts).player(), dataClient(opts).player()]);
+    const opts = { guest: "browser" as const, fetch: fetch as typeof globalThis.fetch };
+    const players = Promise.all([dataClient("https://rooms.irt.io/p/", opts).player(), dataClient("https://rooms.irt.io/p/", opts).player()]);
     const room = new RoomClient("https://rooms.irt.io/p/r", dev({ clock, dial: r.dial, guest: "browser" }));
     expect(await players).toEqual(["data:1", "data:1"]);
     await clock.advance(10);
@@ -257,7 +332,7 @@ describe("guests", () => {
       if (auth === `Bearer ${guestToken("guest:expired")}`) return Response.json({ code: "unauthorized" }, { status: 401 });
       return Response.json({ ok: true, result: { value: 1, version: 1 } });
     });
-    const data = dataClient({ project: "https://rooms.irt.io/p/", guest: "tab", fetch: fetch as typeof globalThis.fetch } as DataOptions);
+    const data = dataClient("https://rooms.irt.io/p/", { guest: "tab", fetch: fetch as typeof globalThis.fetch } as DataOptions);
     expect(await data.player()).toBe("guest:1");
     expect(session.getItem("irt.guest.p")).toBe(guestToken("guest:1"));
 
@@ -266,5 +341,33 @@ describe("guests", () => {
     expect(minted).toBe(2);
     expect(session.getItem("irt.guest.p")).toBe(guestToken("guest:2"));
     expect(local.items.size).toBe(0);
+  });
+  it("sends data calls to the nearest region, with the token", async () => {
+    const calls: string[] = [];
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push(`${url} ${new Headers(init?.headers).get("authorization") ?? ""}`.trim());
+      if (url.endsWith("/v1/region")) return Response.json({ region: "eu", connect: "https://eu.rooms.data.test" });
+      if (url.endsWith("/v1/guest")) return Response.json({ token: guestToken("guest:near") });
+      return Response.json({ ok: true, result: { value: 1, version: 1 } });
+    });
+    const data = dataClient("https://rooms.data.test/p/", { fetch: fetch as typeof globalThis.fetch } as DataOptions);
+    await data.playerData.get("save");
+    expect(calls).toEqual([
+      "https://rooms.data.test/v1/region",
+      "https://eu.rooms.data.test/v1/guest",
+      `https://eu.rooms.data.test/v1/data/p Bearer ${guestToken("guest:near")}`,
+    ]);
+  });
+
+  it("doesn't mint guest after guest when the router refuses a fresh one", async () => {
+    let minted = 0;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/v1/guest")) return Response.json({ token: guestToken(`refused:${++minted}`) });
+      return Response.json({ code: "unauthorized" }, { status: 401 });
+    });
+    const data = dataClient("https://rooms.irt.io/p/", { guest: "tab", fetch: fetch as typeof globalThis.fetch } as DataOptions);
+    await expect(data.playerData.get("save")).rejects.toThrow("the router refused the guest token this page was given");
+    await expect(data.playerData.get("save")).rejects.toThrow();
+    expect(minted).toBe(1);
   });
 });

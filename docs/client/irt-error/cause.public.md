@@ -33,7 +33,7 @@ const joining = new AbortController();
 document.querySelector("#cancel")?.addEventListener("click", () => joining.abort("cancelled"));
 
 try {
-  await connect("lobby", { signal: joining.signal });
+  await connect("https://rooms.irt.io/my-game/lobby", { signal: joining.signal });
 } catch (e) {
   if (e instanceof IrtError && e.name === "AbortError") console.log(`stopped: ${String(e.cause)}`);
   else throw e;

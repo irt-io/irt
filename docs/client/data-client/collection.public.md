@@ -37,6 +37,8 @@ A client's calls follow the collection's client settings:
 - **Reading.** With `clientRead: true`, the client gets and lists every entry. With `clientRead: "own"`, it gets and lists only the entries it owns: a `get()` of another player's entry resolves with `undefined`, and a `list()` with another `owner` rejects with `E_FORBIDDEN`. Without `clientRead`, reads reject with `E_FORBIDDEN`.
 - **Writing.** With `clientWrite: "own"`, the client creates entries and changes and deletes its own. `owner` is always the client's player, whatever it sends, and `maxOwn` caps how many it creates: past it, a create rejects with `E_QUOTA`. Writes can't use `once`, which rejects with `E_INVALID`.
 
+- **Scopes.** In a collection declared with `scope: "player"`, the client reaches its own entries, and another player's through [`of(player)`](/docs/room/collection/of) only with `clientRead: true`; otherwise those reject with `E_FORBIDDEN`. A client never reaches a collection declared with `scope: "room"`. See [Scopes](/docs/room/guides/player-data#scopes).
+
 Nothing is cached on the client, so every `get()` reads from the router and `refresh()` has nothing to drop.
 
 ## Examples
@@ -49,7 +51,7 @@ The level editor saves the player's tiles as an entry they own, which needs the 
 // share-level.ts
 import { dataClient, DataError } from "@irtio/client";
 
-const data = dataClient();
+const data = dataClient("https://rooms.irt.io/my-game/");
 
 export async function shareLevel(name: string, tiles: number[]) {
   try {

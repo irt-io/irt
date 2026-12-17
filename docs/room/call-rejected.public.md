@@ -29,6 +29,11 @@ new CallRejected(message)
 
 A call or server API message refused with `CallRejected` fails as for any error thrown: the client's call rejects with its message, and a server API message gets a `422 room_error` reply with it. The difference is that the room doesn't log it, while any other error is logged at error level with its stack.
 
+Thrown from other hooks, it refuses what the hook is for, again without logging:
+
+- From [`onJoin()`](/docs/room/room-definition/onjoin), the joining connection closes with 4006 and the message as the close reason.
+- From [`onCreate()`](/docs/room/room-definition/oncreate), the room isn't created: it's deleted unsaved, and its waiting connections close with 4002 and the message as the close reason.
+
 ## Examples
 
 ### Refusing a move out of turn

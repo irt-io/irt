@@ -1,2 +1,2 @@
-export { type Behaviour, BEHAVIOURS, type Bot, chat, cheat, type Check, defineSimulation, idle, type Invariant, type Sim, type Simulation, type SimulationSpec, type SpawnOptions, walk } from "./script.js";
-export { type EntityValues, type Failure, type InvariantResult, simulate, type SimulateOptions, type SimulationResult, type Status, summarize } from "./engine.js";
+export { type Behaviour, BEHAVIOURS, type Bot, chat, cheat, type Check, defineSimulation, idle, type Invariant, type Sim, type Simulation, type SimulationSpec, type SpawnOptions, specProblem, walk } from "./script.js";
+export { type Closed, type EntityValues, type Failure, type InvariantResult, simulate, type SimulateOptions, type SimulationResult, SimulationError, type Spread, type Status, summarize } from "./engine.js";

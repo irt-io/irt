@@ -1,4 +1,4 @@
-import { decodeServer, encodeClient, PROTOCOL_VERSION } from "@irtio/protocol";
+import { decodeServer, encodeClient, PROTOCOL_VERSION, type ServerMessage } from "@irtio/protocol";
 import { testRoom, type TestRoom } from "@irtio/testing";
 import { describe, expect, it } from "vitest";
 import { defineRoom, defineSchema, entity } from "./index.js";
@@ -64,6 +64,22 @@ describe("guests in local mode", () => {
   });
 });
 
+describe("welcomes in local mode", () => {
+  it("end with the server's wall clock only for a client whose hello names protocol 11", async () => {
+    const room = testRoom(counting);
+    const welcomes = new Map<number, ServerMessage>();
+    for (const version of [10, 11]) {
+      const handle = room.host.parent.accept({ send: (d) => decodeServer(d).type === "welcome" && welcomes.set(version, decodeServer(d)), close: () => {} });
+      handle.message(encodeClient({ type: "hello", version, project: "test", room: room.id, token: "", schemaHash: counting.schema!.hash }));
+    }
+    await room.host.advance(100);
+    expect(welcomes.get(10)).not.toHaveProperty("serverTime");
+    const timed = welcomes.get(11) as { serverTime?: number };
+    expect(timed.serverTime).toBeGreaterThan(room.host.clock.wall() - 1000);
+    expect(timed.serverTime).toBeLessThanOrEqual(room.host.clock.wall());
+  });
+});
+
 describe("project settings in local mode", () => {
   it("refuse guests when the project doesn't allow them", async () => {
     const room = testRoom(counting, { settings: { players: { guests: false } } });
@@ -89,5 +105,34 @@ describe("project settings in local mode", () => {
     expect(room.host.storage.load("test", "room")).toEqual({ base: new Uint8Array(0), log: [] });
     const back = await room.connect({ player: "alice" });
     expect(back.client.state.n).toBe(0);
+  });
+
+  it("keep a room with retention none that hibernates with players connected, and delete it 30 s after they leave", async () => {
+    const room = testRoom(counting, { settings: { rooms: { retention: "none" } } });
+    const alice = await room.connect({ player: "alice" });
+    alice.send("+1");
+    await room.host.tick();
+    await room.hibernate();
+    await room.host.advance(10 * 60_000);
+    expect(room.status).toBe("hibernated");
+    const back = await room.connect({ player: "alice" });
+    expect(back.client.state.n).toBe(1);
+    await back.close();
+    await room.host.advance(29_000);
+    expect(room.status).toBe("active");
+    await room.host.advance(2000);
+    expect(room.status).toBe("not created");
+  });
+
+  it("delete a room with retention none an hour after it hibernates with players connected when none comes back", async () => {
+    const room = testRoom(counting, { settings: { rooms: { retention: "none" } } });
+    const alice = await room.connect({ player: "alice" });
+    alice.send("+1");
+    await room.host.tick();
+    await room.hibernate();
+    await room.host.advance(59 * 60_000);
+    expect(room.status).toBe("hibernated");
+    await room.host.advance(2 * 60_000);
+    expect(room.status).toBe("not created");
   });
 });

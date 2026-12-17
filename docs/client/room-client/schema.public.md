@@ -13,11 +13,11 @@ The **`schema`** read-only property of the [`RoomClient`](/docs/client/room-clie
 
 ## Value
 
-A `Schema`: the `schema` passed to [`connect()`](/docs/client/connect) or the constructor, or an empty schema, with no kinds and no calls, when it was left out.
+A `Schema`: the `schema` passed to [`connect()`](/docs/client/connect) or the constructor, or an empty schema, with no kinds and no calls, when it was left out. For a client given `schemas`, the one of the room's type, from the room's first reply on; until then, the one of the type a room created by connecting gets.
 
 ## Description
 
-The client sends the schema's `hash` when it connects. A room whose build has a schema with another hash closes the connection with 4004, and the client fails with an [`IrtError`](/docs/client/irt-error) named `VersionError`; see [`reloadForNewBuild()`](/docs/client/reloadfornewbuild).
+The client sends the schema's `hash` when it connects, or with `schemas` each schema's hash with its type. A room whose build has a schema with another hash closes the connection with 4004, and the client fails with an [`IrtError`](/docs/client/irt-error) named `VersionError`; see [`reloadForNewBuild()`](/docs/client/reloadfornewbuild).
 
 The client types its [`state`](/docs/client/room-client/state), [`private`](/docs/client/room-client/private) and [`calls`](/docs/client/room-client/calls) from the schema, and [`entities`](/docs/client/room-client/entities) decodes each kind's fields with it.
 
@@ -32,7 +32,7 @@ The schema's `state` kind is the kind of the shared state, so code that has only
 import { connect, defineSchema, entity } from "@irtio/client";
 
 const Match = entity("match", { red: "u16", blue: "u16" });
-const room = await connect("main", { schema: defineSchema({ state: Match }) });
+const room = await connect("https://rooms.irt.io/my-game/main", { schema: defineSchema({ state: Match }) });
 
 room.entities.onChange(room.schema.state, (match, changed) => {
   if (changed.includes("red") || changed.includes("blue")) console.log(`${match.red} : ${match.blue}`);

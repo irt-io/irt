@@ -22,7 +22,7 @@ defineHistory(kind, fields)
 : An entity kind of the room's schema.
 
 `fields`
-: An array of the kind's number and `bool` fields to record, at least one. A rewind between two ticks interpolates every number field, integer types included, as the client's `room.interpolate()` draws them, so a discrete number such as a team or a state reads as 1.5 at the tick it changes from 1 to 2. Record fields that move continuously, such as a position, or round what you read back; a `bool` takes the earlier tick's value.
+: An array of the kind's number, `bool` and `quat` fields to record, at least one. A rewind between two ticks interpolates every number field, integer types included, as the client's `room.interpolate()` draws them, so a discrete number such as a team or a state reads as 1.5 at the tick it changes from 1 to 2; it turns a `quat` the short way round. Record fields that move continuously, such as a position, or round what you read back; a `bool` takes the earlier tick's value.
 
 ### Return value
 
@@ -31,11 +31,11 @@ A [`History`](/docs/room/history), to list in the room definition's `history`.
 ### Exceptions
 
 `TypeError`
-: Thrown if `fields` is empty, lists a field twice, lists a field the kind doesn't have or lists a `string`, `bytes`, `json` or `quat` field.
+: Thrown if `fields` is empty, lists a field twice, lists a field the kind doesn't have or lists a `string`, `bytes` or `json` field.
 
 ## Description
 
-`defineRoom()` throws when `history` lists a kind that isn't one of the schema's entity kinds, or when the room has no `tickRate`. Each recorded entity costs 8 bytes per field per kept tick, plus 128 bytes, and all of a room's histories together are capped at `MAX_HISTORY` (8 MB).
+`defineRoom()` throws when `history` lists a kind that isn't one of the schema's entity kinds, or when the room has no `tickRate`. Each recorded entity costs 8 bytes per field per kept tick, 32 for a `quat`, plus 128 bytes, and all of a room's histories together are capped at `MAX_HISTORY` (8 MB).
 
 ## Examples
 

@@ -51,4 +51,4 @@ export function voiceButton(room: RoomClient, button: HTMLButtonElement): void {
 
 - [`RoomClient.peers`](/docs/client/room-client/peers)
 - [`joinVoice()`](/docs/client/joinvoice)
-- [Proximity voice](/docs/room/guides/voice#client)
+- [Voice chat](/docs/room/guides/voice#client)

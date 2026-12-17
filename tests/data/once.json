@@ -13,6 +13,9 @@
     {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 1, "version": 3, "once": "save:1"}, "expect": {"ok": false, "error": {"code": "E_VERSION", "message": "*"}}},
     {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 1, "version": 0, "once": "save:1"}, "expect": {"ok": true, "result": {"version": 1}}},
     {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "save", "version": 0, "value": 1, "once": "save:1"}, "expect": {"ok": true, "result": {"version": 1, "replayed": true}}},
-    {"caller": {"kind": "room", "room": "r1"}, "at": 1794052800001, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": 50, "once": "reward:m1:ada"}, "expect": {"ok": true, "result": {"value": 100, "version": 2}}}
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1794052800001, "request": {"op": "player.increment", "player": "ada", "key": "coins", "by": 50, "once": "reward:m1:ada"}, "expect": {"ok": true, "result": {"value": 100, "version": 2}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "none", "once": "drop:none"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.set", "player": "ada", "key": "none", "value": 1}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "player.delete", "player": "ada", "key": "none", "once": "drop:none"}, "expect": {"ok": true, "result": {"deleted": false, "replayed": true}}}
   ]
 }

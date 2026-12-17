@@ -41,7 +41,7 @@ simulateNetwork(conditions, options)
   : A dial to wrap. Defaults to the one `connect()` uses, WebTransport and then WebSocket.
 
   `allowRemote`
-  : A boolean. If `true`, the dial runs against rooms on hosts other than `localhost`, a subdomain of it, `127.0.0.1` or `::1`, such as a staging project. Defaults to `false`.
+  : A boolean. If `true`, the dial runs against rooms on hosts other than `localhost`, a subdomain of it, `127.0.0.1` or `::1`, such as a staging project. Defaults to `false`. A remote room URL on `rooms.irt.io` is first resolved to the region that holds the room, as `connect()` does.
 
   `clock`
   : The timers to delay with, for tests.
@@ -51,7 +51,7 @@ simulateNetwork(conditions, options)
 
 ### Return value
 
-A dial: a function to pass as the `dial` of a `DevConnectInit`, the init object with development hooks that `connect()` and [`new RoomClient()`](/docs/client/room-client) take.
+A dial: a function to pass as the `dial` of a `DevConnectInit`, the init object with development hooks that `connect()` and [`new RoomClient()`](/docs/client/room-client) take. Its `drop()` method drops every connection open through it, as a failing network would: each client reconnects by itself, and the room's [`onLeave()`](/docs/room/room-definition/onleave) runs with `left` false, as for any dropped connection. A connection still opening isn't dropped.
 
 ### Exceptions
 
@@ -81,8 +81,24 @@ const query = new URLSearchParams(location.search);
 const rtt = Number(query.get("rtt") ?? 0);
 const init: DevConnectInit = rtt > 0 ? { dial: simulateNetwork({ rttMs: rtt, jitterMs: rtt / 10, loss: 0.02 }) } : {};
 
-const room = await connect("main", init);
+const room = await connect("https://rooms.irt.io/my-game/main", init);
 console.log(`playing with ${rtt} ms added, measured rtt ${room.rtt} ms`);
+```
+
+### Dropping a script's connections
+
+A Node script that plays bots against `irt dev` can drop their connections mid-game to check what reconnecting restores. Closing them with `close()` instead would count as leaving.
+
+```ts
+// drop.ts
+import { connect } from "@irtio/client";
+import { simulateNetwork, type DevConnectInit } from "@irtio/client/dev";
+
+const dial = simulateNetwork({ rttMs: 80 });
+const init: DevConnectInit = { dial };
+const bots = await Promise.all([1, 2, 3].map(() => connect("http://127.0.0.1:7350/my-game/main", init)));
+setTimeout(() => dial.drop(), 10_000);
+console.log(`${bots.length} bots playing; their connections drop in 10 s`);
 ```
 
 ## See also

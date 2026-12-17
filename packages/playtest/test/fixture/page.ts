@@ -32,7 +32,8 @@ if (params.has("menu")) {
   menu.remove();
 }
 
-const room = await connect(params.get("room") ?? "main", { schema });
+// irt dev serves the page beside the project's rooms, so the room URL is on the page's own origin.
+const room = await connect(new URL(`/playtest-fixture/${params.get("room") ?? "main"}`, location.href).href, { schema });
 expose("swatch", swatch);
 // With ?voice it joins voice chat, and with ?mic it turns the microphone on as well.
 if (params.has("voice")) {

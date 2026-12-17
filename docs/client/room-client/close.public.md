@@ -52,7 +52,7 @@ A menu button leaves the match. The `close` listener tells a player who left apa
 // leave.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("match-7");
+const room = await connect("https://rooms.irt.io/my-game/match-7");
 
 room.addEventListener("close", (event) => {
   if (event.wasClean) console.log("You left the match.");
@@ -70,7 +70,7 @@ A player who changes their mind while the room is starting cancels the join. The
 // cancel-join.ts
 import { IrtError, RoomClient } from "@irtio/client";
 
-const client = new RoomClient("match-7");
+const client = new RoomClient("https://rooms.irt.io/my-game/match-7");
 document.querySelector("#cancel")!.addEventListener("click", () => client.close());
 
 try {

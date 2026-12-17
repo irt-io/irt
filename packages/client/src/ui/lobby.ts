@@ -149,7 +149,13 @@ export class LobbyPanel extends IrtElement<LobbyLabels> {
     if (client) {
       const update = () => this.update();
       this.watch("client", () => [
-        listen(client, ["lobby", "open", "close"], update),
+        listen(client, ["lobby"], () => {
+          // A party's client stays open through the match, so its lobby moving on again means the
+          // players are back.
+          if (this.#moving && this.#back(client)) this.#moving = false;
+          update();
+        }),
+        listen(client, ["open", "close"], update),
         listen(client.presence, ["join", "change", "leave", "leader"], update),
         listen(client, ["handoff"], (e) => this.#handedOff(client, (e as CustomEvent<Handoff>).detail)),
       ]);
@@ -164,6 +170,11 @@ export class LobbyPanel extends IrtElement<LobbyLabels> {
     super.disconnectedCallback();
     clearInterval(this.#ticker);
     this.#ticker = undefined;
+  }
+
+  /** A party's client stays open through its match, and its lobby is past the handoff. */
+  #back(client: AnyClient): boolean {
+    return client.readyState === "open" && client.lobby !== null && client.lobby !== undefined && client.lobby.phase !== "handing-off";
   }
 
   #ready(client: AnyClient): boolean {
@@ -185,7 +196,7 @@ export class LobbyPanel extends IrtElement<LobbyLabels> {
 
   #handedOff(client: AnyClient, h: Handoff): void {
     if (this.#client !== client) return;
-    this.#moving = !h.error;
+    this.#moving = !h.error && !this.#back(client);
     if (h.error) this.#error = h.error.message;
     this.update();
     this.fire<Handoff>("handoff", h);

@@ -31,7 +31,7 @@ Each player sets a status while typing in the chat, and every client shows who i
 // typing.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 export function onInput(text: string) {
   room.presence.setStatus({ typing: text.length > 0 });

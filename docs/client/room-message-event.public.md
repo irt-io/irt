@@ -39,7 +39,7 @@ All are read only. It also has `Event`'s properties, such as `type`.
 : Whether the room sent the message unreliably.
 
 [`RoomMessageEvent.from`](#from)
-: `undefined` in a room with room code.
+: `undefined` in a room with room code, and `""` from the server API.
 
 ## Description
 
@@ -51,7 +51,7 @@ Two details of `RoomMessageEvent` have no page of their own.
 
 ### `from`
 
-`from` is `undefined` in a room with room code, whose messages all come from the room. In a native room, where messages come from other players, it's the sender's player ID, and `""` for a message sent through the server API. Held messages keep it.
+`from` is `undefined` in a room with room code, whose messages all come from the room. It's `""` for a message sent to a [lobby or party](/docs/room/guides/lobbies) through the server API. Held messages keep it.
 
 ## Examples
 

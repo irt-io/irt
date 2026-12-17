@@ -1,0 +1,13 @@
+{
+  "name": "irt-playtest-engines",
+  "private": true,
+  "dependencies": {
+    "@huggingface/transformers": "3.8.1",
+    "kokoro-js": "1.2.1"
+  },
+  "allowScripts": {
+    "onnxruntime-node": true,
+    "protobufjs": true,
+    "sharp": true
+  }
+}

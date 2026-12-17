@@ -44,6 +44,8 @@ The room keeps running either way.
 
 The request comes from your backend with its API key, not from a player, so `fetch()` is where a backend grants an item, ends a match or reads something only the room knows. A request wakes a hibernated room first.
 
+`fetch()` is never reachable from a browser. The server API needs your API key, which a page must never hold, answers a request without it `401 unauthorized` before the room wakes or runs any code, and sends your pages no CORS headers. [`irt dev`](/docs/tools/dev-tools) refuses a browser's request to its fetch route with the same `401`, though it needs no key. To serve a file to browsers, such as a share image, a favicon or a thumbnail, put it in a [public file field](/docs/room/guides/player-data#public-files), which is served without the room.
+
 The server API passes on these parts of the request, and refuses or drops the rest:
 
 - The method: `GET`, `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE`. Any other answers 405.

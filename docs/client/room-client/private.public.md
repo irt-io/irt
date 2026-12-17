@@ -37,7 +37,7 @@ The room keeps each player's gold, and the player picks a loadout, the one field
 import { connect, defineSchema, entity } from "@irtio/client";
 
 const Hero = entity("hero", { gold: "u32", loadout: "string" }, { writable: ["loadout"] });
-const room = await connect("main", { schema: defineSchema({ private: Hero }) });
+const room = await connect("https://rooms.irt.io/my-game/main", { schema: defineSchema({ private: Hero }) });
 
 export function choose(loadout: "archer" | "knight") {
   room.private.loadout = loadout;

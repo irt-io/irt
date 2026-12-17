@@ -33,7 +33,7 @@ export class RoomMessageEvent extends Event {
     /** The message: what the room sent as JSON, parsed, or a Uint8Array for bytes. */
     readonly data: unknown,
     readonly unreliable: boolean,
-    /** The sender's player ID in a native room, or "" from the server API; undefined from room code and in a replay. */
+    /** "" from the server API; undefined from room code and in a replay. */
     readonly from: string | undefined,
   ) {
     super("message");

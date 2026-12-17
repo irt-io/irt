@@ -1,8 +1,8 @@
-import { CallRejected, defineCalls, defineRoom, defineSchema, defineStepper, entity } from "@irtio/room";
+import { CallRejected, defineCalls, defineRoom, defineSchema, defineStepper, entity, type Room } from "@irtio/room";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import { createTestHost, Frames, ppm, RoomStoppedError, type TestClientOf, type TestRoomOf, testRoom } from "./index.js";
+import { ClockStalledError, createTestHost, Frames, ppm, RoomStoppedError, TestClock, type TestClientOf, type TestRoomOf, testRoom } from "./index.js";
 
 const Score = entity("score", { points: "u32" });
 const Player = entity("player", { owner: "string" });
@@ -56,6 +56,131 @@ describe("test rooms", () => {
     await room.host.tick(31);
     expect(ticks).toEqual(Array.from({ length: 31 }, (_, i) => i + 1));
     expect(room.live.tick).toBe(31);
+  });
+});
+
+describe("a seed", () => {
+  const Rolls = entity("rolls", { rolls: "string" });
+  const dice = defineRoom({
+    tickRate: 10,
+    schema: defineSchema({ state: Rolls }),
+    onCreate({ room }) {
+      room.state.rolls = String(Math.floor(Math.random() * 1e9));
+    },
+    onTick({ room }) {
+      if (room.tick <= 3) room.state.rolls += ` ${Math.floor(Math.random() * 1e9)}`;
+    },
+  });
+  const rolls = async (seed?: number, listening = false) => {
+    const room = testRoom(dice, seed === undefined ? {} : { seed });
+    await room.wake();
+    if (listening) {
+      // A client's handlers run on what the room sends, and draw from Math.random() too.
+      const alice = await room.connect({ player: "alice" });
+      alice.client.addEventListener("update", () => Math.random());
+      alice.client.addEventListener("message", () => Math.random());
+    }
+    // The test's own draws don't move the room's stream.
+    Math.random();
+    await room.host.tick(3);
+    Math.random();
+    return room.live.state.rolls;
+  };
+
+  it("makes Math.random in room code the same on every run with it, and only there", async () => {
+    const first = await rolls(7);
+    expect(first.split(" ")).toHaveLength(4);
+    expect(await rolls(7)).toBe(first);
+    expect(await rolls(8)).not.toBe(first);
+    expect(await rolls()).not.toBe(await rolls());
+  });
+
+  it("leaves the room's numbers to the room when a client's handlers draw from Math.random", async () => {
+    expect(await rolls(7, true)).toBe(await rolls(7));
+  });
+});
+
+describe("the test clock", () => {
+  it("throws naming where a timer was set when timers keep falling due at one instant", async () => {
+    const clock = new TestClock(0);
+    const again = (): void => void clock.setTimeout(again, 0);
+    clock.setTimeout(again, 5);
+    const thrown = await clock.advance(10).catch((e: unknown) => e);
+    expect(thrown).toBeInstanceOf(ClockStalledError);
+    expect((thrown as ClockStalledError).reason).toBe("the test clock ran 10000 timers at 5 ms without moving on to 10 ms, as a timer kept setting another due at once");
+    expect((thrown as ClockStalledError).setAt).toMatch(/^ +at .*again.*testing\.test\.ts/);
+  });
+});
+
+describe("alarms on the test clock", () => {
+  // Each player's move is timed by an alarm of its own, and the unnamed alarm ends the game.
+  const timed = defineRoom({
+    onJoin(conn, { room }) {
+      room.setAlarm(room.now() + (conn.player === "alice" ? 10_000 : 5000), { name: `move:${conn.player}` });
+      room.setAlarm(room.now() + 600_000);
+    },
+    onAlarm({ name }, { room }) {
+      room.broadcast(name === "" ? "game over" : `${name.slice(5)} timed out`);
+    },
+  });
+
+  it("fires named alarms in time order as advance reaches them, and wakes a hibernated room for them", async () => {
+    const room = testRoom(timed, { startAt: 0 });
+    const alice = await room.connect({ player: "alice" });
+    const bob = await room.connect({ player: "bob" });
+    await room.host.advance(9000);
+    expect(alice.messages.map((m) => m.message)).toEqual(["bob timed out"]);
+    expect(Object.keys(room.stored().alarms ?? {})).toEqual(["move:alice"]);
+    await room.host.advance(2000);
+    expect(alice.messages.map((m) => m.message)).toEqual(["bob timed out", "alice timed out"]);
+    await alice.close();
+    await bob.close();
+    await room.host.advance(31_000);
+    expect(room.status).toBe("hibernated");
+    expect(room.stored().alarm).toBeGreaterThanOrEqual(600_000);
+    expect(room.stored().alarms).toBeUndefined();
+    await room.host.advance(600_000);
+    expect(room.stored().alarm).toBeUndefined();
+  });
+});
+
+describe("sleeping rooms on the test host", () => {
+  const HOUR = 3_600_000;
+  const board = defineRoom({
+    schema: defineSchema({ state: entity("board", { turn: "u32", over: "bool" }), calls: defineCalls<{ move(): number }>() }),
+    sleep: { after: 30_000 },
+    calls: {
+      move(_args, { room }) {
+        room.state.turn += 1;
+        room.setAlarm(room.now() + 48 * HOUR);
+        return room.state.turn;
+      },
+    },
+    onAlarm(_alarm, { room }) {
+      room.state.over = true;
+    },
+  });
+
+  it("wakes for a held player's call a day and more after the room slept", async () => {
+    const room = testRoom(board);
+    const alice = await room.connect({ player: "alice" });
+    await room.settle(alice.client.calls.move());
+    await room.host.advance(31_000);
+    expect(alice.client.asleep).toBe(true);
+    await room.host.advance(25 * HOUR);
+    expect(await room.settle(alice.client.calls.move())).toBe(2);
+    expect(room.status).toBe("active");
+    expect(alice.closedWith).toBeUndefined();
+  });
+
+  it("wakes for an alarm two days after the room slept, with its held player still there", async () => {
+    const room = testRoom(board);
+    const alice = await room.connect({ player: "alice" });
+    await room.settle(alice.client.calls.move());
+    await room.host.advance(31_000);
+    await room.host.advance(49 * HOUR);
+    expect(alice.client.state.over).toBe(true);
+    expect(await room.settle(alice.client.calls.move())).toBe(2);
   });
 });
 
@@ -171,9 +296,9 @@ describe("stalls, hitches and drift", () => {
     const alice = await room.connect({ player: "alice", network: { rttMs: 10 } });
     alice.suspend(5000, { drop: true });
     await room.host.advance(4999);
-    expect(alice.events).toEqual([]);
+    expect(alice.events).toEqual(["waking"]);
     await alice.reconnected();
-    expect(alice.events).toEqual(["reconnecting 1006", "open"]);
+    expect(alice.events).toEqual(["waking", "reconnecting 1006", "open"]);
   });
 
   it("is hidden while in the background", async () => {
@@ -318,6 +443,27 @@ describe("settle", () => {
     const t = testRoom(shop);
     const alice = await t.connect({ player: "alice" });
     await expect(t.settle(alice.client.calls.buy({ price: 40 }))).rejects.toThrow("call buy failed in the room: not enough coins");
+  });
+
+  it("leaves a call that fails while another is settled for the test to handle after, not unhandled", async () => {
+    const t = testRoom(shop);
+    const alice = await t.connect({ player: "alice" });
+    const bob = await t.connect({ player: "bob" });
+    const unhandled: unknown[] = [];
+    const record = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", record);
+    try {
+      const bought = alice.client.calls.buy({ price: 4 });
+      const refused = bob.client.calls.buy({ price: 40 });
+      expect(await t.settle(bought)).toEqual({ left: 6 });
+      await t.host.tick(5);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await t.expectRejected(refused, "not enough coins");
+      await expect(refused).rejects.toThrow("not enough coins");
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", record);
+    }
   });
 
   it("waits for every client's calls and owner writes, not only the one passed", async () => {
@@ -541,6 +687,54 @@ describe("the local-mode API", () => {
     expect(closed.room("new").status).toBe("not created");
   });
 
+  it("makes rooms only by createRoom when createRooms is \"createRoom\"", async () => {
+    const host = createTestHost(lobby, { settings: { players: { createRooms: "createRoom" } } });
+    await expect(host.room("new").connect({ player: "alice" })).rejects.toThrow(/the room doesn't exist/);
+    expect(host.room("new").status).toBe("not created");
+    const { id, joinCode } = await host.createRoom({ joinCode: true });
+    expect(await host.joinByCode(joinCode!)).toBe(id);
+    await host.room(id).connect({ player: "alice" });
+  });
+
+  it("gives a room its type's join code length, or the code the game chose", async () => {
+    const host = createTestHost(lobby, { config: { rooms: { default: { joinCode: { length: 4 } } } } });
+    const short = await host.createRoom({ joinCode: true });
+    expect(short.joinCode).toMatch(/^[A-HJ-NP-Z2-9]{4}$/);
+    expect(await host.joinByCode(short.joinCode!)).toBe(short.id);
+    const chosen = await host.createRoom({ code: "quad7" });
+    expect(chosen.joinCode).toBe("QUAD7");
+    expect(await host.joinByCode("quad7")).toBe(chosen.id);
+    await expect(host.createRoom({ id: "again", code: "QUAD7" })).rejects.toMatchObject({ code: 409 });
+    expect(host.room("again").status).toBe("not created");
+    await expect(host.createRoom({ code: "PIZZA" })).rejects.toMatchObject({ code: 400 });
+    expect((await createTestHost(lobby).createRoom({ joinCode: true })).joinCode).toHaveLength(6);
+  });
+
+  it("lets a chosen code go when the room ID is taken, and takes one over from a room that's gone", async () => {
+    const host = createTestHost(lobby);
+    await host.createRoom({ id: "here" });
+    await expect(host.createRoom({ id: "here", code: "NEW7X" })).rejects.toMatchObject({ code: 409 });
+    expect(host.storage.code("test", "NEW7X")).toBeUndefined();
+    host.storage.writeCode("test", "GHST7", "ghost");
+    // Under a minute old, it may be a create that hasn't written its record yet.
+    await expect(host.createRoom({ code: "GHST7" })).rejects.toMatchObject({ code: 409 });
+    const written = host.storage.codeWrittenAt("test", "GHST7")!;
+    host.storage.codeWrittenAt = () => written - 61_000;
+    const { id } = await host.createRoom({ code: "ghst7" });
+    expect(await host.joinByCode("GHST7")).toBe(id);
+    await expect(host.createRoom({ code: "GHST7" })).rejects.toMatchObject({ code: 409 });
+  });
+
+  it("gives a longer join code once the type's length is nearly full", async () => {
+    const host = createTestHost(lobby, { config: { rooms: { default: { joinCode: { length: 4 } } } } });
+    // Every 4-character code taken, as a project nearing 32^4 live codes finds them.
+    const writeCode = host.storage.writeCode.bind(host.storage);
+    host.storage.writeCode = (project, code, id) => code.length > 4 && writeCode(project, code, id);
+    const { id, joinCode } = await host.createRoom({ joinCode: true });
+    expect(joinCode).toHaveLength(5);
+    expect(await host.joinByCode(joinCode!)).toBe(id);
+  });
+
   it("refuses quick join unless the project turns it on", async () => {
     const host = createTestHost(lobby);
     await expect(host.quickJoin()).rejects.toMatchObject({ code: 403 });
@@ -659,7 +853,7 @@ describe("failure messages", () => {
     expect(err).toBeInstanceOf(RoomStoppedError);
     expect(err.message).toMatch(/^Room test\/duel stopped at tick \d+:\nError: score overflow/);
     expect(err.message).toContain("Other rooms in the room host keep running");
-    expect(alice.events).toEqual(["close 4007"]);
+    expect(alice.events).toEqual(["waking", "close 4007"]);
   });
 
   it("explain why a room can't be inspected", async () => {
@@ -772,8 +966,9 @@ describe("joins", () => {
     bob.client.entities.onLeave(Player, (p) => left.push(p.owner));
     expect([...alice.client.entities.all(Player)].map((p) => p.owner).sort()).toEqual(["alice", "bob"]);
     expect([...bob.client.entities.all(Player)].map((p) => p.owner).sort()).toEqual(["alice", "bob"]);
+    expect(entered.sort()).toEqual(["alice", "bob"]);
     await room.host.tick();
-    expect(entered).toEqual([]);
+    expect(entered).toEqual(["alice", "bob"]);
     expect(left).toEqual([]);
     expect([...bob.client.entities.all(Player)].length).toBe(2);
   });
@@ -860,6 +1055,94 @@ describe("retention", () => {
     expect(kept.status).toBe("hibernated");
   });
 
+  it("keeps a room with retention none that hibernates with players connected until it empties", async () => {
+    const t = testRoom(scoring, { settings: { rooms: { retention: "none" } } });
+    const alice = await t.connect({ player: "alice" });
+    alice.send("point");
+    await t.host.tick();
+    await t.hibernate();
+    await t.host.advance(60_000);
+    const back = await t.connect({ player: "alice" });
+    expect(back.client.state.points).toBe(1);
+    await back.close();
+    await t.host.advance(29_000);
+    expect(t.status).toBe("active");
+    await t.host.advance(2000);
+    expect(t.status).toBe("not created");
+  });
+
+  describe("a room created where one was deleted for its retention", () => {
+    const garden = defineRoom({
+      schema: defineSchema({ state: entity("garden", { lostAt: "f64" }) }),
+      onCreate({ room, previous }) {
+        if (previous?.reason === "retention") room.state.lostAt = previous.deletedAt;
+      },
+    });
+
+    it("gets previous in onCreate once the retention passed", async () => {
+      const t = testRoom(garden, { settings: { rooms: { retention: "1d" } }, startAt: Date.UTC(2026, 11, 1) });
+      await t.wake();
+      expect(t.live.state.lostAt).toBe(0);
+      await t.hibernate();
+      await t.host.advance(DAY + 1000);
+      expect(t.status).toBe("not created");
+      const deletedAt = Date.UTC(2026, 11, 2);
+      await t.wake();
+      expect(t.live.state.lostAt).toBeGreaterThanOrEqual(deletedAt);
+      expect(t.live.state.lostAt).toBeLessThanOrEqual(deletedAt + 1000);
+
+      await t.hibernate();
+      await t.wake();
+      expect(t.live.state.lostAt).toBeGreaterThan(0);
+    });
+
+    it("gets it from room.expire(), through createRoom and only within 30 days", async () => {
+      const host = createTestHost(garden, { startAt: Date.UTC(2026, 11, 1) });
+      const room = host.room("plot");
+      await room.wake();
+      await room.expire();
+      expect(room.status).toBe("not created");
+      await host.createRoom({ id: "plot" });
+      await room.wake();
+      expect(room.live.state.lostAt).toBe(Date.UTC(2026, 11, 1));
+
+      await room.expire();
+      const expired = host.clock.wall();
+      await room.expire().then(
+        () => expect.unreachable(),
+        (e: Error) => expect(e.message).toBe("Room test/plot doesn't exist, so it can't be deleted for its retention"),
+      );
+      await host.advance(30 * DAY - 1000);
+      await room.wake();
+      expect(room.live.state.lostAt).toBe(expired);
+
+      const bed = host.room("bed");
+      await bed.wake();
+      await bed.expire();
+      await host.advance(30 * DAY);
+      await bed.wake();
+      expect(bed.live.state.lostAt).toBe(0);
+    });
+
+    it("gets it after room.expire() on an active room with retention none, as after one kept through a hibernation with players", async () => {
+      const t = testRoom(garden, { settings: { rooms: { retention: "none" } }, startAt: Date.UTC(2026, 11, 1) });
+      const alice = await t.connect({ player: "alice" });
+      await alice.close();
+      expect(t.status).toBe("active");
+      const at = t.host.clock.wall();
+      await t.expire();
+      expect(t.status).toBe("not created");
+      await t.wake();
+      expect(t.live.state.lostAt).toBe(at);
+    });
+
+    it("gets null for a new ID", async () => {
+      const t = testRoom(defineRoom({ onCreate: ({ room, previous }) => void (room.data.previous = previous) }));
+      await t.wake();
+      expect(t.live.data.previous).toBeNull();
+    });
+  });
+
   it("keeps a room for a long retention past the longest timer", async () => {
     const t = testRoom(scoring, { settings: { rooms: { retention: "90d" } } });
     await t.wake();
@@ -910,6 +1193,137 @@ describe("test room data", () => {
       const coins = await room.playerData(conn.player).increment("coins", 10);
       await room.leaderboard("highscores").submit(conn.player, coins, { meta: { name: conn.player } });
     },
+  });
+
+  it("keeps the player data writes leave hooks start when the room hibernates under connected players", async () => {
+    const leaving = defineRoom({ tickRate: 20,
+      onLeave(conn, { room }) {
+        void room.playerData(conn.player).set("left", true);
+      },
+      async onPlayerLeave(player, { room }) {
+        const visits = await room.playerData(player).get<number>("visits");
+        await room.playerData(player).set("visits", (visits?.value ?? 0) + 1);
+        await room.playerData(player).set("saved", true);
+      },
+    });
+    const host = createTestHost(leaving);
+    await host.room("room").connect({ player: "ada" });
+    await host.room("room").hibernate();
+    expect((await host.playerData("ada").get("left"))?.value).toBe(true);
+    expect((await host.playerData("ada").get("visits"))?.value).toBe(1);
+    expect((await host.playerData("ada").get("saved"))?.value).toBe(true);
+  });
+
+  it("waits for an onLeave still saving for a client that closed before the hibernation", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const host = createTestHost(
+      defineRoom({ tickRate: 20,
+        async onLeave(conn, { room }) {
+          await gate;
+          await room.playerData(conn.player).set("score", 3);
+        },
+      }),
+    );
+    const ada = await host.room("room").connect({ player: "ada" });
+    await ada.close();
+    // Opened in real time, after the hibernation has begun: hibernate() waits in real time.
+    setTimeout(open, 20);
+    await host.room("room").hibernate();
+    expect((await host.playerData("ada").get("score"))?.value).toBe(3);
+  });
+
+  it("keeps a save a sync leave hook starts but doesn't return, past cached reads", async () => {
+    async function save(room: Room<any, any, any>, player: string): Promise<void> {
+      for (let i = 0; i < 8; i++) await room.playerData(player).get("visits");
+      await room.playerData(player).set("visits", 1);
+      await room.collection("saves").put({ id: player, value: { at: "exit" }, files: { data: new TextEncoder().encode("map") } });
+    }
+    const host = createTestHost(
+      defineRoom({ tickRate: 20,
+        async onJoin(conn, { room }) {
+          await room.playerData(conn.player).get("visits");
+        },
+        onPlayerLeave(player, { room }) {
+          void save(room, player);
+        },
+      }),
+      { settings: { data: { collections: { saves: { files: { data: {} } } } } } },
+    );
+    await host.room("room").connect({ player: "ada" });
+    await host.room("room").hibernate();
+    expect((await host.playerData("ada").get("visits"))?.value).toBe(1);
+    const entry = await host.collection("saves").get("ada");
+    expect(entry?.value).toEqual({ at: "exit" });
+    expect(entry?.files?.data?.size).toBe(3);
+  });
+
+  it("goes to sleep only once a leaving player's save has finished", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const host = createTestHost(
+      defineRoom({ tickRate: 20,
+        sleep: { after: 1000 },
+        async onLeave(conn, { room }) {
+          await gate;
+          await room.playerData(conn.player).set("saved", true);
+        },
+      }),
+    );
+    const ada = await host.room("room").connect({ player: "ada" });
+    await host.room("room").connect({ player: "bob" });
+    await ada.close();
+    await host.advance(3000);
+    expect(host.room("room").status).toBe("active");
+    open();
+    await host.advance(100);
+    expect(host.room("room").status).toBe("hibernated");
+    expect((await host.playerData("ada").get("saved"))?.value).toBe(true);
+  });
+
+  it("goes to sleep 5 seconds into a leave hook that never settles", async () => {
+    const host = createTestHost(defineRoom({ tickRate: 20, sleep: { after: 1000 }, onLeave: () => new Promise<void>(() => {}) }));
+    const ada = await host.room("room").connect({ player: "ada" });
+    await host.room("room").connect({ player: "bob" });
+    await ada.close();
+    await host.advance(4500);
+    expect(host.room("room").status).toBe("active");
+    await host.advance(1000);
+    expect(host.room("room").status).toBe("hibernated");
+  });
+
+  it("still rejects the data calls room code makes when they fail", async () => {
+    const codes: string[] = [];
+    const host = createTestHost(
+      defineRoom({ tickRate: 20,
+        async onJoin(_conn, { room }) {
+          await room.collection("undeclared").put({ id: "x", value: 1 }).catch((e: { code: string }) => codes.push(e.code));
+          await room.collection("undeclared").of("ada").get("x").catch((e: { code: string }) => codes.push(e.code));
+        },
+      }),
+    );
+    await host.room("room").connect({ player: "ada" });
+    expect(codes).toEqual(["E_UNKNOWN", "E_UNKNOWN"]);
+  });
+
+  it("stops a room whose onHibernate runs past 8 seconds of the hibernation, rather than its room host", async () => {
+    const host = createTestHost(defineRoom({ tickRate: 20, onHibernate: () => new Promise<void>(() => {}) }));
+    await host.room("room").connect({ player: "ada" });
+    host.parent.hibernate(host.project, host.room("room").id);
+    await host.advance(7900);
+    expect(host.room("room").status).toBe("hibernating");
+    await expect(host.advance(100)).rejects.toThrow(/hadn't hibernated 8 s after it began, waiting on onHibernate/);
+    expect(host.room("room").status).toBe("stopped");
+  });
+
+  it("hibernates 5 seconds into a leave hook that never settles", async () => {
+    const host = createTestHost(defineRoom({ tickRate: 20, onPlayerLeave: () => new Promise<void>(() => {}) }));
+    await host.room("room").connect({ player: "ada" });
+    host.parent.hibernate(host.project, host.room("room").id);
+    await host.advance(4900);
+    expect(host.room("room").status).toBe("hibernating");
+    await host.advance(100);
+    expect(host.room("room").status).toBe("hibernated");
   });
 
   it("seed player data before a test and assert on it and on leaderboards after", async () => {

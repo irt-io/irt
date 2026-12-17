@@ -33,6 +33,7 @@ describe("<irt-invite>", () => {
     el.code = "ABCDEF";
     await settle();
     expect(part(el, "code").textContent).toBe("ABCDEF");
+    expect(part(el, "code-row").hidden).toBe(false);
     expect(part<HTMLInputElement>(el, "share-link").value).toBe(`${location.origin}/play?code=ABCDEF`);
     expect(part(el, "qr").hasAttribute("hidden")).toBe(true);
     el.setAttribute("qr", "");
@@ -55,6 +56,8 @@ describe("<irt-invite>", () => {
     el.room = "r1";
     await settle();
     expect(el.link).toBe(`${location.origin}/tv?room=r1`);
+    // A room ID isn't a join code, so only the link shows.
+    expect(part(el, "code-row").hidden).toBe(true);
 
     el.setAttribute("share-params", "mode  lang room");
     el.code = "ABCDEF";

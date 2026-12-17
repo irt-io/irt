@@ -61,12 +61,12 @@ export const schema = defineSchema({ state: Board, private: Mine, entities: [Pla
 import { connect, createRoom, joinByCode } from "@irtio/client";
 import { Player, schema } from "../src/schema.js";
 
-// Node has no page, so no irt-project meta tag: pass the project URL
+// The project URL: irt dev's by default, or the deployed one given on the command line
 const project = process.argv[2] ?? "http://127.0.0.1:7350/dots/";
 
 // Create a room with a join code, then resolve the code as a second player would
-const { joinCode } = await createRoom({ project, joinCode: true });
-const url = await joinByCode(joinCode!.toLowerCase(), { project });
+const { joinCode } = await createRoom(project, { joinCode: true });
+const url = await joinByCode(project, joinCode!.toLowerCase());
 
 const room = await connect(url, { schema });
 console.log(`joined ${room.id} as ${room.player}`);
@@ -90,14 +90,14 @@ setTimeout(() => {
 
 Things to know about the script:
 
-- **The project URL.** A script has no page and so no `irt-project`
-  meta tag, so it passes absolute room URLs, or the project URL as
-  `project`, to the room-wide requests and to `connect()` for a relative
-  room URL. Under `irt dev` it's `http://127.0.0.1:7350/<project>/`, or
-  the `--port` you gave it; deployed, it's
-  `https://rooms.irt.io/<project>/`, which `irt deploy` prints. For a
-  relative room URL with neither, `connect()` rejects with a
-  `TypeError`, and `new RoomClient()` throws it.
+- **The project URL.** A script passes it to the room-wide requests,
+  and whole room URLs under it, such as `new URL("main", project)`, to
+  `connect()`, as a page does. Under `irt dev` it's
+  `http://127.0.0.1:7350/<project>/`, or the `--port` you gave it;
+  deployed, it's `https://rooms.irt.io/<project>/`, which `irt deploy`
+  prints. For a relative URL, such as `"main"`, `connect()` and the
+  room-wide requests reject with a `TypeError`, and
+  `new RoomClient()` and `dataClient()` throw it.
 - **Guests.** Without a `token`, the client joins as a guest when the
   project allows guests. Node has no web storage by default, so each
   client keeps its guest token in its own memory: every `connect()`,
@@ -182,6 +182,39 @@ export const stepper = defineStepper<{ dx: number; dy: number }>({
   },
 });
 ```
+
+## Load tests
+
+A load test is a script like the bot above, with many clients, each a
+new guest. Under `irt dev` guests aren't limited, so one machine can
+play thousands of them. A deployed project mints at most
+[30 guests a minute](/docs/hosting/limits) for each client address.
+Past that, a connection without a token still joins, but a
+`dataClient()` with neither a token nor a guest yet fails its first
+call with `E_LIMIT` until the minute is up, so a load test that works
+locally can fail deployed.
+
+Against a deployed project, have the script sign its own
+[player tokens](/docs/http/player-tokens) with a signing key from
+`irt signing-keys create`, which the guest limit doesn't apply to:
+
+```ts
+// scripts/load.ts
+import { connect } from "@irtio/client";
+import { playerToken } from "@irtio/client/token";
+import { schema } from "../src/schema.js";
+
+const clients = await Promise.all(
+  Array.from({ length: 200 }, async (_, i) => {
+    const token = await playerToken({ key: process.env.IRT_SIGNING_KEY!, project: "dots", player: `load-${i}` });
+    return connect("https://rooms.irt.io/dots/load-test", { schema, token });
+  }),
+);
+console.log(`${clients.length} clients connected`);
+```
+
+Give each client its own player ID: a second connection of the same
+player to a room closes the first.
 
 ## Testing
 

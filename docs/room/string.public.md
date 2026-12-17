@@ -32,7 +32,7 @@ A field declaration, typed `string`.
 
 ## Description
 
-A longer value is refused like any value over its field's limit: a write or `create()` throws a `RangeError`, and a call arg fails the call's check. The 16 KB of UTF-8 every `string` field has still applies. The bound is part of the schema hash.
+A longer value is refused like any value over its field's limit: the room logs it and keeps the field's value, a client's write throws a `RangeError`, and a call arg fails the call's check. The 16 KB of UTF-8 every `string` field has still applies. The bound is part of the schema hash.
 
 ## Examples
 

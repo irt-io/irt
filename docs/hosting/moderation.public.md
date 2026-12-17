@@ -1,15 +1,16 @@
 ---
 title: Moderation
-description: Kick and ban players from room code, ban them from a project, and kick or mute them from your backend, the dashboard or the CLI.
+description: Kick and ban players from room code, ban them from a project, kick or mute them from your backend or the dashboard, and manage bans from the CLI.
 section: Hosting
-order: 6
+order: 8
 ---
 
 A room can kick a connection and ban a player from itself in room code,
 which suits games where players run their own rooms. To act from outside
-a room, from your backend, the dashboard or the CLI, use bans, kicks and
-voice moderation through the [HTTP API](/docs/http). Each takes an
-API key, a personal token or a dashboard session.
+a room, use bans, kicks and voice moderation through the
+[HTTP API](/docs/http) from your backend, or the dashboard; the CLI
+manages bans. Each takes an API key, a personal token or a dashboard
+session.
 
 Players are named by their player ID: your [player
 token's](/docs/http/player-tokens) `sub`, or a guest's `guest:` ID. A room
@@ -21,6 +22,7 @@ sees it as `connection.player`.
 |---|---|---|---|
 | `room.kick(conn, reason?)` | 4006 | no; the player can join again | one connection |
 | `room.ban(player, { reason?, expiresAt? })` | 4014 | in room state, across hibernation | this room |
+| `room.ban(player, { network: true, for })`; see [Network bans](#network-bans) | 4014 | by the router, at most 3 days | this room, from the player's network |
 | A project ban; see [Bans](#bans) | 4013 | by the control server | every room of the project |
 
 The client sees the code as `IrtError.code` and the room's `reason` as
@@ -28,17 +30,20 @@ The client sees the code as `IrtError.code` and the room's `reason` as
 before `onJoin()` runs, and never shows in other clients' presence; so is a
 connection the room kicks in `onJoin()` before any `await`.
 
-This room lets its owner, the player whose token says so, kick and ban,
-and turns banned players away with a message:
+This room lets its owner, the player whose token says so, ban and
+unban, and turns banned players away with a message. Its calls are
+declared with [`call()`](/docs/room/call), so the room checks their
+args before a handler runs, since a modified client can send anything:
 
 ```ts
 // moderated-room.ts
-import { CallRejected, defineCalls, defineRoom, defineSchema, entity } from "@irtio/room";
+import { call, CallRejected, defineCalls, defineRoom, defineSchema, entity, string } from "@irtio/room";
 
-const calls = defineCalls<{
-  ban(args: { player: string; reason: string; hours?: number }): null;
-  unban(args: { player: string }): boolean;
-}>();
+const calls = defineCalls({
+  // hours: 0 bans for good
+  ban: call({ player: "string", reason: string(100), hours: "u32" }),
+  unban: call({ player: "string" }).returns<boolean>(),
+});
 const schema = defineSchema({ state: entity("lobby", { topic: "string" }), calls });
 
 const isOwner = (meta: unknown) => (meta as { owner?: boolean } | null)?.owner === true;
@@ -48,8 +53,7 @@ export default defineRoom({
   calls: {
     ban({ player, reason, hours }, { room, connection }) {
       if (!isOwner(connection.meta)) throw new CallRejected("only the room's owner can ban");
-      room.ban(player, { reason: reason.slice(0, 100), expiresAt: hours ? room.now() + hours * 3600_000 : undefined });
-      return null;
+      room.ban(player, { reason, expiresAt: hours > 0 ? room.now() + hours * 3600_000 : undefined });
     },
     unban({ player }, { room, connection }) {
       if (!isOwner(connection.meta)) throw new CallRejected("only the room's owner can unban");
@@ -83,7 +87,7 @@ Room code mutes a player's voice with `room.muteVoice(player, {
 expiresAt })`, kept in room state like a ban: the room leaves the player
 out of every listener's speakers, and the voice server stops it
 publishing until the mute ends. See
-[Proximity voice](/docs/room/guides/voice#muting-a-player). Room
+[Voice chat](/docs/room/guides/voice#muting-a-player). Room
 code has no call for project bans; call the HTTP API from your backend.
 
 ## Bans
@@ -109,8 +113,11 @@ curl -X POST https://api.irt.io/v1/projects/my-game/bans \
 - A project can have 10,000 active bans. Expired bans don't count.
 
 Banning a guest keeps out only that guest ID, and a guest gets a new one
-by clearing the browser's storage. A game that needs bans to stick should
-sign its own player tokens and turn guests off.
+in a new tab, or, with `guest: "browser"`, by clearing the browser's
+storage. A game that needs bans to stick should
+sign its own player tokens and turn guests off. For a guest who keeps
+coming back to one room, a room can ban their network for a time; see
+[Network bans](#network-bans).
 
 On the client, tell a banned player why they can't join:
 
@@ -121,7 +128,7 @@ import { CloseCode, connect, defineSchema, entity, IrtError } from "@irtio/clien
 const schema = defineSchema({ state: entity("table", { players: "u8" }) });
 
 try {
-  const room = await connect("main", { schema });
+  const room = await connect("https://rooms.irt.io/my-game/main", { schema });
   room.addEventListener("close", ({ error }) => {
     if (error?.code === CloseCode.Banned) console.log("you were banned from this game");
   });
@@ -130,6 +137,36 @@ try {
   else throw e;
 }
 ```
+
+## Network bans
+
+A room can keep a player's network out for a time, whatever player ID
+they come back with, by banning them with `network: true`:
+
+```ts nocheck
+room.ban(connection.player, { reason: "griefing", for: 10 * 60_000, network: true });
+```
+
+The router then refuses connections to that room from the networks the
+player was connected from, with close code 4014, until the ban lifts.
+Room code never sees the addresses. A network is an IPv4 address or an
+IPv6 `/64`.
+
+Many players can share a network: everyone at a school, an office or a
+café, everyone on one VPN server, or thousands of phones behind one
+mobile carrier address. A
+network ban keeps all of them out of the room, so:
+
+- Keep network bans short, minutes or hours. They last at most 3 days.
+- Use them for players who come back as new guests, not for every ban.
+- Ban networks only in rooms where turning away bystanders costs little,
+  such as a public lobby, and only from reports by several players or a
+  moderator.
+
+For cooldowns and limits rather than bans, such as a chat rate per
+network, use [`connection.network`](/docs/room/connection/network), an
+opaque string that's the same for each network on one day. See
+[`room.ban()`](/docs/room/room/ban#network-bans) for the details.
 
 ## Kicks
 
@@ -148,7 +185,7 @@ It answers `204`, or `404` when the player isn't connected to the room.
 
 ## Voice
 
-With [proximity voice](/docs/room/guides/voice) on, a player's voice
+With [voice chat](/docs/room/guides/voice) on, a player's voice
 can be muted for everyone in a room, or the player disconnected from the
 room's voice, with the HTTP API's [voice calls](/docs/http#rooms).
 Both answer `204`, or `404` when the player isn't in the room's voice.
@@ -161,7 +198,8 @@ voice token; kick or ban them for that.
 
 The dashboard's Bans tab lists a project's bans and adds and removes
 them, and each active room on the Rooms tab has a Moderate panel for
-kicks and voice. In a terminal:
+kicks and voice. The CLI has bans only; kick and mute from the
+dashboard, the HTTP API or room code. In a terminal:
 
 ```sh
 irt bans list

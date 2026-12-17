@@ -43,7 +43,7 @@ The client greets each player who joins, and stops when the match starts.
 // arrivals.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("lobby");
+const room = await connect("https://rooms.irt.io/my-game/lobby");
 const lobby = new AbortController();
 
 room.presence.addEventListener("join", ({ entry }) => console.log(`${entry.name || entry.player} joined`), { signal: lobby.signal });

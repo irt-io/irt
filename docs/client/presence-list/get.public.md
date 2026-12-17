@@ -44,7 +44,7 @@ The room relays chat with the sender's player ID. The client shows the sender's 
 // chat.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 room.addEventListener("message", ({ data }) => {
   const chat = data as { from?: string; message?: string } | null;

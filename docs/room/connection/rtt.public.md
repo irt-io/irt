@@ -19,6 +19,8 @@ A number of milliseconds, or `undefined` until the client's first ping.
 
 The client measures `rtt` and reports it, so a client can lie about it, as about its view tick. Cap whatever a game gives for it, such as the extra time a rhythm hit is judged with.
 
+The client times it on the page's main thread, so a busy page or a slow phone reports more than the network's round trip, as much as several times it. Give each player what their own `rtt` allows, capped, and keep rules every player shares, such as a wind-up others see, at a fixed time rather than one set by the largest `rtt` in the room. See [`RoomClient.rtt`](/docs/client/room-client/rtt).
+
 ## Examples
 
 ### Widening a rhythm game's hit window, up to a cap

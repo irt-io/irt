@@ -41,7 +41,7 @@ None (`undefined`).
 
 Owners are player IDs, not connections, and the player doesn't need to be connected. Ownership is room state, so it survives reconnects and hibernation. Giving an entity to the player who already owns it does nothing.
 
-The new owner gets the kind's `ownerOnly` fields right after the change, and the entity is always in its view. The previous owner's writes no longer apply, and they keep the `ownerOnly` values they had. The room may still write any field of an entity a player owns.
+The new owner gets the kind's restricted fields right after the change, and the entity is always in its view. The previous owner's writes no longer apply, and unless it shares an audience key with the entity, it's sent the change of owner and then the restricted fields' defaults. The room may still write any field of an entity a player owns.
 
 When the owner's presence ends, the kind's `onOwnerLeave` decides what happens to what the player still owns; see the [When the owner leaves](/docs/room/guides/ownership#when-the-owner-leaves) section of Ownership.
 

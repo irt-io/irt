@@ -1,6 +1,6 @@
 ---
 title: Testing rooms
-description: Patterns for testing rooms with @irtio/testing, from ticks and clocks to hibernation, crashes, reconnects, ownership, calls and migrations, and running them in CI.
+description: Patterns for testing rooms with @irtio/testing, from ticks and clocks to hibernation, crashes, reconnects, ownership, calls, hidden information and migrations, and running them in CI.
 section: Guides
 order: 6
 ---
@@ -241,6 +241,12 @@ waits for the same without a call, as after a message or after setting
 an owned entity's fields. It throws after 100 steps, listing what is
 still pending, such as a call whose handler never returns.
 
+Calls that race, such as two players' edits to one cell, can be started
+together and settled one at a time. A call that fails while the clock
+moves for another isn't reported as an unhandled rejection; it rejects
+when the test awaits it or passes it to `t.expectRejected()`. So a call
+the test never awaits fails silently: await each one.
+
 ```ts
 // shop.test.ts
 import { defineCalls, defineRoom, defineSchema, entity } from "@irtio/room";
@@ -270,6 +276,15 @@ test("a call resolves to the reply or rejects with the handler's error", async (
   expect(await t.settle(alice.client.calls.buy({ price: 4 }))).toEqual({ left: 6 });
   expect(alice.private.coins).toBe(6);
   await expect(t.settle(alice.client.calls.buy({ price: 40 }))).rejects.toThrow("call buy failed in the room: not enough coins");
+});
+
+test("of two calls that race, the second finds the coins spent", async () => {
+  const t = testRoom(room);
+  const alice = await t.connect({ player: "alice" });
+  const first = alice.client.calls.buy({ price: 6 });
+  const second = alice.client.calls.buy({ price: 6 });
+  expect(await t.settle(first)).toEqual({ left: 4 });
+  await t.expectRejected(second, "not enough coins");
 });
 
 test("a call in flight fails when the connection drops", async () => {
@@ -361,6 +376,39 @@ test("a room that throws stops alone", async () => {
 its tick and the stack. A test that doesn't expect it fails there, which
 is usually what you want.
 
+A lobby or a call to `room.handoff()` moves a player to another room.
+The test client's `handoffs` lists each move, and each one's `client` is a
+test client in the new room, so the test carries on there:
+
+```ts
+// handoff.test.ts
+import { defineRoom, defineSchema, entity } from "@irtio/room";
+import { createTestHost } from "@irtio/testing";
+import { expect, test } from "vitest";
+
+const schema = defineSchema({ state: entity("round", { started: "bool" }) });
+const match = defineRoom({
+  schema,
+  onMessage(message, { room }) {
+    if (message === "start") room.state.started = true;
+  },
+});
+
+test("ready players carry on in the match", async () => {
+  const host = createTestHost({ lobby: { minPlayers: 1, maxPlayers: 2, countdown: 0, to: { type: "match" } } }, {
+    types: { match },
+  });
+  const ada = await host.room("lobby").connect({ player: "ada" });
+  await ada.client.setLobbyReady(true);
+  await host.room("lobby").settle();
+  const next = ada.handoffs[0]!.as(schema);
+  expect(host.room(next.client.id).clients).toContain(next);
+  next.send("start");
+  await host.room(next.client.id).settle();
+  expect(next.client.state.started).toBe(true);
+});
+```
+
 ## Migrations
 
 Test a migration by making room state with the old build and waking it
@@ -437,12 +485,138 @@ rooms really hold.
 - Wire size: `client.lastUpdate` has the last state update's parts and
   bytes, to keep a game's bandwidth in check.
 
+## Hidden information
+
+To check that a player never gets what's meant for someone else, such
+as another player's cards or a deck's order, test what the other
+player's client holds: its `view()` of each kind, its `private` state
+and its `messages`, which hold what the room sent it.
+Don't search the raw WebSocket frames instead: state updates of 1 KB or
+more are sent compressed, so a search of the frames passes whatever is
+in them.
+
+This room deals two cards to each player from a
+[hidden kind](/docs/room/guides/state-sync#hidden-entities), in order,
+to keep the test short:
+
+```ts
+// hold-em.ts
+import { defineRoom, defineSchema, entity, json } from "@irtio/room";
+
+export const Hand = entity("hand", { cards: json<string[]>([]) });
+export const Deck = entity("deck", { order: json<string[]>([]) }, { hidden: true });
+
+export default defineRoom({
+  schema: defineSchema({ private: Hand, entities: [Deck] }),
+  onCreate({ room }) {
+    room.entities.create(Deck, { order: ["As", "Kd", "Qh", "Jc", "Ts", "9d"] });
+  },
+  onJoin(conn, { room }) {
+    const hand = room.private(conn);
+    // A reconnect keeps the hand it was dealt
+    if (hand.cards.length > 0) return;
+    const deck = [...room.entities.all(Deck)][0]!;
+    hand.cards = deck.order.slice(0, 2);
+    deck.order = deck.order.slice(2);
+  },
+});
+```
+
+The test takes Alice's cards and what's left of the deck from the room,
+then checks that nothing Bob holds contains them:
+
+```ts
+// hold-em.test.ts
+import { testRoom } from "@irtio/testing";
+import { expect, test } from "vitest";
+import room, { Deck } from "./hold-em.js";
+
+test("a player gets neither another's cards nor the deck", async () => {
+  const t = testRoom(room);
+  const alice = await t.connect({ player: "alice" });
+  const bob = await t.connect({ player: "bob" });
+  await t.settle();
+
+  const secrets = [...alice.private.cards, ...[...t.live.entities.all(Deck)][0]!.order];
+  expect(secrets).toHaveLength(4);
+  expect(bob.view(Deck)).toEqual([]);
+  const held = JSON.stringify([bob.private, bob.messages]);
+  for (const card of secrets) expect(held).not.toContain(card);
+});
+```
+
+Add every kind the game shows Bob to `held`, and the replies of any
+calls he makes. For a game with many players and interest,
+[`irt simulate`](/docs/tools/simulate) checks on every tick that no
+connection sees an entity or restricted field it shouldn't.
+
 ## Without a backend
 
 The host has `createRoom()`, `joinByCode()` and `listPublic()`, with the
 project's settings applied; pass settings with
 `testRoom(def, { settings })`. See
 [Games without a backend](/docs/guides/no-backend#testing).
+
+## Two-client smoke test
+
+To check the local server and WebSocket connection too, use the
+[shared counter](/docs/guides/agents#a-shared-counter). Stop any
+`irt dev` running in that project first. Save this as `smoke.mjs` beside
+`irt.config.ts` and run `node --test smoke.mjs` with Node 24 or later.
+
+```js
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { findPackageJSON } from "node:module";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { connect } from "@irtio/client";
+import { schema } from "./web/schema.js";
+
+test("both players see the same count", { timeout: 30_000 }, async (t) => {
+  // Start the installed CLI directly so cleanup stops it on Windows too.
+  const pkg = findPackageJSON("@irtio/cli", import.meta.url);
+  const { bin } = JSON.parse(readFileSync(pkg, "utf8"));
+  const cli = join(dirname(pkg), bin.irt);
+  const server = spawn(process.execPath, [cli, "dev", "--port", "0"], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const clients = [];
+  t.after(() => {
+    for (const client of clients) client.close();
+    server.kill();
+  });
+
+  let output = "";
+  server.stdout.on("data", chunk => { output += chunk; });
+  const project = await t.waitFor(() => {
+    const match = output.match(/project URL is (https?:\/\/[^;,\s]+)/);
+    assert.ok(match, "Waiting for irt dev to print the project URL");
+    return match[1];
+  }, { timeout: 15_000 });
+
+  const url = project + crypto.randomUUID();
+  for (let i = 0; i < 2; i++) {
+    clients.push(await connect(url, { schema, timeout: 5_000 }));
+  }
+  const [alice, bob] = clients;
+  assert.notEqual(alice.player, bob.player);
+  assert.equal(bob.state.count, 0);
+  await alice.calls.increment();
+  await t.waitFor(() => assert.equal(bob.state.count, 1));
+  await bob.calls.increment();
+  await t.waitFor(() => assert.equal(alice.state.count, 2));
+});
+```
+
+Port `0` lets the OS pick a free port. The CLI prints the project URL
+once the server is ready, followed by a `;`, which the pattern leaves
+out. Both clients join one new room per run because
+`irt dev` saves rooms in `.irt/data`. A call can finish before the other
+client receives the update, so wait for that client's state to change.
+Run the command twice to verify that each run starts at zero.
+
 
 ## In CI
 

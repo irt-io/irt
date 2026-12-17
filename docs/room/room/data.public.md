@@ -25,7 +25,9 @@ Use `room.data` rather than variables at the top level of the room module. A roo
 - outlives a room that hibernates, holding whatever it left there, and doesn't follow the room when it wakes in another room host
 - is lost when the room host restarts, crashes or drains
 
-Keep constants, schemas, steppers and other code that reads no room's data at module level. Keep game state, which must survive hibernation, in entities, [`room.state`](/docs/room/room/state) and private state, not in `room.data`. Steppers don't get `room`; see [Entity IDs and lookups](/docs/room/guides/state-sync#entity-ids-and-lookups) for data a stepper needs.
+Keep constants, schemas, steppers and other code that reads no room's data at module level. A cache whose entries depend only on their inputs, such as navigation meshes built from a terrain, may stay there too, since every room gets the same answer from it, but bound it, as a cache of the 100 most recently used entries is, since every room of the build in that room host fills it. A bundled engine that keeps its world or its state in module variables needs one instance per room: create it in `onCreate()` and `onWake()` and keep it in `room.data`.
+
+Keep game state, which must survive hibernation, in entities, [`room.state`](/docs/room/room/state) and private state, not in `room.data`. That includes anything queued between hooks, such as the players' intents for the next tick: `room.data` starts empty again after a wake, so a queue kept there loses what was in it when the room hibernated. Steppers don't get `room`; see [Entity IDs and lookups](/docs/room/guides/state-sync#entity-ids-and-lookups) for data a stepper needs.
 
 ## Examples
 

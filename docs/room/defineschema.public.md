@@ -36,6 +36,12 @@ defineSchema(declaration)
   `input`
   : A kind declaring a stepper's input fields, so inputs go as binary in that layout rather than as JSON. It's never created as an entity.
 
+  `events`
+  : An array of the kinds a stepper emits as events with `world.emit()`, each field of the event's values. They're never created as entities. The room handles them in its [`events`](/docs/room/room-definition/events) hook.
+
+  `held`
+  : An array of names of fields of the `input` kind that other players' clients may assume a player still holds. After each tick, the room sends every client each player's held fields whenever they change, and every client's [prediction](/docs/client/guides/prediction#predicting-other-players) steps other players with that input until the room sends a new one. Fields not listed are at their type's zero value in a held input, so leave out one-shots, such as a jump or a shot, which would repeat on every predicted tick, and anything other players mustn't see. `held` is part of the schema hash. Without it, the room sends no player's input to other clients.
+
 ### Return value
 
 A [`Schema`](/docs/room/schema).
@@ -43,7 +49,7 @@ A [`Schema`](/docs/room/schema).
 ### Exceptions
 
 `Error`
-: Thrown if an entity kind is declared twice; the `state` kind has writable or owner-only fields; the `private` kind has owner-only fields; the `state` or `private` kind is hidden; the `input` kind has writable or owner-only fields or a `json` field with an initial value; or the `state`, `private` or `input` kind has a `key`.
+: Thrown if `declaration` has a property not listed in [Parameters](#parameters), naming it; an entity kind is declared twice; the `state` kind has writable or restricted fields; the `private` kind has restricted fields; the `state` or `private` kind is hidden; the `input` kind has writable or restricted fields or a `json` field with an initial value; the `state`, `private` or `input` kind has a `key`; `held` is given without an `input` kind; or `held` names a field the `input` kind doesn't have, or names one twice.
 
 ## Examples
 
@@ -89,3 +95,4 @@ export default defineRoom({
 
 - [`Schema`](/docs/room/schema)
 - [State sync and interest](/docs/room/guides/state-sync)
+- [Client prediction](/docs/client/guides/prediction#predicting-other-players), for what `held` predicts

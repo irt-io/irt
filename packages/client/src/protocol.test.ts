@@ -119,14 +119,14 @@ describe("client protocol 3", () => {
 });
 
 describe("client protocol negotiation", () => {
-  it("refuses a client older than protocol 6", async () => {
+  it("refuses a client older than protocol 10", async () => {
     const server = await startLocalServer({ room: world(false), dataDir: mkdtempSync(join(tmpdir(), "irt-v5-")), port: 0 });
     try {
       const ws = new WebSocket(`${server.url.replace("http://", "ws://")}/demo/r1`);
       const closed = new Promise<{ code: number; reason: string }>((resolve) => ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason })));
       await new Promise((r) => ws.addEventListener("open", r));
-      ws.send(encodeClient({ type: "hello", version: 5, project: "demo", room: "r1", token: "", schemaHash: schema.hash }));
-      expect(await closed).toEqual({ code: CloseCode.VersionUnsupported, reason: "protocol version 5 isn't supported" });
+      ws.send(encodeClient({ type: "hello", version: 9, project: "demo", room: "r1", token: "", schemaHash: schema.hash }));
+      expect(await closed).toEqual({ code: CloseCode.VersionUnsupported, reason: "protocol version 9 isn't supported" });
     } finally {
       await server.close();
     }

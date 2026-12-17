@@ -31,7 +31,7 @@ A settings menu saves the player's volume to player data and loads it back. Savi
 // settings.ts
 import { connect, DataError } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 export async function saveVolume(volume: number): Promise<boolean> {
   try {

@@ -54,7 +54,7 @@ const stepper = defineStepper<{ walk: number }>({
   },
 });
 
-const room = await connect("warehouse", { schema });
+const room = await connect("https://rooms.irt.io/my-game/warehouse", { schema });
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Porter)].find((p) => p.owner === r.player),
   sample: () => ({ walk: 0 }),
@@ -68,4 +68,5 @@ Each frame, `crates.get(crate)` gives where to draw a crate.
 
 - [`Prediction.reckon()`](/docs/client/prediction/reckon)
 - [`Interpolator`](/docs/client/interpolator)
+- [`Drawer`](/docs/client/drawer), to reckon only what the local player acts on
 - [Reckoning remote entities](/docs/client/guides/prediction#reckoning-remote-entities)

@@ -96,6 +96,58 @@ vi.mock("livekit-client", () => ({
   Track: { Kind: { Audio: "audio" }, Source: { Microphone: "microphone" } },
 }));
 
+/**
+ * Web Audio as voice uses it, with the gains, panners and contexts it makes for the test to read.
+ * A context starts in `state` and runs once resumed while `allowed` is set, as after a gesture.
+ */
+function stubWebAudio(state: AudioContextState = "running") {
+  const param = () => ({ value: 0 });
+  const node = () => ({ connect: (next: unknown) => next, disconnect() {} });
+  const gains: { gain: { value: number } }[] = [];
+  const panners: Record<string, { value: number }>[] = [];
+  const contexts: (EventTarget & { state: AudioContextState; allowed: boolean })[] = [];
+  vi.stubGlobal("MediaStream", class {});
+  vi.stubGlobal(
+    "PannerNode",
+    class {
+      positionX = param();
+      positionY = param();
+      positionZ = param();
+      connect = (next: unknown) => next;
+      disconnect() {}
+      constructor() {
+        panners.push(this as never);
+      }
+    },
+  );
+  vi.stubGlobal(
+    "AudioContext",
+    class extends EventTarget {
+      state = state;
+      allowed = false;
+      listener = { positionX: param(), positionY: param(), positionZ: param() };
+      createMediaStreamDestination = () => ({ stream: null });
+      createMediaStreamSource = node;
+      createGain = () => {
+        const gain = { ...node(), gain: param() };
+        gains.push(gain);
+        return gain;
+      };
+      constructor() {
+        super();
+        contexts.push(this);
+      }
+      async resume() {
+        if (!this.allowed || this.state === "running") return;
+        this.state = "running";
+        this.dispatchEvent(new Event("statechange"));
+      }
+      async close() {}
+    },
+  );
+  return { gains, panners, contexts };
+}
+
 function roomClient(project = "p1") {
   const client = Object.assign(new EventTarget(), {
     voice: { url: "ws://voice", token: "t" },
@@ -344,17 +396,21 @@ describe("local volume and blocking", () => {
     await voice.disconnect();
   });
 
-  it("multiplies the local volume into the distance attenuation", async () => {
+  it("multiplies the local volume into the distance attenuation on the speaker's gain, as iOS ignores an element's volume", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    const { gains } = stubWebAudio();
     const at: Record<string, { x: number; y: number }> = { alice: { x: 0, y: 0 }, bob: { x: 5, y: 0 } };
     const { voice, lk } = await joined("p1", { position: (p: string) => at[p], range: 10 });
     const element = document.createElement("audio");
-    lk.emit("TrackSubscribed", { kind: "audio", attach: () => element }, {}, { identity: "bob" });
-    expect(element.volume).toBe(0.5);
+    lk.emit("TrackSubscribed", { kind: "audio", attach: () => element, mediaStreamTrack: {} }, {}, { identity: "bob" });
+    expect(element.muted).toBe(true);
+    expect(gains[0]!.gain.value).toBe(0.5);
     voice.setVolume("bob", 0.5);
-    expect(element.volume).toBe(0.25);
+    expect(gains[0]!.gain.value).toBe(0.25);
+    at.bob = { x: 20, y: 0 };
     voice.setVolume("bob", 2);
     expect(voice.volume("bob")).toBe(1);
+    expect(gains[0]!.gain.value).toBe(0);
     await voice.disconnect();
   });
 
@@ -370,38 +426,7 @@ describe("local volume and blocking", () => {
 
   it("sets the local volume on the speaker's gain with spatial audio, and its position on the panner", async () => {
     vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
-    const param = () => ({ value: 0 });
-    const node = () => ({ connect: (next: unknown) => next, disconnect() {} });
-    const gains: { gain: { value: number } }[] = [];
-    const panners: Record<string, { value: number }>[] = [];
-    vi.stubGlobal("MediaStream", class {});
-    vi.stubGlobal(
-      "PannerNode",
-      class {
-        positionX = param();
-        positionY = param();
-        positionZ = param();
-        connect = (next: unknown) => next;
-        disconnect() {}
-        constructor() {
-          panners.push(this as never);
-        }
-      },
-    );
-    vi.stubGlobal(
-      "AudioContext",
-      class {
-        listener = { positionX: param(), positionY: param(), positionZ: param() };
-        createMediaStreamDestination = () => ({ stream: null });
-        createMediaStreamSource = node;
-        createGain = () => {
-          const gain = { ...node(), gain: param() };
-          gains.push(gain);
-          return gain;
-        };
-        async close() {}
-      },
-    );
+    const { gains, panners } = stubWebAudio();
     const at: Record<string, { x: number; y: number }> = { alice: { x: 0, y: 0 }, bob: { x: 5, y: 2 } };
     const { voice, lk } = await joined("p1", { spatial: true, position: (p: string) => at[p], range: 10 });
     const element = document.createElement("audio");
@@ -414,6 +439,68 @@ describe("local volume and blocking", () => {
     delete at.bob;
     voice.setVolume("bob", 0.3);
     expect(gains[0]!.gain.value).toBe(0);
+    await voice.disconnect();
+  });
+});
+
+describe("audio the browser blocks until a gesture", () => {
+  afterEach(() => {
+    rooms.length = 0;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function hearingBob() {
+    const voice = joinVoice(roomClient() as never);
+    await vi.waitFor(() => expect(rooms).toHaveLength(1));
+    const lk = rooms[0]!;
+    lk.finishConnecting();
+    await vi.waitFor(() => expect(voice.livekit).toBe(lk));
+    const seen: boolean[] = [];
+    voice.addEventListener("canPlayAudio", (e) => seen.push(e.detail));
+    lk.emit("TrackSubscribed", { kind: "audio", attach: (e: HTMLAudioElement) => e, mediaStreamTrack: {} }, {}, { identity: "bob" });
+    return { voice, seen };
+  }
+
+  it("reports a refused play and plays every element again on the next gesture", async () => {
+    stubWebAudio();
+    let allowed = false;
+    const played: HTMLMediaElement[] = [];
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLMediaElement) {
+      // Browsers let a muted element play without a gesture.
+      if (!allowed && !this.muted) return Promise.reject(new DOMException("play() needs a gesture", "NotAllowedError"));
+      played.push(this);
+      return Promise.resolve();
+    });
+    const { voice, seen } = await hearingBob();
+    await vi.waitFor(() => expect(voice.canPlayAudio).toBe(false));
+    played.length = 0;
+    allowed = true;
+    document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    await vi.waitFor(() => expect(voice.canPlayAudio).toBe(true));
+    expect(played.map((e) => e.muted).sort()).toEqual([false, true]);
+    expect(seen).toEqual([false, true]);
+    await voice.disconnect();
+  });
+
+  it("reports a suspended context and resumes it on the next gesture", async () => {
+    const { contexts } = stubWebAudio("suspended");
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    const { voice, seen } = await hearingBob();
+    await vi.waitFor(() => expect(voice.canPlayAudio).toBe(false));
+    contexts[0]!.allowed = true;
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true }));
+    await vi.waitFor(() => expect(voice.canPlayAudio).toBe(true));
+    expect(seen).toEqual([false, true]);
+    await voice.disconnect();
+  });
+
+  it("can play audio while the browser allows it", async () => {
+    stubWebAudio();
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    const { voice, seen } = await hearingBob();
+    await new Promise((r) => setTimeout(r, 20));
+    expect([voice.canPlayAudio, seen]).toEqual([true, []]);
     await voice.disconnect();
   });
 });
@@ -481,6 +568,7 @@ describe("in a page the playtest runner opened", () => {
   afterEach(() => {
     rooms.length = 0;
     delete (globalThis as { __irtPlaytest?: unknown }).__irtPlaytest;
+    vi.unstubAllGlobals();
   });
 
   it("hands the runner the Voice and each speaker's audio as it's subscribed and unsubscribed", async () => {
@@ -493,6 +581,7 @@ describe("in a page the playtest runner opened", () => {
       speaker: (player: string, track: unknown) => taps.push([player, track]),
     };
     vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    stubWebAudio();
     const voice = joinVoice(roomClient() as never, {});
     expect(voices).toEqual([voice]);
     await vi.waitFor(() => expect(rooms).toHaveLength(1));

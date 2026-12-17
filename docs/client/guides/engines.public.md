@@ -21,6 +21,40 @@ and [React](/docs/client/guides/engines/react). Each does the same six things:
 | Write direct input | Writable fields on `entities.mine(kind)` | Pointer events |
 | Ask the room for something | `room.calls.name(args)` | A button |
 
+## Loading the engine
+
+The guides import the engine by its package name, such as
+`import * as THREE from "three"`, which a bundler resolves. The page
+`irt init` makes has no build: an import map loads `@irtio/client`
+from irt.io. Such a page loads an engine by adding it to the import
+map, from a CDN that serves ES modules:
+
+```html
+<script type="importmap">
+  {
+    "imports": {
+      "@irtio/client": "https://irt.io/client/5.js",
+      "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"
+    }
+  }
+</script>
+```
+
+Once the page's module is in `tsconfig.json`'s `include`, `irt build`
+and `irt deploy` check it, so install the engine as a dev dependency at
+the version the import map loads, with its types where the package has
+none, for the checker to find:
+
+```sh
+npm install --save-dev three@0.187.0 @types/three@0.187.0
+```
+
+Engines that ship as many modules, or that need a build step of their
+own, are easier with a bundler. Set `site.build` in `irt.config.ts` to
+the command that builds the site into `site.dir`, and `irt dev`,
+`irt build` and `irt deploy` run it; see
+[Vite and SvelteKit](/docs/hosting/vite).
+
 ## Shared module and room
 
 Every player is a runner moved by the arrow keys, which points where the
@@ -121,28 +155,34 @@ The `runner` write handler keeps a modified client from writing `NaN`
 or `Infinity`: an `f32` field accepts both, and every other client would
 draw it.
 
+A Three.js world whose ground plane is `x` and `z`, with `y` up, keeps
+its entities in `x`, `y` and `z` fields and uses `grid({ dims: "xz" })`,
+so interest divides the ground rather than the height; see
+[Grids](/docs/room/guides/state-sync#grids).
+
 ## Connecting
 
 The engine guides construct a `RoomClient` instead of awaiting
-`connect()`, so that their listeners are in place before the first state
-update arrives:
+`connect()`, so that their listeners, a `waking` one included, are in
+place before the first state update arrives:
 
 ```ts nocheck
-const room = new RoomClient(roomId, { schema });
+const room = new RoomClient(roomUrl, { schema });
 room.entities.onEnter(Runner, (r) => addSprite(r));
 room.addEventListener("close", (e) => showError(e.error));
 await room.ready;
 ```
 
-`connect()` resolves only after the first full state update has been
-applied, and `onEnter()` doesn't replay entities that are already there,
-so listeners added after `await connect(...)` miss every entity the room
-had when the player joined. Either add them before `ready` resolves, as
-the engine guides do, or first walk `room.entities.all(kind)` for what is already there.
+`onEnter()` first calls its callback for each entity of the kind
+already in view, so a listener added after `await connect(...)` gets the
+entities the room had when the player joined, as one added before
+`ready` does. Neither gets an entity twice.
 
 `ready` rejects as `connect()` does, and `close` fires either way, so a
 `close` listener is the one place to report a connection that failed or
-ended. Calls and `send()` throw until `ready` resolves. A `waking`
+ended. Calls, `send()` and `predict()` throw until `ready` resolves, so
+the engine guides make the prediction in `room.ready.then(...)` and
+draw nothing until it exists; `interpolate()` works before. A `waking`
 listener added before `ready` shows the room starting, which a
 listener added after `await connect(...)` would miss.
 
@@ -153,9 +193,9 @@ listener added after `await connect(...)` would miss.
 | `open` | Clear the message. After a reconnect, `reconnected` is true and every entity has left and entered again |
 | `close` | `e.error.message`. Reload on a `VersionError` (4004), offer a rejoin on 4011 and tell the player they're playing elsewhere on 4012 |
 
-The room comes from outside the scene: a room URL, or a room ID
-relative to the page's `irt-project` meta tag, which `irt dev` and IRT
-sites add, from your lobby, through
+The room comes from outside the scene as a whole room URL: one under the
+project URL, such as `new URL(id, "https://rooms.irt.io/my-game/")`
+for a room ID in the page's query, from your lobby, through
 [`createRoom()`, `joinByCode()` or `quickJoin()`](/docs/client/one-page#room-wide-requests-for-games-without-a-backend)
 or your backend. No router or region appears in client code.
 
@@ -199,6 +239,118 @@ number.
 so read input state there (which keys are down) rather than input
 events.
 
+## When the engine moves the player
+
+Some engines run the player's movement themselves, with their own
+physics and collisions, such as a voxel engine walking over its terrain.
+Porting that into a deterministic stepper for
+[prediction](/docs/client/guides/prediction) is often more work than
+the game needs. Instead, the engine can move the player and write the
+position to an entity the player owns, and the room checks each write.
+To set it up:
+
+1. Declare the position fields `writable`, and create the entity in the
+   room with the player as its owner.
+2. In the room's [`writes`](/docs/room/room-definition/writes) handler,
+   bound how far a write may move the entity. The context's `elapsed`
+   is the time since that player's last applied write; see the
+   [Bounding speed](/docs/room/guides/ownership#bounding-speed) section
+   of Ownership.
+3. On the client, put the engine's body where the entity is when the
+   entity enters, then copy the body's position into the entity each
+   frame it moves.
+4. Teleport the body in [`onCorrect()`](/docs/client/entity-store/oncorrect)
+   when the room overrules a write.
+
+The room bounds horizontal speed and falling speed apart, since a fall
+is far faster than a walk:
+
+```ts
+// walker-room.ts
+import { defineRoom, defineSchema, entity } from "@irtio/room";
+
+export const Walker = entity("walker", { x: "f32", y: "f32", z: "f32" }, { writable: ["x", "y", "z"] });
+export const schema = defineSchema({ entities: [Walker] });
+// Blocks per second, with slack for writes that arrive late or bunched
+const WALK = 8;
+const FALL = 60;
+
+export default defineRoom({
+  schema,
+  tickRate: 20,
+  onJoin(conn, { room }) {
+    if ([...room.entities.ownedBy(conn.player, Walker)].length > 0) return;
+    room.entities.create(Walker, { y: 40 }, { owner: conn.player });
+  },
+  writes: {
+    walker(write, { entity, elapsed }) {
+      // Without a last write to measure from, allow one tick's move
+      const seconds = (elapsed ?? 50) / 1000;
+      const dx = (write.x ?? entity.x) - entity.x;
+      const dz = (write.z ?? entity.z) - entity.z;
+      const dy = (write.y ?? entity.y) - entity.y;
+      if (Math.hypot(dx, dz) > WALK * seconds || Math.abs(dy) > FALL * seconds) return undefined;
+      return write;
+    },
+  },
+});
+```
+
+The client writes only when the body moved, so a correction can land
+once the player stops:
+
+```ts
+// walker-client.ts
+import { connect } from "@irtio/client";
+import { schema, Walker } from "./walker-room.js";
+
+// The engine's own player body, as the engine exposes it
+declare const body: {
+  position: [number, number, number];
+  teleport(x: number, y: number, z: number): void;
+};
+
+const room = await connect("https://rooms.irt.io/my-game/main", { schema });
+const mine = () => [...room.entities.mine(Walker)][0];
+
+room.entities.onEnter(Walker, (w) => {
+  if (room.entities.ownerOf(w) === room.player) body.teleport(w.x, w.y, w.z);
+});
+room.entities.onCorrect(Walker, (me) => body.teleport(me.x, me.y, me.z));
+
+function frame(): void {
+  const me = mine();
+  const [x, y, z] = body.position.map(Math.fround);
+  if (me && (x !== me.x || y !== me.y || z !== me.z)) {
+    me.x = x!;
+    me.y = y!;
+    me.z = z!;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+```
+
+The client sends writes at most once a room tick. A correction for a
+field with a write still on its way is dropped, since that write is
+newer, so while the player keeps moving the room's value and the
+player's own view can differ: other players see the room's value, and
+the player sees the correction once they stop. For the room to move the
+player, such as a respawn, a teleport or knockback, send the client a
+message and move the body there; a room write alone loses to the next
+write the player sends.
+
+Other players' walkers are drawn with `room.interpolate()`, as in
+[Frame loop](#frame-loop). This trades authority for simplicity. The
+room checks only what its handler checks, so a modified client can fly,
+pass through walls the room doesn't know, or ignore knockback, within
+the speed limit. The room can't push or carry the player, and it
+doesn't combine with `@irtio/physics` bodies, whose pose fields can't
+be writable. Each client collides against other players' interpolated
+positions, about 100 ms old, so two clients can disagree on a bump.
+Keep a stepper with prediction for movement that decides a game's
+outcome, such as a race or a fight.
+
 ## Teardown
 
 When the scene, level or component goes away:
@@ -220,9 +372,6 @@ several scenes should create them once per client, not once per scene.
 
 ## Common mistakes
 
-- **Adding `onEnter()` after `await connect(...)`.** The entities already
-  in the room never enter. Construct a `RoomClient` and add listeners
-  before `ready`.
 - **Drawing `room.entities` values directly.** They change once per
   state update and stutter. Interpolate remote entities and render the
   prediction for the local one.

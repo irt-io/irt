@@ -70,9 +70,34 @@ pub struct Open {
     /// client connected, so the host daemon keeps the newest of a player's connections through
     /// two routers. On the wire after `slept`, only when set, from link 12.
     pub connected_ms: Option<u64>,
+    /// For a connection a handoff brought, the room it came from and the data that room gave the
+    /// person. On the wire after `client`, as bit 2 of the byte that says `slept`, then before
+    /// `connected_ms`, from link 13 and room host socket 12. A reopen after a sleep can have it,
+    /// for a connection whose first `open` met the room going to sleep.
+    pub handoff: Option<Arrival>,
+    /// The client's network as room code sees it: an opaque keyed hash of its address's network,
+    /// which changes each UTC day. On the wire after the handoff, as bit 4 of the byte that says
+    /// `slept`, from link 13 and room host socket 12.
+    pub network: Option<String>,
     /// Goes as the `open` of link and room host socket version 10, which carries the low 32 bits
     /// of `schema_hash`, for a peer of that version. Set when one was read.
     pub v10: bool,
+}
+
+/// Bits of the byte after an `open`'s `client`: the connection was held while the room slept, a
+/// handoff's `Arrival` follows, and the client's network follows.
+const OPEN_SLEPT: u8 = 1;
+const OPEN_HANDOFF: u8 = 2;
+const OPEN_NETWORK: u8 = 4;
+
+/// Where a connection a handoff brought came from: the room, and the person's data from it as
+/// JSON, if it gave any. `id` names the handoff, so the host daemon gives a room each handoff's
+/// arrival of a person once, however many routers hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    pub from: RoomId,
+    pub data: Option<String>,
+    pub id: u64,
 }
 
 /// What the room host needs to know of a client's `hello`.
@@ -176,6 +201,11 @@ pub enum ParentFrame {
         handoff: Option<String>,
         /// Why the room woke. On the wire only after `size` and `handoff`.
         reason: Option<WakeReason>,
+        /// How the room that last had this ID was deleted, `{deletedAt, reason}` as JSON, from
+        /// the record's `previous`. On the wire only after `size` and `reason`, as `handoff` is, so
+        /// a frame without `size` leaves it out; the host daemon always sends `size`. Sent only to
+        /// a room host of `PREVIOUS_VERSION` or later.
+        previous: Option<String>,
     },
     /// With `sleep`, the room saves its presence and connections and runs no leave hooks; on
     /// the wire only when set.
@@ -264,6 +294,13 @@ pub enum RoomHostFrame {
         generation: Generation,
         reason: String,
     },
+    /// The room's onCreate refused it, with `reason`: it saved nothing, and its record is deleted
+    /// rather than kept. From `REFUSED_VERSION`.
+    RoomRefused {
+        room: RoomKey,
+        generation: Generation,
+        reason: String,
+    },
     /// `Idle` asks for the hibernation a room with no connections gets; on the wire only when
     /// `Idle`.
     HibernateRequest {
@@ -342,6 +379,14 @@ pub enum RoomHostFrame {
         generation: Generation,
         public: bool,
     },
+    /// The room banned the networks of the player's connections to it until `until`, in Unix
+    /// milliseconds, or lifted the player's network ban for `None`. From room host socket 12.
+    NetworkBan {
+        room: RoomKey,
+        generation: Generation,
+        player: PlayerId,
+        until: Option<u64>,
+    },
 }
 
 /// What a frame costs in a queue: its payload plus a little for the rest.
@@ -357,9 +402,15 @@ impl ParentFrame {
                 ParentFrame::Open(o) => o.meta.len(),
                 ParentFrame::Data(d) => d.payload.len(),
                 ParentFrame::Api(a) => a.call.len(),
-                ParentFrame::StartRoom { meta, handoff, .. } => {
-                    meta.as_ref().map_or(0, String::len) + handoff.as_ref().map_or(0, String::len)
-                }
+                ParentFrame::StartRoom {
+                    meta,
+                    handoff,
+                    previous,
+                    ..
+                } => [meta, handoff, previous]
+                    .iter()
+                    .map(|s| s.as_ref().map_or(0, String::len))
+                    .sum(),
                 ParentFrame::QueryReply { reply, .. } | ParentFrame::HandoffReply { reply, .. } => {
                     reply.len()
                 }
@@ -392,38 +443,82 @@ impl Open {
         }
         if let Some(c) = self.client {
             w.varint(c.protocol).varint(c.resume.0);
+            let mut flags = 0;
             if self.slept {
-                w.u8(1);
-                if let Some(ms) = self.connected_ms {
-                    w.varint(ms);
-                }
+                flags |= OPEN_SLEPT;
+            }
+            if self.handoff.is_some() {
+                flags |= OPEN_HANDOFF;
+            }
+            if self.network.is_some() {
+                flags |= OPEN_NETWORK;
+            }
+            if flags != 0 {
+                w.u8(flags);
+            }
+            if let Some(a) = &self.handoff {
+                w.string(a.from.as_str())
+                    .string(a.data.as_deref().unwrap_or(""))
+                    .varint(a.id);
+            }
+            if let Some(n) = &self.network {
+                w.string(n);
+            }
+            if let Some(ms) = self.connected_ms.filter(|_| self.slept) {
+                w.varint(ms);
             }
         }
     }
 
     pub fn read(r: &mut Reader, v10: bool) -> Result<Self, DecodeError> {
         let (room, generation) = room(r)?;
+        let connection = connection(r)?;
+        let player = PlayerId::try_from(r.string("player")?)?;
+        let meta = r.string("meta")?;
+        let schema_hash = if v10 { u64::from(r.u32()?) } else { r.u64()? };
+        let client = if r.remaining() > 0 {
+            Some(ClientHello {
+                protocol: r.varint()?,
+                resume: Generation(r.varint()?),
+            })
+        } else {
+            None
+        };
+        let flags = if r.remaining() > 0 { r.u8()? } else { 0 };
+        if flags & !(OPEN_SLEPT | OPEN_HANDOFF | OPEN_NETWORK) != 0 {
+            return Err(DecodeError::Value("slept"));
+        }
+        let slept = flags & OPEN_SLEPT != 0;
+        let handoff = if flags & OPEN_HANDOFF != 0 {
+            Some(Arrival {
+                from: RoomId::try_from(r.string("from")?)?,
+                data: Some(r.string("data")?).filter(|d| !d.is_empty()),
+                id: r.varint()?,
+            })
+        } else {
+            None
+        };
+        let network = if flags & OPEN_NETWORK != 0 {
+            Some(r.string("network")?)
+        } else {
+            None
+        };
         Ok(Open {
             room,
             generation,
-            connection: connection(r)?,
-            player: PlayerId::try_from(r.string("player")?)?,
-            meta: r.string("meta")?,
-            schema_hash: if v10 { u64::from(r.u32()?) } else { r.u64()? },
-            client: if r.remaining() > 0 {
-                Some(ClientHello {
-                    protocol: r.varint()?,
-                    resume: Generation(r.varint()?),
-                })
-            } else {
-                None
-            },
-            slept: r.remaining() > 0 && bool_u8(r, "slept")?,
+            connection,
+            player,
+            meta,
+            schema_hash,
+            client,
+            slept,
             connected_ms: if r.remaining() > 0 {
                 Some(r.varint()?)
             } else {
                 None
             },
+            handoff,
+            network,
             v10,
         })
     }
@@ -606,6 +701,7 @@ impl Frame for ParentFrame {
                 max_players,
                 handoff,
                 reason,
+                previous,
             } => {
                 put_room(w, room, *generation);
                 w.bytes(base).varint(log.len() as u64);
@@ -630,11 +726,14 @@ impl Frame for ParentFrame {
                 }
                 if let Some(size) = size {
                     w.u8(size.to_u8());
-                    if handoff.is_some() || reason.is_some() {
+                    if handoff.is_some() || reason.is_some() || previous.is_some() {
                         w.string(handoff.as_deref().unwrap_or(""));
                     }
-                    if let Some(reason) = reason {
-                        w.u8(reason.to_u8());
+                    if reason.is_some() || previous.is_some() {
+                        w.u8(reason.unwrap_or(WakeReason::Connect).to_u8());
+                    }
+                    if let Some(previous) = previous {
+                        w.string(previous);
                     }
                 }
             }
@@ -736,6 +835,11 @@ impl Frame for ParentFrame {
                 } else {
                     None
                 };
+                let previous = if r.remaining() > 0 {
+                    Some(r.string("previous")?).filter(|p| !p.is_empty())
+                } else {
+                    None
+                };
                 ParentFrame::StartRoom {
                     room,
                     generation,
@@ -750,6 +854,7 @@ impl Frame for ParentFrame {
                     max_players,
                     handoff,
                     reason,
+                    previous,
                 }
             }
             0x21 => {
@@ -835,6 +940,8 @@ impl Frame for RoomHostFrame {
             RoomHostFrame::Query { .. } => 0xAD,
             RoomHostFrame::Handoff { .. } => 0xAE,
             RoomHostFrame::Public { .. } => 0xC1,
+            RoomHostFrame::NetworkBan { .. } => 0xC2,
+            RoomHostFrame::RoomRefused { .. } => 0xC3,
         }
     }
 
@@ -896,6 +1003,11 @@ impl Frame for RoomHostFrame {
                 room,
                 generation,
                 reason,
+            }
+            | RoomHostFrame::RoomRefused {
+                room,
+                generation,
+                reason,
             } => {
                 put_room(w, room, *generation);
                 w.string(reason);
@@ -926,6 +1038,16 @@ impl Frame for RoomHostFrame {
             } => {
                 put_room(w, room, *generation);
                 w.u8(u8::from(*public));
+            }
+            RoomHostFrame::NetworkBan {
+                room,
+                generation,
+                player,
+                until,
+            } => {
+                put_room(w, room, *generation);
+                w.string(player.as_str())
+                    .f64(until.map_or(0.0, |ms| ms as f64));
             }
             RoomHostFrame::Stats(json) => {
                 w.string(json);
@@ -1091,6 +1213,28 @@ impl Frame for RoomHostFrame {
                     public: bool_u8(r, "public")?,
                 }
             }
+            0xC2 => {
+                let (room, generation) = room(r)?;
+                let player = PlayerId::try_from(r.string("player")?)?;
+                let until = r.f64()?;
+                if !until.is_finite() || until < 0.0 {
+                    return Err(DecodeError::Value("network ban expiry"));
+                }
+                RoomHostFrame::NetworkBan {
+                    room,
+                    generation,
+                    player,
+                    until: (until > 0.0).then(|| until.ceil() as u64),
+                }
+            }
+            0xC3 => {
+                let (room, generation) = room(r)?;
+                RoomHostFrame::RoomRefused {
+                    room,
+                    generation,
+                    reason: r.string("reason")?,
+                }
+            }
             0xA7 => RoomHostFrame::Stats(r.string("stats")?),
             0xA8 => {
                 let (room, generation) = room(r)?;
@@ -1207,6 +1351,7 @@ mod tests {
             handoff: None,
             reason: None,
             max_players: None,
+            previous: None,
         };
         let mut buf = BytesMut::new();
         encode_frame(&frame, &mut buf).expect("frame encodes");
@@ -1229,6 +1374,7 @@ mod tests {
             size: None,
             handoff: None,
             reason: None,
+            previous: None,
         };
         let mut buf = BytesMut::new();
         encode_frame(&frame, &mut buf).expect("frame encodes");
@@ -1253,6 +1399,7 @@ mod tests {
                 handoff: None,
                 reason: None,
                 max_players: None,
+                previous: None,
             },
             ParentFrame::StartRoom {
                 room: key(),
@@ -1268,6 +1415,7 @@ mod tests {
                 handoff: None,
                 reason: None,
                 max_players: None,
+                previous: None,
             },
             ParentFrame::StartRoom {
                 room: key(),
@@ -1283,6 +1431,7 @@ mod tests {
                 handoff: None,
                 reason: None,
                 max_players: None,
+                previous: None,
             },
             ParentFrame::HibernateRoom {
                 room: key(),
@@ -1321,6 +1470,7 @@ mod tests {
                 handoff: None,
                 reason: None,
                 max_players: None,
+                previous: None,
             },
             ParentFrame::StartRoom {
                 room: key(),
@@ -1336,6 +1486,7 @@ mod tests {
                 handoff: None,
                 reason: None,
                 max_players: None,
+                previous: None,
             },
             ParentFrame::StartRoom {
                 room: key(),
@@ -1351,6 +1502,7 @@ mod tests {
                 size: Some(RoomSize::Small),
                 handoff: None,
                 reason: None,
+                previous: None,
             },
             ParentFrame::StartRoom {
                 room: key(),
@@ -1366,6 +1518,7 @@ mod tests {
                 size: None,
                 handoff: None,
                 reason: None,
+                previous: None,
             },
             ParentFrame::StartRoom {
                 room: key(),
@@ -1381,6 +1534,7 @@ mod tests {
                 size: Some(RoomSize::Standard),
                 handoff: Some(r#"{"lobby":"l1","players":[],"bots":[]}"#.into()),
                 reason: None,
+                previous: None,
             },
             ParentFrame::HandoffReply {
                 room: key(),
@@ -1464,6 +1618,11 @@ mod tests {
                 room: key(),
                 generation: g,
                 reason: "error".into(),
+            },
+            RoomHostFrame::RoomRefused {
+                room: key(),
+                generation: g,
+                reason: "no such district".into(),
             },
             RoomHostFrame::HibernateRequest {
                 room: key(),
@@ -1553,6 +1712,7 @@ mod tests {
             size: Some(RoomSize::Small),
             handoff: Some("{}".into()),
             reason: None,
+            previous: None,
         };
         let mut buf = BytesMut::new();
         encode_frame(&frame, &mut buf).expect("frame encodes");
@@ -1575,10 +1735,39 @@ mod tests {
             size: Some(RoomSize::Small),
             handoff: None,
             reason: Some(WakeReason::Alarm),
+            previous: None,
         };
         let mut buf = BytesMut::new();
         encode_frame(&frame, &mut buf).expect("frame encodes");
         assert!(buf.ends_with(b"\x00\x02\x00\x00\x02"));
+        round_trip(vec![frame]);
+    }
+
+    #[test]
+    fn a_previous_follows_the_wake_reason_in_start_room() {
+        let previous = r#"{"deletedAt":5,"reason":"retention"}"#;
+        let frame = ParentFrame::StartRoom {
+            room: key(),
+            generation: Generation(1),
+            base: Bytes::new(),
+            log: vec![],
+            join_code: None,
+            max_speakers: None,
+            meta: None,
+            creator: None,
+            room_type: None,
+            max_players: Some(2),
+            size: Some(RoomSize::Small),
+            handoff: None,
+            reason: Some(WakeReason::Api),
+            previous: Some(previous.into()),
+        };
+        let mut buf = BytesMut::new();
+        encode_frame(&frame, &mut buf).expect("frame encodes");
+        let mut tail = b"\x02\x00\x00\x01".to_vec();
+        tail.push(previous.len() as u8);
+        tail.extend_from_slice(previous.as_bytes());
+        assert!(buf.ends_with(&tail));
         round_trip(vec![frame]);
     }
 
@@ -1697,5 +1886,56 @@ mod tests {
             decode_frame::<RoomHostFrame>(&mut buf),
             Err(DecodeError::Value("connection"))
         ));
+    }
+
+    #[test]
+    fn an_open_s_network_follows_its_handoff_and_comes_before_connected_ms() {
+        let open = |handoff: Option<Arrival>| Open {
+            room: key(),
+            generation: Generation(2),
+            connection: ConnectionId(4),
+            player: PlayerId::try_from("guest:ab").expect("valid player"),
+            meta: "{}".into(),
+            schema_hash: 9,
+            client: Some(ClientHello {
+                protocol: 10,
+                resume: Generation(0),
+            }),
+            slept: true,
+            connected_ms: Some(7),
+            handoff,
+            network: Some("n3tw0rk".into()),
+            v10: false,
+        };
+        let mut buf = BytesMut::new();
+        encode_frame(&ParentFrame::Open(open(None)), &mut buf).expect("frame encodes");
+        assert!(buf.ends_with(b"\x05\x07n3tw0rk\x07"));
+        let arrival = Arrival {
+            from: RoomId::try_from("town").expect("valid room ID"),
+            data: None,
+            id: 3,
+        };
+        round_trip(vec![
+            ParentFrame::Open(open(None)),
+            ParentFrame::Open(open(Some(arrival))),
+        ]);
+    }
+
+    #[test]
+    fn a_network_ban_carries_its_expiry_or_zero_for_a_lift() {
+        round_trip(vec![
+            RoomHostFrame::NetworkBan {
+                room: key(),
+                generation: Generation(3),
+                player: PlayerId::try_from("guest:ab").expect("valid player"),
+                until: Some(1_767_225_600_123),
+            },
+            RoomHostFrame::NetworkBan {
+                room: key(),
+                generation: Generation(3),
+                player: PlayerId::try_from("guest:ab").expect("valid player"),
+                until: None,
+            },
+        ]);
     }
 }

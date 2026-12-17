@@ -814,7 +814,7 @@ fn kind(k: &KindManifest) -> Result<Kind, String> {
     for f in &k.fields {
         let ty = FieldType::parse(&f.ty).ok_or_else(|| format!("unknown field type {}", f.ty))?;
         if f.owner_only {
-            return Err("a native type has no owner-only fields".to_owned());
+            return Err("a native type has no restricted fields".to_owned());
         }
         if let Some(text) = &f.initial
             && (ty != FieldType::Json

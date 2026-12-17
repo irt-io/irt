@@ -239,11 +239,16 @@ export function formatNumber(value: number, opts: Intl.NumberFormatOptions): str
 /** The longest player name the kit takes or shows. */
 export const NAME_LIMIT = 64;
 
-/** The room's name for the player, else the name it gave in its presence status. */
+/**
+ * The room's name for the player, else the name it gave in its presence status, else `unnamed`
+ * and the end of its player ID, so players without names can still be told apart.
+ */
 export function displayName(p: PresenceEntry, unnamed: string): string {
   if (p.name) return p.name;
   const name = isRecord(p.status) ? p.status.name : undefined;
-  return typeof name === "string" && name ? name.slice(0, NAME_LIMIT) : unnamed;
+  if (typeof name === "string" && name) return name.slice(0, NAME_LIMIT);
+  const tag = p.player.replace(/^(guest|bot):/, "").slice(-4);
+  return tag ? `${unnamed} ${tag}` : unnamed;
 }
 
 export type AnyClient = RoomClient<any, any, any>;

@@ -61,7 +61,7 @@ The client logs each arrival and departure from one listener.
 // door-log.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 for (const type of ["join", "leave"] as const) {
   room.presence.addEventListener(type, ({ entry }) => console.log(`${entry.name || entry.player}: ${type}`));

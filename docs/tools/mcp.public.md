@@ -98,9 +98,12 @@ project.
 | `list_rooms` | Active rooms, or with `status: "all"` hibernated ones too, a page at a time |
 | `get_room` | One room's status, build, size, join code and players. Doesn't wake it |
 | `get_room_state` | A room's `room.state`. Wakes a hibernated room, which bills room-hours until it hibernates again |
-| `tail_logs` | The newest room host output, optionally for one room and since a time such as `15m` |
+| `tail_logs` | The newest room host output, optionally for one room, at a level such as `warn` and above, and since a time such as `15m` |
 | `usage` | Room-hours, traffic and cost by day |
 | `list_bans` | The bans in force |
+| `list_build_jobs` | The last 50 [build jobs](/docs/hosting/builds#building-from-github), newest first, with their state, error and cost |
+| `get_build_job_log` | A build job's log, up to 1,000 lines at a time |
+| `get_build_job_tests` | The tests a build job ran, failures first with their messages |
 
 ### Writes, with `--allow-writes`
 
@@ -108,8 +111,9 @@ project.
 |---|---|
 | `create_room` | Creates a room, optionally public, with a join code, size, retention or meta |
 | `delete_room` | Deletes a room and its room state for good |
-| `send_room_message` | Sends a native room a server message, which it sends to every connection; wakes it |
+| `send_room_message` | Sends a lobby or party a server message, which it sends to every connection; wakes it |
 | `fetch_room` | Sends a request to a room's `fetch()`, at a path below `/fetch` with an optional JSON body, and returns its JSON response; wakes it |
+| `start_build_job` | Builds the linked GitHub branch's newest commit, or a commit of it, and makes the build live; charged by the build-minute |
 | `make_build_live` | Makes a build live, which rolls back when the build is older |
 | `ban_player` | Bans a player from every room, for a while or for good |
 | `unban_player` | Lifts a ban |
@@ -127,8 +131,9 @@ claude mcp add irt-staging -- npx -y @irtio/cli mcp --project space-race-staging
 ```
 
 The server tells the agent to confirm with you before deleting rooms,
-making a build live or banning a player. `delete_room`,
-`send_room_message`, `fetch_room`, `make_build_live` and `ban_player` are marked
-destructive, so clients that ask before such calls ask you. Deploying
-isn't a tool: the agent runs `irt deploy` like any other command, with
-your client's usual approval.
+making a build live, starting a build job or banning a player.
+`delete_room`, `send_room_message`, `fetch_room`, `start_build_job`,
+`make_build_live` and `ban_player` are marked destructive, so clients
+that ask before such calls ask you. Deploying from your computer isn't a
+tool: the agent runs `irt deploy` like any other command, with your
+client's usual approval.

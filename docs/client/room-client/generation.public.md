@@ -31,7 +31,7 @@ After a reconnect, a game that keeps something outside room state checks whether
 // restarts.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 let generation = room.generation;
 room.addEventListener("open", () => {
   if (room.generation !== generation) console.warn("the room started again; rebuilding the scene");

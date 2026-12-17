@@ -22,8 +22,8 @@ module and replacing state keys with typed entities.
 
 | Playroom Kit | IRT |
 |---|---|
-| `insertCoin(options)` | `connect(roomUrl, { schema })`, after finding a room with `createRoom()`, `joinByCode()`, `listPublic()` or `quickJoin()`, which return room URLs. A page declares its project with `<meta name="irt-project">`. IRT draws no lobby screen, though the [UI kit](/docs/client/ui-kit) has one |
-| The code the lobby screen shows | `createRoom({ joinCode: true })` returns a 6-character code; `joinByCode()` turns it into a room URL |
+| `insertCoin(options)` | `connect(roomUrl, { schema })`, after finding a room with `createRoom()`, `joinByCode()`, `listPublic()` or `quickJoin()`, which take the project URL, such as `https://rooms.irt.io/coins/`, and return room URLs. IRT draws no lobby screen, though the [UI kit](/docs/client/ui-kit) has one |
+| The code the lobby screen shows | `createRoom(project, { joinCode: true })` returns a 6-character code; `joinByCode()` turns it into a room URL |
 | `skipLobby` and a random room | [`quickJoin()`](/docs/client/one-page#room-wide-requests-for-games-without-a-backend) |
 | `maxPlayersPerRoom` | `maxPlayers` on `createRoom()` or `quickJoin()` |
 | The host player, `isHost()` | None. The room runs the logic, so the host's branches become room code |
@@ -36,7 +36,10 @@ module and replacing state keys with typed entities.
 | `RPC.register()` and `RPC.call(name, data, RPC.Mode.HOST)` with a reply | [Calls](/docs/room/guides/calls): a handler in the room, `await room.calls.name(args)` on the client |
 | `RPC.call()` with `RPC.Mode.ALL` or `OTHERS` | `room.send(msg)` to the room, which forwards it with `room.broadcast(msg, { except })` |
 | `waitForState(key)` | `connect()` resolves with the full state applied; `room.entities.onChange()` for later changes |
-| React hooks such as `usePlayersList` and `useMultiplayerState` | Connect in an effect and read the client; see [React](/docs/client/guides/engines/react) |
+| `Joystick` and other input from each player | A [stepper](/docs/client/guides/prediction)'s input kind: the client sends its sample each tick, the room steps every player's input, and the client predicts its own |
+| Per-player state the host writes, such as positions it moves | Fields of entities the room owns, moved by the stepper from each player's input, so the client predicts them instead of waiting for the host |
+| The host's `setTimeout()` and `setInterval()` | Ticks, counted in `room.tick`, or the room's [alarm](/docs/room/room/setalarm) for a time the room may sleep through |
+| React hooks such as `usePlayersList` and `useMultiplayerState` | `useRoom()`, `usePresence()` and `useEntities()`, short hooks on the [React](/docs/client/guides/engines/react) page. `useRoom(() => quickJoin())` puts strangers together, as Playroom's matchmaking does, with `players.quickJoin` on |
 | Playroom's hosted relay | IRT hosts the rooms, and can host the site too, at `<project>.irt-serve.com` |
 
 ## Porting a game
@@ -196,12 +199,13 @@ const keys = new Set<string>();
 addEventListener("keydown", (e) => keys.add(e.key));
 addEventListener("keyup", (e) => keys.delete(e.key));
 
-// The join code goes in the page's URL, as Playroom does with #r=. The project is the
-// page's <meta name="irt-project" content="https://rooms.irt.io/coins/">.
+const PROJECT = "https://rooms.irt.io/coins/";
+
+// The join code goes in the page's URL, as Playroom does with #r=
 async function roomUrl(): Promise<string> {
   const code = new URLSearchParams(location.hash.slice(1)).get("r");
-  if (code) return joinByCode(code);
-  const { url, joinCode } = await createRoom({ joinCode: true, maxPlayers: 8 });
+  if (code) return joinByCode(PROJECT, code);
+  const { url, joinCode } = await createRoom(PROJECT, { joinCode: true, maxPlayers: 8 });
   location.hash = `r=${joinCode}`;
   return url;
 }
@@ -345,7 +349,15 @@ to a player across rooms, such as unlocks, needs your own backend and
    used to check, for a write the room must correct
    (`expectCorrected()`), a dropped connection and a hibernation. The
    [Testing rooms](/docs/guides/testing) has a pattern for each.
-8. Run it with `npx irt dev`, check rooms in the
+8. Keep JavaScript you port as it is out of the typecheck until you
+   type it. The `tsconfig.json` that `irt init` writes checks JavaScript
+   in `src/` and `web/` as strictly as TypeScript (`checkJs` with
+   `strict`), and `irt build` and `irt deploy` stop on its errors. Put
+   `// @ts-nocheck` on the first line of each ported file, or set
+   `checkJs` to `false`. An `exclude` doesn't help for a file other
+   code imports, since TypeScript checks every file a checked one
+   imports.
+9. Run it with `npx irt dev`, check rooms in the
    [Dev tools](/docs/tools/dev-tools) inspector, then `npx irt deploy`, which serves the
    site from `<project>.irt-serve.com` with the room code it was built
    against.

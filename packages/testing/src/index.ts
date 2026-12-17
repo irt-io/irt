@@ -1,15 +1,15 @@
-import { type Calls, DataClient, type DataOptions, type Handoff, type Entity, type EntityJSON, IrtError, type Kind, type OwnedEntity, type Prediction, type ReadyRoomClient, RoomClient, type StateUpdateStats, type Stepper, type ValuesOf, type WritableOf } from "@irtio/client";
+import { type Calls, DataClient, type DataOptions, type Entity, type EntityJSON, IrtError, type Kind, type OwnedEntity, type Prediction, type PredictOptions, type ReadyRoomClient, RoomClient, type StateUpdateStats, type Stepper, type ValuesOf, type WritableOf } from "@irtio/client";
 import { type DevConnectInit, type Dial, type NetworkConditions, simulateNetwork, type Transport } from "@irtio/client/dev";
 import type { Room, RoomDefinition } from "@irtio/room";
-import { brand, Collection, CLIENT_MESSAGE_TYPES, DATA_STATUS, decodeClient, type DataOp, type DataReply, DEFAULT_ROOM_TYPE, defineSchema, Leaderboard, PlayerData, type ProjectSettings, problemResponse, replyResult, type RoomTypeSettings, type Schema } from "@irtio/protocol";
-import { type DataCaller, decodeRoomState, LocalError, LocalParent, type LocalParentOptions, type LocalRoomType, MemoryStorage, type NativeRoomType, type ReplayKind, type RoomState, type RoomRuntime, type RoomStatus, UNTICKED_REPLAY_RATE } from "@irtio/room/host";
+import { brand, Collection, CLIENT_MESSAGE_TYPES, DATA_STATUS, decodeClient, type DataOp, type DataReply, DEFAULT_ROOM_TYPE, defineSchema, Leaderboard, type LobbySettings, type PartySettings, PlayerData, type ProjectSettings, problemResponse, replyResult, resolveLobbyType, type Retention, type RoomTypeSettings, type Schema } from "@irtio/protocol";
+import { type DataCaller, decodeRoomState, LocalError, localNetwork, LocalParent, type LocalParentOptions, type LocalRoomType, MemoryStorage, type NativeRoomType, outsideRoom, type ReplayKind, type RoomState, type RoomRuntime, type RoomStatus, UNTICKED_REPLAY_RATE } from "@irtio/room/host";
 import { type ClipSource, loadClip, loadReplay, type Replay, type ReplayOptions } from "@irtio/client/replay";
 import { accepted, type EntityValues, leaks, roomView, same, TickBytes, viewDifferences } from "./checks.js";
 import { checkDeterminism, type DeterminismOptions, tapStepper } from "./determinism.js";
 import { Hold } from "./hold.js";
 
 export type { StateUpdateStats } from "@irtio/client";
-export { accepted, type EntityValues, entityValues, leaks, plain, roomView, type RoomView, same, TickBytes, values, viewDifferences } from "./checks.js";
+export { accepted, type EntityValues, entityValues, leaks, plain, roomView, type RoomView, same, type ViewCache, TickBytes, values, viewDifferences } from "./checks.js";
 export { DeterminismError, type DeterminismOptions, type Difference } from "./determinism.js";
 export { Frames, type FrameOptions, ppm } from "./frames.js";
 export { expectSmooth, type PredictedSource, type RemoteSource, type SmoothLimits, type SmoothnessOptions, SmoothnessProbe, type SmoothnessResult, type Tally, type Unevenness, type Vector } from "./smoothness.js";
@@ -26,10 +26,15 @@ function settle(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+/** Timers a clock runs at one instant before it gives up: past this, one keeps setting another due at once. */
+const STALLED_TIMERS = 10_000;
+
 interface Timer {
   id: number;
   at: number;
   fn: () => void;
+  /** Where it was set, recorded only once the clock has run STALLED_TIMERS at one instant. */
+  stack?: string;
 }
 
 /** A clock that moves only when the test moves it. Shared by the room host and every test client. */
@@ -41,6 +46,7 @@ export class TestClock {
 
   private nextId = 1;
   private readonly timers = new Map<number, Timer>();
+  private stalled = false;
 
   now(): number {
     return this.t;
@@ -50,7 +56,7 @@ export class TestClock {
   }
   setTimeout(fn: () => void, ms: number): unknown {
     const id = this.nextId++;
-    this.timers.set(id, { id, at: this.t + Math.max(0, ms), fn });
+    this.timers.set(id, { id, at: this.t + Math.max(0, ms), fn, stack: this.stalled ? new Error().stack : undefined });
     return id;
   }
   clearTimeout(timer: unknown): void {
@@ -62,25 +68,65 @@ export class TestClock {
     this.t += ms;
   }
 
-  /** Moves time forward, running each timer that falls due and letting its effects settle. */
+  /**
+   * Moves time forward, running each timer that falls due and letting its effects settle. Throws
+   * ClockStalledError when timers keep falling due at one instant, so time can never pass.
+   */
   async advance(ms: number): Promise<void> {
     const target = this.t + ms;
     await settle();
-    for (;;) {
-      let next: Timer | undefined;
-      for (const timer of this.timers.values()) {
-        if (timer.at <= target && (!next || timer.at < next.at || (timer.at === next.at && timer.id < next.id))) next = timer;
+    let at = this.t;
+    let run = 0;
+    try {
+      for (;;) {
+        let next: Timer | undefined;
+        for (const timer of this.timers.values()) {
+          if (timer.at <= target && (!next || timer.at < next.at || (timer.at === next.at && timer.id < next.id))) next = timer;
+        }
+        if (!next) break;
+        this.timers.delete(next.id);
+        this.t = Math.max(this.t, next.at);
+        if (this.t !== at) {
+          at = this.t;
+          run = 0;
+          this.stalled = false;
+        }
+        if (this.stalled && next.stack !== undefined) throw new ClockStalledError(this.t, target, next.stack);
+        if (++run >= STALLED_TIMERS) this.stalled = true;
+        next.fn();
+        await settle();
       }
-      if (!next) break;
-      this.timers.delete(next.id);
-      this.t = Math.max(this.t, next.at);
-      next.fn();
-      await settle();
+    } finally {
+      this.stalled = false;
     }
     this.t = target;
     await settle();
   }
 }
+
+/** A test clock's timers kept falling due at one instant, so it couldn't move on. */
+export class ClockStalledError extends Error {
+  /** What stalled, in one line. */
+  readonly reason: string;
+  /** The frames that set the timer that fell due last. */
+  readonly setAt: string;
+
+  constructor(
+    readonly at: number,
+    readonly target: number,
+    stack: string,
+  ) {
+    const reason =
+      `the test clock ran ${STALLED_TIMERS} timers at ${Math.round(at * 1000) / 1000} ms without moving on to ` +
+      `${Math.round(target * 1000) / 1000} ms, as a timer kept setting another due at once`;
+    const setAt = stack.split("\n").slice(2, 10).join("\n");
+    super(`${reason}. The last was set\n${setAt}`);
+    this.name = "ClockStalledError";
+    this.reason = reason;
+    this.setAt = setAt;
+  }
+}
+brand(ClockStalledError, "irt.clock-stalled-error");
 
 /** A room stopped: its code threw outside the hooks whose errors are contained, or its state outgrew the limit. */
 export class RoomStoppedError extends Error {
@@ -102,14 +148,14 @@ brand(RoomStoppedError, "irt.room-stopped-error");
 export interface TestHostOptions {
   /** The project rooms belong to. Defaults to "test". */
   project?: string;
-  /** The project's settings, as irt.config.ts declares them, such as rooms.retention. Overrides `config.settings`. */
+  /** The project's settings in place of `config.settings`; a room type's own size in `config.rooms` still wins over rooms.size. */
   settings?: ProjectSettings;
   /**
    * The project's config, the default export of irt.config.ts, which the host doesn't read
-   * itself. Its `settings` apply, and each room type's `size`, `maxPlayers` and `retention` apply
+   * itself. Its `settings` apply, and each room type's `size`, `maxPlayers`, `retention` and `joinCode` apply
    * to the host's type of the same name: the definition's from `type`, and each of `types`.
    */
-  config?: { settings?: ProjectSettings; rooms?: Record<string, string | RoomTypeSettings> };
+  config?: { settings?: ProjectSettings; rooms?: Record<string, string | RoomTypeSettings | LobbyRoom> };
   /**
    * The definition's room type in `config.rooms`, whose settings it takes, and which lobbies,
    * handoffs, and clients and requests naming no type reach. Defaults to "default".
@@ -123,18 +169,26 @@ export interface TestHostOptions {
   startAt?: number;
   /**
    * The build's other room types by name, beside the definition, which is the type `type` names,
-   * such as the room a lobby hands off to. A native type is `{ native: true, schema?, ... }`.
+   * such as the room a lobby hands off to: a definition, `{ room, size?, maxPlayers?, retention?, joinCode? }`,
+   * or a lobby or party type.
    */
-  types?: Record<string, RoomDefinition<any, any, any, any> | LocalRoomType>;
+  types?: Record<string, RoomDefinition<any, any, any, any> | (RoomTypeSettings & { room: RoomDefinition<any, any, any, any> }) | LobbyRoom>;
   /** Room code's `env`, the project's secrets by name. Empty when left out. */
   env?: Record<string, string>;
+  /**
+   * Seeds `Math.random()` in room code, as `irt simulate`'s seed does, so a run that failed can be
+   * run again exactly. Unseeded when left out.
+   */
+  seed?: number;
 }
 
 /**
- * A native room type, which a test host runs as IRT does a room type with no room code: `{
- * native: true }`, with optionally its schema's entity kinds, its tick rate, lobby settings and
- * size, as irt.config.ts declares them with the schema rather than its module.
+ * A lobby or party type, as irt.config.ts declares one, which a test host runs as IRT does: with
+ * no room code.
  */
+export type LobbyRoom = { lobby: LobbySettings; retention?: Retention } | { party: PartySettings; retention?: Retention };
+
+/** @internal A native room type of any kind, which only the native room core's own tests run. */
 export type NativeRoom = NativeRoomType & RoomTypeSettings;
 
 /** @internal What a native type stands for where the test host reads a definition: its schema and tick rate. */
@@ -146,16 +200,45 @@ function isNative(t: object): t is NativeRoom {
   return (t as { native?: unknown }).native === true;
 }
 
+/** A lobby or party type as the native type it runs as; anything else as it is. */
+function lobbyType<T extends object>(t: T | LobbyRoom, at: string): T | NativeRoom {
+  if ("native" in t) throw new Error(`${at} is { native: true, ... }; a room type is a definition, a lobby as { lobby: {...} } or a party as { party: {...} }`);
+  const kind = "lobby" in t ? "lobby" : "party" in t ? "party" : undefined;
+  if (!kind) return t as T;
+  const { size, lobby } = resolveLobbyType(kind, (t as Record<string, unknown>)[kind], `${at}.${kind}`);
+  const retention = (t as LobbyRoom).retention;
+  return { native: true, size, ...(retention !== undefined && { retention }), lobby };
+}
+
 /**
- * Runs a room definition, or a native room type, in process with no network: a room host, the
+ * Runs a room definition, or a lobby or party type, in process with no network: a room host, the
  * router and storage it talks to, and test clients that use @irtio/client. Time moves only
  * through `tick` and `advance`.
  */
-export function createTestHost(def: NativeRoom, opts?: TestHostOptions): TestHost;
+export function createTestHost(def: LobbyRoom, opts?: TestHostOptions): TestHost;
 export function createTestHost<S extends Kind<any>, P extends Kind<any>, D extends object, C extends Calls<any>>(def: RoomDefinition<S, P, D, C>, opts?: TestHostOptions): TestHost<S, P, D, C>;
 export function createTestHost<S extends Kind<any>, P extends Kind<any>, D extends object, C extends Calls<any>>(
-  def: RoomDefinition<S, P, D, C> | NativeRoom,
+  def: RoomDefinition<S, P, D, C> | LobbyRoom,
   opts: TestHostOptions = {},
+): TestHost<S, P, D, C> {
+  const types: NativeTestHostOptions["types"] = Object.fromEntries(
+    Object.entries(opts.types ?? {}).map(([name, t]) => [name, lobbyType<RoomDefinition<any, any, any, any> | LocalRoomType>(t as LocalRoomType | LobbyRoom, `types.${name}`)]),
+  );
+  return nativeTestHost(lobbyType(def, "the room type") as RoomDefinition<S, P, D, C>, { ...opts, types });
+}
+
+/** @internal Test host options whose types may be native types of any kind. */
+export type NativeTestHostOptions = Omit<TestHostOptions, "types"> & { types?: Record<string, RoomDefinition<any, any, any, any> | LocalRoomType> };
+
+/**
+ * @internal A test host that also runs native types of any kind, `{ native: true, schema?,
+ * tickRate?, lobby?, size? }`, for the native room core's own tests, which tenants can't declare.
+ */
+export function nativeTestHost(def: NativeRoom, opts?: NativeTestHostOptions): TestHost;
+export function nativeTestHost<S extends Kind<any>, P extends Kind<any>, D extends object, C extends Calls<any>>(def: RoomDefinition<S, P, D, C>, opts?: NativeTestHostOptions): TestHost<S, P, D, C>;
+export function nativeTestHost<S extends Kind<any>, P extends Kind<any>, D extends object, C extends Calls<any>>(
+  def: RoomDefinition<S, P, D, C> | NativeRoom,
+  opts: NativeTestHostOptions = {},
 ): TestHost<S, P, D, C> {
   if (opts.type !== undefined) {
     if (!opts.config) throw new Error(`type ${JSON.stringify(opts.type)} names a room type in config.rooms; pass config too`);
@@ -165,24 +248,45 @@ export function createTestHost<S extends Kind<any>, P extends Kind<any>, D exten
   const configured = (name: string): RoomTypeSettings => {
     const t = opts.config?.rooms?.[name];
     if (typeof t !== "object") return {};
-    return Object.fromEntries((["size", "maxPlayers", "retention"] as const).filter((k) => t[k] !== undefined).map((k) => [k, t[k]]));
+    const settings = t as RoomTypeSettings;
+    return Object.fromEntries((["size", "maxPlayers", "retention", "joinCode"] as const).filter((k) => settings[k] !== undefined).map((k) => [k, settings[k]]));
   };
   const own = opts.type ?? DEFAULT_ROOM_TYPE;
   const entry = (name: string, t: RoomDefinition<any, any, any, any> | LocalRoomType): LocalRoomType =>
     "room" in t || isNative(t) ? { ...configured(name), ...(t as LocalRoomType) } : { ...configured(name), room: t };
   const types: Record<string, LocalRoomType> = { [own]: entry(own, def) };
   for (const [name, t] of Object.entries(opts.types ?? {})) types[name] = entry(name, t);
-  return new TestHost(standIn(def), opts.project ?? "test", opts.settings ?? opts.config?.settings, opts.startAt, undefined, types, own, opts.env);
+  return new TestHost(standIn(def), opts.project ?? "test", opts.settings ?? opts.config?.settings, opts.startAt, undefined, types, own, opts.env, opts.seed);
 }
 
 /** A test host with one room, "room". */
-export function testRoom(def: NativeRoom, opts?: TestHostOptions): TestRoom;
+export function testRoom(def: LobbyRoom, opts?: TestHostOptions): TestRoom;
 export function testRoom<S extends Kind<any>, P extends Kind<any>, D extends object, C extends Calls<any>>(def: RoomDefinition<S, P, D, C>, opts?: TestHostOptions): TestRoom<S, P, D, C>;
 export function testRoom<S extends Kind<any>, P extends Kind<any>, D extends object, C extends Calls<any>>(
-  def: RoomDefinition<S, P, D, C> | NativeRoom,
+  def: RoomDefinition<S, P, D, C> | LobbyRoom,
   opts: TestHostOptions = {},
 ): TestRoom<S, P, D, C> {
   return createTestHost(def as RoomDefinition<S, P, D, C>, opts).room("room");
+}
+
+/**
+ * @internal Uniform numbers in [0, 1) from `seed`, one stream for each `stream`: room code's is
+ * -2, in a test host and in `irt simulate` alike.
+ */
+export function seededRandom(seed: number, stream: number): () => number {
+  let s = (Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(stream + 1, 0xc2b2ae35)) >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** @internal testRoom for native types of any kind; see nativeTestHost. */
+export function nativeTestRoom(def: NativeRoom, opts?: NativeTestHostOptions): TestRoom {
+  return nativeTestHost(def, opts).room("room");
 }
 
 /**
@@ -212,11 +316,13 @@ export class TestHost<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
     startAt?: number,
     /** @internal A room host in another process, which runs on `clock`'s time rather than test time. */
     external?: { clock: TestClock; host: LocalParentOptions["host"] },
-    types?: TestHostOptions["types"],
+    types?: NativeTestHostOptions["types"],
     /** The definition's type, which clients and requests naming none get. */
     readonly type = DEFAULT_ROOM_TYPE,
     /** Room code's `env`; empty when left out. */
     env: Record<string, string> = {},
+    /** Seeds room code's `Math.random()`. */
+    seed?: number,
   ) {
     this.clock = external?.clock ?? new TestClock(startAt);
     this.external = external !== undefined;
@@ -238,7 +344,7 @@ export class TestHost<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
       build: "test",
       settings,
       host: external?.host,
-      hostClock: external ? undefined : { ...this.hostHold.view(), defer: (fn) => this.hostHold.defer(fn) },
+      hostClock: external ? undefined : { ...this.hostHold.view(), defer: (fn) => this.hostHold.defer(fn), ...(seed !== undefined && { random: seededRandom(seed, -2) }) },
       env,
     });
   }
@@ -265,7 +371,7 @@ export class TestHost<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
    * Connect to it with `room(id).connect()`. Rejects with an IrtError whose code is the HTTP
    * status the router would answer, such as 403 when `players.createRooms` is off.
    */
-  async createRoom(opts: { id?: string; type?: string; public?: boolean; joinCode?: boolean; meta?: unknown; maxPlayers?: number; creator?: string } = {}): Promise<{ id: string; joinCode: string | null }> {
+  async createRoom(opts: { id?: string; type?: string; public?: boolean; joinCode?: boolean; code?: string; meta?: unknown; maxPlayers?: number; creator?: string } = {}): Promise<{ id: string; joinCode: string | null }> {
     return this.local(() => this.parent.createRoom(this.project, { ...opts, type: opts.type ?? this.type }));
   }
 
@@ -279,10 +385,12 @@ export class TestHost<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
   /**
    * Joins any public room with space, or creates one, as `quickJoin` from @irtio/client does, and
    * holds its slot for 10 seconds. Connect with `room(id).connect()`. Rejects with code 403 when
-   * `players.quickJoin` is off.
+   * `players.quickJoin` is off. A room that has banned the network of `address`, 127.0.0.1 by
+   * default, isn't picked.
    */
-  async quickJoin(opts: { type?: string; meta?: Record<string, unknown>; maxPlayers?: number } = {}): Promise<{ id: string; joinCode: string | null }> {
-    return this.local(() => this.parent.quickJoin(this.project, { ...opts, type: opts.type ?? this.type }));
+  async quickJoin(opts: { type?: string; meta?: Record<string, unknown>; maxPlayers?: number; address?: string } = {}): Promise<{ id: string; joinCode: string | null }> {
+    const { address, ...rest } = opts;
+    return this.local(() => this.parent.quickJoin(this.project, { ...rest, type: opts.type ?? this.type, network: localNetwork(address) }));
   }
 
   /** Lists the project's active public rooms, as `listPublic` does. */
@@ -320,7 +428,7 @@ export class TestHost<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
   dataClient(opts: { player?: string } = {}): DataClient {
     const token = opts.player ? this.parent.token(this.project, opts.player) : undefined;
     // fetch is a hook DataOptions leaves out of its type, for tests.
-    return new DataClient({ project: memoryProject(this.project), token, fetch: memoryFetch(this.parent) } as DataOptions);
+    return new DataClient(memoryProject(this.project), { token, fetch: memoryFetch(this.parent) } as DataOptions);
   }
 
   private readonly serverQuery = async (op: DataOp): Promise<unknown> => replyResult(await this.query(op));
@@ -387,22 +495,17 @@ export class TestHost<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
   }
 
   /**
-   * What the clients of this host's rooms, and the clients their handoffs connected, wait on,
-   * one line each.
+   * What the clients of this host's rooms wait on, one line each; a client a handoff connected is
+   * its new room's.
    * @internal
    */
   unsettled(): string[] {
     const lines: string[] = [];
     for (const r of this.rooms.values()) {
       for (const c of r.clients) {
-        const clients: [string, RoomClient<any, any, any>][] = [[c.label, c.client]];
-        for (const h of c.handoffs) if (h.client) clients.push([`${c.label}, handed off to room ${this.project}/${h.room}`, h.client]);
-        for (const [label, client] of clients) {
-          const { calls, writes } = client.unsettled;
-          if (calls.length > 0) lines.push(`${label} waits for the reply to ${calls.map((name) => `call ${name}`).join(", ")}`);
-          if (writes) lines.push(`${label} has owner writes to send`);
-        }
-
+        const { calls, writes } = c.client.unsettled;
+        if (calls.length > 0) lines.push(`${c.label} waits for the reply to ${calls.map((name) => `call ${name}`).join(", ")}`);
+        if (writes) lines.push(`${c.label} has owner writes to send`);
       }
     }
     lines.push(...this.onTheWire());
@@ -434,6 +537,30 @@ export class TestHost<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
   }
 }
 
+/**
+ * A handoff that moved a test client's player: the new room's ID, URL and type, and the test
+ * client connected to it, or the error that kept the player where it was.
+ */
+export type TestHandoff =
+  | {
+      room: string;
+      url: string;
+      type: string;
+      client: TestClient<any, any, any>;
+      error?: undefined;
+      /** The client, typed for `schema`. Throws an Error when the room's schema hash isn't `schema`'s. */
+      as<S extends Kind<any>, P extends Kind<any>, C extends Calls<any>>(schema: Schema<S, P, C>): TestClient<S, P, C>;
+    }
+  | {
+      room: string;
+      url: string;
+      type: string;
+      client?: undefined;
+      error: IrtError;
+      /** Throws `error`, since no client connected. */
+      as(schema: Schema<any, any, any>): never;
+    };
+
 export interface ConnectOptions {
   /** The player ID. Without one, the client joins as a guest. */
   player?: string;
@@ -441,10 +568,21 @@ export interface ConnectOptions {
   meta?: unknown;
   /** Delays and drops messages between this client and the room, as `simulateNetwork` does, on the test clock. */
   network?: NetworkConditions;
+  /**
+   * The client's IP address, which its `connection.network` is made from as the router makes
+   * it: one for an IPv4 address or an IPv6 /64. Clients share 127.0.0.1 when left out, as
+   * clients on one machine share an address.
+   */
+  address?: string;
   /** Uniform in [0, 1), for the network's jitter and loss and the client's reconnect backoff. Defaults to Math.random. */
   random?: () => number;
   /** The room type the client expects, of the host's `types`; the `default` type when left out. */
   type?: string;
+  /**
+   * Connects with `schemas` in place of one schema, as a page that doesn't know the room's type
+   * does; `type` then picks the type a room created by connecting gets.
+   */
+  schemas?: Readonly<Record<string, Schema<any, any, any>>>;
   /**
    * How fast the client's clock runs against the room's, such as 1.0001 for one that gains
    * 0.1 ms a second, as clocks on different machines drift apart. 1 when left out.
@@ -565,8 +703,8 @@ export class TestRoom<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
 
   /**
    * Hibernates the room now. Clients still connected are closed with 4011 and don't reconnect by
-   * themselves. Waits up to 10 seconds of real time for an async `onHibernate`, which may wait on
-   * real I/O such as a `fetch`; the test clock doesn't move meanwhile.
+   * themselves. Waits up to 10 seconds of real time for async leave hooks and `onHibernate`, which
+   * may wait on real I/O such as a `fetch`; the test clock doesn't move meanwhile.
    */
   async hibernate(): Promise<void> {
     if (this.status !== "active") throw new Error(`Room ${this.name} can't hibernate; its status is ${this.status}`);
@@ -581,12 +719,24 @@ export class TestRoom<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
     const after = this.status as RoomStatus | "not created";
     if (after === "hibernating") {
       throw new Error(
-        `Room ${this.name} is still hibernating after ${HIBERNATE_WAIT / 1000} s: its onHibernate, or a fetch that asked to hibernate, hasn't finished`,
+        `Room ${this.name} is still hibernating after ${HIBERNATE_WAIT / 1000} s: its onLeave, onPlayerLeave or onHibernate, or a fetch that asked to hibernate, hasn't finished`,
       );
     }
     if (after !== "hibernated") {
       throw new Error(`Room ${this.name} didn't hibernate; its status is ${after}`);
     }
+  }
+
+  /**
+   * Deletes the room for its retention now, as IRT does once it has stayed hibernated past its
+   * retention, hibernating it first if it's active. The room's `status` becomes "not created",
+   * and the next room created with its ID gets `previous` in onCreate.
+   */
+  async expire(): Promise<void> {
+    if (this.status === "active") await this.hibernate();
+    if (this.host.parent.expire(this.host.project, this.id)) return;
+    if (this.status === "not created") throw new Error(`Room ${this.name} doesn't exist, so it can't be deleted for its retention`);
+    throw new Error(`Room ${this.name} can't be deleted for its retention while it sleeps with its connections held, as IRT never does; its status is ${this.status}`);
   }
 
   /**
@@ -621,8 +771,9 @@ export class TestRoom<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
 
   /**
    * Runs `ticks` ticks, stepping each client's prediction world with the same inputs as the room,
-   * and rejects with a DeterminismError at the first field of a predicted entity that differs,
-   * naming the likely cause. The clients must not also run `predict`.
+   * and rejects with a DeterminismError at the first field that differs of a root, or of an
+   * entity the stepper's `attached` lists, naming the likely cause. A prediction a client runs
+   * is stopped first, since the check sends the client's inputs itself.
    */
   async checkDeterminism<I>(opts: DeterminismOptions<I, TestClient<S, P, C>, RoomClient<S, P, C>>): Promise<void> {
     const host = this.host;
@@ -634,8 +785,9 @@ export class TestRoom<S extends Kind<any> = Kind, P extends Kind<any> = Kind, D 
         entities: () => this.live.entities,
         tick: () => this.live.tick,
         step: () => host.tick(),
+        settle: () => this.settle(),
       },
-      { ...opts, find: opts.find as (room: RoomClient<any, any, any>) => Entity | undefined, clients: opts.clients.map((c) => ({ client: c.client, label: c.label })) },
+      { ...opts, find: opts.find as (room: RoomClient<any, any, any>) => Entity | readonly (Entity | undefined)[] | undefined, clients: opts.clients.map((c) => ({ client: c.client, label: c.label })) },
     );
   }
 
@@ -742,9 +894,12 @@ export class TestClient<S extends Kind<any> = Kind, P extends Kind<any> = Kind, 
   reconnects = 0;
   /**
    * The handoffs that moved this client's player, in order: each new room's ID and type, with
-   * the client connected to it or the error that kept it here.
+   * the test client connected to it, which is also in that room's `clients`, or the error that
+   * kept it here.
    */
-  readonly handoffs: Handoff[] = [];
+  readonly handoffs: TestHandoff[] = [];
+  /** The test clients this client's handoffs connected, by their RoomClient. */
+  private readonly followers = new WeakMap<RoomClient<any, any, any>, TestClient<any, any, any>>();
   /** The client's connection events in order, such as "waking", "reconnecting 4008", "open" after a reconnect, "close 4006". */
   readonly events: string[] = [];
   /** Bytes the room sent this client and the client sent the room, as the room's end of the network sees them. */
@@ -768,17 +923,21 @@ export class TestClient<S extends Kind<any> = Kind, P extends Kind<any> = Kind, 
   private readonly room: TestRoom<S, P, any, C>;
   private readonly wanted: string;
 
-  /** @internal */
-  constructor(room: TestRoom<S, P, any, C>, opts: ConnectOptions) {
+  /**
+   * @internal A handoff's client is `followed`: it connects with the type, token and schema the
+   * client it follows chose, and the rest of `opts` that client was made with.
+   */
+  constructor(room: TestRoom<S, P, any, C>, opts: ConnectOptions, followed?: DevConnectInit<S, P, C>) {
     this.room = room;
     this.wanted = opts.player ?? "a guest";
     const host = room.host;
     this.traffic = new TickBytes(host.clock);
-    const token = opts.player ? host.parent.token(host.project, opts.player, opts.meta === undefined ? {} : { meta: opts.meta }) : undefined;
+    const token = followed ? followed.token : opts.player ? host.parent.token(host.project, opts.player, opts.meta === undefined ? {} : { meta: opts.meta }) : undefined;
     // Tests get a TestClient only once it is ready.
     const memoryDial = async () => {
       const pair = memoryPair(
         host.parent,
+        localNetwork(opts.address),
         (data) => {
           this.bytesReceived += data.length;
           this.traffic.add(host.runtime(room.id), data);
@@ -791,12 +950,11 @@ export class TestClient<S extends Kind<any> = Kind, P extends Kind<any> = Kind, 
       this.transport = pair;
       return opts.network ? tapRoomEnd(pair.transport, this.wire!, host.clock) : pair.transport;
     };
-    const type = opts.type ?? host.type;
+    const type = followed ? (followed.type ?? DEFAULT_ROOM_TYPE) : (opts.type ?? host.type);
     this.hold = new Hold(host.clock);
     const init: DevConnectInit<S, P, C> = {
-      type,
+      ...(followed ? { type, schema: followed.schema } : opts.schemas ? { type: opts.type, schemas: opts.schemas } : { type, schema: type === host.type ? host.def.schema : host.schemas()[type] }),
       token,
-      schema: type === host.type ? host.def.schema : host.schemas()[type],
       targets: host.schemas(),
       clock: this.hold.view({ rate: opts.clockRate, throttles: true }),
       fetch: memoryFetch(host.parent),
@@ -804,14 +962,61 @@ export class TestClient<S extends Kind<any> = Kind, P extends Kind<any> = Kind, 
       dial: opts.network
         ? tapClientEnd(heldDelivery(simulateNetwork(opts.network, { dial: memoryDial, clock: host.clock, random: opts.random, allowRemote: true }), this.hold), (w) => (this.wire = w))
         : memoryDial,
+      follow: (url, next) => {
+        const to = host.room(decodeURIComponent(new URL(url).pathname.split("/").at(-1)!));
+        const c = new TestClient<any, any, any>(to as TestRoom<any, any, any, any>, { ...opts, type: undefined }, next);
+        this.followers.set(c.client, c);
+        return c.client;
+      },
     };
     this.client = new RoomClient<S, P, C>(memoryRoom(host.project, room.id), init) as ReadyRoomClient<S, P, C>;
+    // A call is answered only while the test moves the clock, before the test's next line can
+    // handle a failure, as when it settles another call first, so a rejection isn't reported as
+    // unhandled. Awaiting the call still throws.
+    const calls = this.client.calls;
+    Object.defineProperty(this.client, "calls", {
+      value: new Proxy(calls, {
+        get: (target, name) => {
+          const call: unknown = Reflect.get(target, name);
+          if (typeof call !== "function") return call;
+          return (...args: unknown[]) => {
+            const pending = call(...args) as Promise<unknown>;
+            pending.catch(() => {});
+            return pending;
+          };
+        },
+      }),
+    });
     this.client.addEventListener("message", (e) => this.messages.push({ message: e.data, unreliable: e.unreliable, from: e.from, tick: this.client.tick }));
     for (const kind of this.client.schema.kinds) {
       this.client.entities.onCorrect(kind, (e, fields) => this.corrections.push({ tick: this.client.tick, kind: kind.name, id: e.id, fields: [...fields] }));
     }
     this.client.addEventListener("handoff", ({ detail: h }) => {
-      this.handoffs.push(h);
+      const client = h.client && this.followers.get(h.client);
+      // Listed in its new room once the room took it, as a test's own connect() lists its client.
+      if (client) host.room(h.room).clients.push(client);
+      this.handoffs.push(
+        client
+          ? {
+              room: h.room,
+              url: h.url,
+              type: h.type,
+              client,
+              as: <S2 extends Kind<any>, P2 extends Kind<any>, C2 extends Calls<any>>(schema: Schema<S2, P2, C2>) => {
+                h.as(schema);
+                return client as unknown as TestClient<S2, P2, C2>;
+              },
+            }
+          : {
+              room: h.room,
+              url: h.url,
+              type: h.type,
+              error: h.error!,
+              as: (): never => {
+                throw h.error;
+              },
+            },
+      );
       this.events.push(h.error ? `handoff failed ${h.error.code}` : `handoff ${h.room}`);
     });
     this.client.addEventListener("waking", () => this.events.push("waking"));
@@ -982,17 +1187,17 @@ export class TestClient<S extends Kind<any> = Kind, P extends Kind<any> = Kind, 
   }
 
   /**
-   * Predicts this client's entity with `stepper`, sampling `sample` once per room tick as the
+   * Predicts this client's roots with `stepper`, sampling `sample` once per room tick as the
    * test moves the clock, the way a game's prediction runs.
    */
   predict<I, K extends Kind<any> = Kind>(
     stepper: Stepper<I>,
-    opts: { find: (room: RoomClient<S, P, C>) => Entity<K> | undefined; sample: (prediction: Prediction<I, K>) => I; idle?: (input: I) => boolean; warnOnDivergence?: boolean },
+    opts: PredictOptions<I, RoomClient<S, P, C>, K> & { sample: (prediction: Prediction<I, K>) => I },
   ): Prediction<I, K> {
     return this.client.predict(stepper, opts);
   }
 
-  send(message: unknown, opts?: { unreliable?: boolean; to?: readonly string[] }): void {
+  send(message: unknown, opts?: { unreliable?: boolean }): void {
     if (this.client.readyState !== "open") throw new Error(`${this.label} can't send; it is ${this.client.readyState}`);
     this.client.send(message, opts);
   }
@@ -1240,7 +1445,7 @@ function tapRoomEnd(t: Transport, wire: Wire, clock: TestClock): Transport {
   });
 }
 
-function memoryPair(parent: LocalParent, received: (data: Uint8Array) => void, sent: (data: Uint8Array) => void): { transport: Transport; drop(): void } {
+function memoryPair(parent: LocalParent, network: string, received: (data: Uint8Array) => void, sent: (data: Uint8Array) => void): { transport: Transport; drop(): void } {
   let open = true;
   const transport: Transport = {
     send: (data) => {
@@ -1262,14 +1467,16 @@ function memoryPair(parent: LocalParent, received: (data: Uint8Array) => void, s
       if (!open) return;
       received(data);
       const copy = data.slice();
-      queueMicrotask(() => transport.onmessage(copy));
+      // The room sends from its own context, which the client's handlers mustn't run in: a
+      // seeded room's Math.random() would give them its numbers.
+      queueMicrotask(() => outsideRoom(() => transport.onmessage(copy)));
     },
     close: (code, reason) => {
       if (!open) return;
       open = false;
-      queueMicrotask(() => transport.onclose(code, reason));
+      queueMicrotask(() => outsideRoom(() => transport.onclose(code, reason)));
     },
-  });
+  }, undefined, network);
   return {
     transport,
     drop: () => {

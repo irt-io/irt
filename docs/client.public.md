@@ -14,7 +14,7 @@ A connection starts with [`connect()`](/docs/client/connect), which resolves to 
 
 ## Concepts and usage
 
-Every room has a URL under its project's URL. A page names its project's URL in an `irt-project` meta tag, so client code connects to a room by its ID, such as `main`. The client connects over WebTransport where the platform has it and over WebSocket otherwise, and it doesn't draw anything, so it works with any engine or framework; see [Engines and frameworks](/docs/client/guides/engines). Node scripts, bots and load tests use the same package; see [Node clients and bots](/docs/client/guides/node).
+Every room has a URL under its project's URL: the room `main` of the project at `https://rooms.irt.io/my-game/` is `https://rooms.irt.io/my-game/main`. Client code connects to a room by its whole URL, and passes the project URL to the requests about the project's rooms rather than one room, such as creating one. The client connects over WebTransport where the platform has it and over WebSocket otherwise, and it doesn't draw anything, so it works with any engine or framework; see [Engines and frameworks](/docs/client/guides/engines). Node scripts, bots and load tests use the same package; see [Node clients and bots](/docs/client/guides/node).
 
 The room sends state updates, and the client applies each one whole to its entity store: the room's shared state, the player's private state, who is in the room and the entities in the player's view. The client writes only the fields of entities its player owns. To change anything else, it sends a message or makes one of the calls the room's schema declares.
 
@@ -55,13 +55,16 @@ For movement that feels instant, the client runs the room's stepper to predict t
 : The event a `PresenceList` fires when a player joins, changes or leaves.
 
 [`Prediction`](/docs/client/prediction)
-: The local player's entity, stepped ahead of the room with the room's stepper.
+: The entities the local player's input drives, stepped ahead of the room with the room's stepper.
 
 [`Interpolator`](/docs/client/interpolator)
 : Remote entities' fields drawn between state updates.
 
 [`Reckoner`](/docs/client/reckoner)
 : Remote entities' fields carried on by the stepper of a prediction.
+
+[`Drawer`](/docs/client/drawer)
+: Entities' fields drawn each on its own timeline: the local player's in a prediction's bubble, the room's outside it.
 
 [`DataClient`](/docs/client/data-client)
 : Player data, collections and leaderboards without a room connection.
@@ -97,6 +100,9 @@ For movement that feels instant, the client runs the room's stepper to predict t
 
 [`dataClient()`](/docs/client/dataclient)
 : Returns a `DataClient` for the player's data, collections and leaderboards.
+
+[`fetchFile()`](/docs/client/fetchfile)
+: Downloads an entry's file through a URL room code handed out, and checks its size and SHA-256.
 
 [`reloadForNewBuild()`](/docs/client/reloadfornewbuild)
 : Reloads the page once after a 4004, so the browser loads the live build's site.
@@ -174,13 +180,13 @@ A client's `PlayerData` and `Collection` do less than room code's: they cache no
 
 ### Joining the chat
 
-This client connects to the room `main` of the page's project, logs every message the room sends and says hello.
+This client connects to the room `main` of the project `my-game`, logs every message the room sends and says hello.
 
 ```ts
 // chat.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 room.addEventListener("message", ({ data }) => console.log(data));
 room.send({ type: "chat", text: "hello" });
 ```

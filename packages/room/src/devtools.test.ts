@@ -1,16 +1,18 @@
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@irtio/client";
-import { TestClock } from "@irtio/testing";
+import { TestClock, testRoom } from "@irtio/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostFrame } from "./frames.js";
 import { type HostStats, RoomHost, STATS_INTERVAL } from "./host.js";
-import { encodeClient, FLAG_JSON, PROTOCOL_VERSION } from "@irtio/protocol";
+import { decodeServer, encodeChanges, encodeClient, FLAG_JSON, PROTOCOL_VERSION } from "@irtio/protocol";
 import { defineCalls, defineRoom, defineSchema, defineStepper, entity } from "./index.js";
-import { PHASES, TickProfile } from "./profile.js";
-import { keptAutosaves, type LocalServer, MAX_RECORDINGS, MAX_SAVED_STATES, startLocalServer } from "./server.js";
+import { KeptProfiles, PHASES, ProfileRecording, TickProfile } from "./profile.js";
+import type { RoomRuntime } from "./room.js";
+import { AUTOSAVES_KEPT_FOR, keptAutosaves, type LocalServer, MAX_AUTOSAVES, MAX_RECORDINGS, MAX_SAVED_STATES, startLocalServer } from "./server.js";
 
 
 describe("tick profile", () => {
@@ -58,6 +60,218 @@ describe("tick profile", () => {
   });
 });
 
+describe("profile recording", () => {
+  it("gives count, total and max exactly over any number of runs, and percentiles within 4.4% from its histogram", () => {
+    const r = new ProfileRecording(Date.parse("2026-12-10T12:00:00Z"));
+    const onTick = PHASES.indexOf("onTick");
+    for (let round = 0; round < 50; round++) for (let ms = 1; ms <= 1000; ms++) r.add(onTick, ms / 100, ms / 200);
+    const summary = r.summary(Date.parse("2026-12-10T12:01:00Z"));
+    expect(summary).toMatchObject({ startedAt: "2026-12-10T12:00:00.000Z", duration: 60_000 });
+    const s = summary.profile.onTick!;
+    expect(s).toMatchObject({ count: 50_000, total: 250_250, self: 125_125, max: 10 });
+    expect(s.p50).toBeGreaterThanOrEqual(5);
+    expect(s.p50).toBeLessThanOrEqual(5 * 2 ** (1 / 16));
+    expect(s.p95).toBeGreaterThanOrEqual(9.5);
+    expect(s.p95).toBeLessThanOrEqual(9.5 * 2 ** (1 / 16));
+    expect(Object.keys(summary.profile)).toEqual(["onTick"]);
+  });
+
+  it("never gives a percentile over the phase's max, nor loses runs under a microsecond or over its last bucket", () => {
+    const r = new ProfileRecording(0);
+    r.add(0, 0.0001, 0.0001);
+    r.add(1, 300_000, 300_000);
+    r.add(2, 3.01, 3.01);
+    const { profile } = r.summary(0);
+    expect(profile.tick).toMatchObject({ count: 1, p50: 0, max: 0 });
+    expect(profile.writes).toMatchObject({ count: 1, p95: 300_000, max: 300_000 });
+    expect(profile.stepper).toMatchObject({ p50: 3.01, p95: 3.01, max: 3.01 });
+  });
+
+  it("gives percentiles of a skewed recording from where its runs fall, not its average", () => {
+    const r = new ProfileRecording(0);
+    // 90 quick runs and 10 slow ones, as a tick that now and then does a round's scoring.
+    for (let i = 0; i < 90; i++) r.add(0, 0.2, 0.2);
+    for (let i = 0; i < 10; i++) r.add(0, 40, 40);
+    const tick = r.summary(0).profile.tick!;
+    expect(tick).toMatchObject({ count: 100, total: 418, max: 40 });
+    expect(tick.p50).toBeGreaterThanOrEqual(0.2);
+    expect(tick.p50).toBeLessThanOrEqual(0.2 * 2 ** (1 / 16));
+    expect(tick.p95).toBe(40);
+  });
+
+  it("takes what the room's profile adds while it's kept, and lifecycle hooks with their last duration apart from the window", () => {
+    const p = new TickProfile();
+    const onTick = PHASES.indexOf("onTick");
+    p.add(onTick, 0, 2);
+    p.kept.recording = new ProfileRecording(0);
+    p.add(onTick, 2, 5);
+    p.addHook("onWake", 5, 9);
+    p.addHook("onWake", 9, 10);
+    expect(p.take()).toEqual({ onTick: expect.objectContaining({ count: 2 }) });
+    expect(p.kept.hooks).toEqual({ onWake: 1 });
+    expect(p.kept.recording.summary(0).profile).toEqual({
+      onTick: { count: 1, total: 3, self: 3, p50: 3, p95: 3, max: 3 },
+      onWake: { count: 2, total: 5, self: 5, p50: 1.024, p95: 4, max: 4 },
+    });
+  });
+});
+
+describe("the flush's parts", () => {
+  it("count interest inside assemble, and store, assemble, pack and send inside the flush", async () => {
+    const Thing = entity("thing", { x: "f32" });
+    let jump = (_ms: number) => {};
+    const room = testRoom(
+      defineRoom({
+        tickRate: 20,
+        schema: defineSchema({ entities: [Thing] }),
+        interest: {
+          keysOf: () => ["all"],
+          subscriptionsOf: () => {
+            jump(2);
+            return ["all"];
+          },
+        },
+        onTick({ room }) {
+          for (const t of room.entities.all(Thing)) t.x++;
+        },
+      }),
+    );
+    jump = (ms) => room.host.clock.jump(ms);
+    await room.connect({ player: "alice" });
+    await room.connect({ player: "bob" });
+    room.live.entities.create(Thing, {});
+    const profile = (room.live as unknown as RoomRuntime).profile;
+    profile.take();
+    await room.host.tick(3);
+    const s = profile.take();
+    expect(s.interest).toMatchObject({ count: 3, total: 12 });
+    expect(s.assemble!.count).toBe(3);
+    expect(s.assemble!.total).toBeGreaterThanOrEqual(12);
+    expect(s.assemble!.self).toBeCloseTo(s.assemble!.total - 12, 3);
+    expect(s.pack!.count).toBe(3);
+    expect(s.send!.count).toBe(3);
+    expect(s.flush!.self).toBeCloseTo(s.flush!.total - s.store!.total - s.assemble!.total - s.pack!.total - s.send!.total, 3);
+  });
+
+  it("count appending a hidden kind's writes to the store as store, not as the flush's own time", async () => {
+    const clock = new TestClock();
+    const Scratch = entity("scratch", { x: "f32" }, { hidden: true });
+    const room = defineRoom({
+      tickRate: 20,
+      schema: defineSchema({ entities: [Scratch] }),
+      onCreate({ room }) {
+        room.entities.create(Scratch, {});
+      },
+      onTick({ room }) {
+        for (const s of room.entities.all(Scratch)) s.x++;
+      },
+    });
+    // A store-append that takes 3 ms, as a slow disk under irt dev can.
+    const frames: HostFrame[] = [];
+    const host = new RoomHost({ default: room }, (f) => (f.type === "store-append" ? clock.jump(3) : frames.push(f)), clock);
+    host.handle({ type: "start-room", room: { project: "demo", id: "r1", generation: 1 }, base: new Uint8Array(), log: [], joinCode: null, maxSpeakers: null });
+    await clock.advance(STATS_INTERVAL + 100);
+    const s = frames.filter((f) => f.type === "stats").map((f) => (JSON.parse(f.json) as HostStats).rooms[0]!.profile)[0]!;
+    expect(s.store!.count).toBe(s.flush!.count);
+    expect(s.store!.total).toBeGreaterThanOrEqual(3 * s.flush!.count);
+    expect(s.store!.self).toBe(s.store!.total);
+    expect(s.flush!.self).toBeLessThan(3);
+    expect(s.assemble!.total + s.pack!.total + s.send!.total).toBeLessThan(3);
+    host.close();
+  });
+
+  it("count a room without ticks' store-append as store", async () => {
+    const clock = new TestClock();
+    const Scratch = entity("scratch", { x: "f32" }, { hidden: true });
+    const room = defineRoom({
+      schema: defineSchema({ entities: [Scratch] }),
+      fetch(_request, { room }) {
+        room.entities.create(Scratch, {});
+        return new Response("made");
+      },
+    });
+    const frames: HostFrame[] = [];
+    const host = new RoomHost({ default: room }, (f) => (f.type === "store-append" ? clock.jump(3) : frames.push(f)), clock);
+    const address = { project: "demo", id: "r1", generation: 1 };
+    host.handle({ type: "start-room", room: address, base: new Uint8Array(), log: [], joinCode: null, maxSpeakers: null });
+    await clock.advance(100);
+    host.handle({ type: "api", room: address, request: 1, call: JSON.stringify({ type: "fetch", method: "POST", path: "/", query: "", headers: [], body: null }) });
+    await clock.advance(STATS_INTERVAL);
+    expect(frames.some((f) => f.type === "api-reply")).toBe(true);
+    const s = frames.filter((f) => f.type === "stats").map((f) => (JSON.parse(f.json) as HostStats).rooms[0]!.profile)[0]!;
+    expect(s.tick).toBeUndefined();
+    expect(s.store!.count).toBe(s.flush!.count);
+    expect(s.store!.total).toBe(3 * s.flush!.count);
+    expect(s.flush!.self).toBe(0);
+    host.close();
+  });
+
+  it("count working out audience keys as assemble, not store", async () => {
+    const Unit = entity("unit", { x: "f32", hp: "u8" }, { restricted: ["hp"] });
+    let jump = (_ms: number) => {};
+    const room = testRoom(
+      defineRoom({
+        tickRate: 20,
+        schema: defineSchema({ entities: [Unit] }),
+        audiences: {
+          keysOf: () => {
+            jump(2);
+            return ["all"];
+          },
+          subscriptionsOf: () => ["all"],
+        },
+        onTick({ room }) {
+          for (const u of room.entities.all(Unit)) u.x++;
+        },
+      }),
+    );
+    jump = (ms) => room.host.clock.jump(ms);
+    await room.connect({ player: "alice" });
+    room.live.entities.create(Unit, {});
+    const profile = (room.live as unknown as RoomRuntime).profile;
+    profile.take();
+    await room.host.tick(3);
+    const s = profile.take();
+    expect(s.store!.count).toBe(3);
+    expect(s.store!.total).toBe(0);
+    expect(s.assemble!.total).toBeGreaterThanOrEqual(6);
+    expect(s.flush!.self).toBe(0);
+  });
+
+  it("count telling a client which of its writes the room applied as send", async () => {
+    const clock = new TestClock();
+    const Cursor = entity("cursor", { x: "f32" }, { writable: ["x"] });
+    const schema = defineSchema({ entities: [Cursor] });
+    let cursor = 0;
+    const room = defineRoom({
+      tickRate: 20,
+      schema,
+      onJoin(conn, { room }) {
+        cursor = room.entities.create(Cursor, {}, { owner: conn.player }).id;
+      },
+    });
+    const frames: HostFrame[] = [];
+    // Each wrote takes 3 ms to hand to the socket.
+    const out = (f: HostFrame) => (f.type === "send" && decodeServer(f.payload).type === "wrote" ? clock.jump(3) : frames.push(f));
+    const host = new RoomHost({ default: room }, out, clock);
+    const address = { project: "demo", id: "r1", generation: 1 };
+    host.handle({ type: "start-room", room: address, base: new Uint8Array(), log: [], joinCode: null, maxSpeakers: null });
+    host.handle({ type: "open", room: address, connection: 1, player: "alice", meta: "", schemaHash: schema.hash, client: { protocol: PROTOCOL_VERSION, resume: 0 } });
+    await clock.advance(100);
+    for (let seq = 1; seq <= 3; seq++) {
+      const payload = encodeClient({ type: "write", writes: [{ id: cursor, changes: encodeChanges(Cursor, [{ field: 0, value: seq }]) }], seq });
+      host.handle({ type: "data", room: address, connection: 1, flags: 0, payload });
+      await clock.advance(100);
+    }
+    await clock.advance(STATS_INTERVAL);
+    const s = frames.filter((f) => f.type === "stats").map((f) => (JSON.parse(f.json) as HostStats).rooms[0]!.profile)[0]!;
+    expect(s.send!.total).toBeGreaterThanOrEqual(9);
+    expect(s.assemble!.total).toBe(0);
+    expect(s.flush!.self).toBe(0);
+    host.close();
+  });
+});
+
 describe("room host stats", () => {
   it("sends each room's tick profile about once a second", async () => {
     const clock = new TestClock();
@@ -88,6 +302,46 @@ describe("room host stats", () => {
     host.close();
   });
 
+  it("times onCreate, onWake and onHibernate into the profile its parent keeps through a hibernation", async () => {
+    const clock = new TestClock();
+    const frames: HostFrame[] = [];
+    const room = defineRoom({
+      onCreate() {
+        clock.jump(3);
+      },
+      async onHibernate() {
+        clock.jump(4);
+      },
+      async onWake() {
+        await Promise.resolve();
+        clock.jump(2);
+      },
+    });
+    const host = new RoomHost({ default: room }, (f) => frames.push(f), clock);
+    const profiles = new KeptProfiles();
+    host.keptProfile = (project, id) => profiles.of(project, id);
+    profiles.of("demo", "r1").recording = new ProfileRecording(clock.wall());
+    const address = { project: "demo", id: "r1", generation: 1 };
+    host.handle({ type: "start-room", room: address, base: new Uint8Array(), log: [], joinCode: null, maxSpeakers: null });
+    await clock.advance(10);
+    host.handle({ type: "hibernate-room", room: address });
+    await clock.advance(10);
+    const hibernated = frames.find((f) => f.type === "room-hibernated");
+    expect(host.room("demo", "r1")).toBeUndefined();
+    expect(profiles.of("demo", "r1").hooks).toEqual({ onCreate: 3, onHibernate: 4 });
+    host.handle({ type: "start-room", room: { ...address, generation: 2 }, base: hibernated!.type === "room-hibernated" ? hibernated!.base : new Uint8Array(), log: [], joinCode: null, maxSpeakers: null });
+    await clock.advance(10);
+    expect(profiles.of("demo", "r1").hooks).toEqual({ onCreate: 3, onHibernate: 4, onWake: 2 });
+    const { profile } = profiles.of("demo", "r1").recording!.summary(clock.wall());
+    expect([profile.onCreate?.count, profile.onHibernate?.count, profile.onWake?.count]).toEqual([1, 1, 1]);
+    // The window's profile leaves them out, so the stats frame's phases are as before.
+    await clock.advance(STATS_INTERVAL);
+    const stats = frames.filter((f) => f.type === "stats").map((f) => JSON.parse(f.json) as HostStats);
+    expect(stats.length).toBeGreaterThan(0);
+    for (const s of stats) for (const r of s.rooms) for (const hook of ["onCreate", "onWake", "onHibernate"]) expect(Object.keys(r.profile)).not.toContain(hook);
+    host.close();
+  });
+
   it("adds the room host's heap when its runtime gives it", async () => {
     const clock = new TestClock();
     const frames: HostFrame[] = [];
@@ -96,6 +350,22 @@ describe("room host stats", () => {
     await clock.advance(STATS_INTERVAL + 100);
     const stats = frames.filter((f) => f.type === "stats").map((f) => JSON.parse(f.json) as HostStats);
     expect(stats[0]!.heap).toEqual({ used: 5, limit: 100 });
+    host.close();
+  });
+
+  it("splits the room host's CPU time across its rooms by the time each one's code took", async () => {
+    const clock = new TestClock();
+    const frames: HostFrame[] = [];
+    let cpu = 1000;
+    const busy = (ms: number) => defineRoom({ tickRate: 10, onTick() { clock.jump(ms); cpu += ms * 2; } });
+    const host = new RoomHost({ default: busy(1), hot: busy(3) }, (f) => frames.push(f), clock, "b1", false, undefined, undefined, undefined, () => cpu);
+    host.handle({ type: "start-room", room: { project: "demo", id: "calm", generation: 1 }, base: new Uint8Array(), log: [], joinCode: null, maxSpeakers: null });
+    host.handle({ type: "start-room", room: { project: "demo", id: "hot", generation: 1 }, base: new Uint8Array(), log: [], joinCode: null, maxSpeakers: null, roomType: "hot" });
+    await clock.advance(STATS_INTERVAL + 100);
+    const [stats] = frames.filter((f) => f.type === "stats").map((f) => JSON.parse(f.json) as HostStats);
+    const ticks = stats!.rooms[0]!.profile.tick!.count;
+    expect(stats!.cpu).toBe(ticks * 8);
+    expect(stats!.rooms.map((r) => r.cpu)).toEqual([ticks * 2, ticks * 6]);
     host.close();
   });
 
@@ -209,6 +479,23 @@ describe("inspector", () => {
     client.close();
   });
 
+  it("sums each kind's entities and their bytes against the room size's limit", async () => {
+    const server = await start(true);
+    const client = await connect(`${server.url}/demo/r1`, { schema });
+    const room = JSON.parse((await get(`${server.url}/v1/dev/rooms/demo/r1`)).body);
+    expect(room.kinds).toEqual([{ kind: "piece", count: 1, bytes: expect.any(Number) }]);
+    expect(room.maxRoomState).toBe(8 * 1024 * 1024);
+    client.close();
+  });
+
+  it("lists the projects with data, and shows a project's player data and entries", async () => {
+    const server = await start(true);
+    expect(server.parent.query("demo", { kind: "server" }, { op: "player.set", player: "ada", key: "coins", value: 3 })).toMatchObject({ ok: true });
+    expect(JSON.parse((await get(`${server.url}/v1/dev/data`)).body)).toEqual({ projects: ["demo"] });
+    const data = JSON.parse((await get(`${server.url}/v1/dev/data/demo`)).body);
+    expect(data).toEqual({ players: [{ player: "ada", key: "coins", value: 3, version: 1, updated: expect.any(Number) }], entries: [] });
+  });
+
   it("includes the profile from the room host's last stats frame", async () => {
     const server = await start(true);
     const client = await connect(`${server.url}/demo/r1`, { schema });
@@ -219,6 +506,36 @@ describe("inspector", () => {
     expect(room.profile.flush.count).toBeGreaterThan(0);
     expect(room.profile.onJoin.count).toBe(1);
     expect(room.profile.flush.max).toBeGreaterThanOrEqual(room.profile.flush.p50);
+    client.close();
+  });
+
+  it("records a room's profile from its Record toggle, and shows the recording, the hooks' last runs and the alarms", async () => {
+    const server = await start(true);
+    const client = await connect(`${server.url}/demo/r1`, { schema });
+    const recording = `${server.url}/v1/dev/rooms/demo/r1/profile/recording`;
+    const shown = async () => JSON.parse((await get(`${server.url}/v1/dev/rooms/demo/r1`)).body);
+    // The room has none of onCreate, onWake and onHibernate, so none has a last run.
+    expect(await shown()).toMatchObject({ hooks: {}, recording: null, alarms: [] });
+    const started = await post(recording);
+    expect(started.status).toBe(200);
+    expect(JSON.parse(started.body)).toEqual({ startedAt: expect.any(String) });
+    client.send({ type: "move" });
+    await vi.waitFor(() => expect(client.state?.round).toBe(1));
+    await vi.waitFor(async () => expect((await shown()).recording.profile.onMessage).toMatchObject({ count: 1 }));
+    const stopped = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      request(recording, { method: "DELETE" }, (res) => {
+        let body = "";
+        res.on("data", (c) => (body += c));
+        res.on("end", () => resolve({ status: res.statusCode!, body }));
+      })
+        .on("error", reject)
+        .end();
+    });
+    expect(stopped.status).toBe(200);
+    expect(JSON.parse(stopped.body)).toMatchObject({ duration: expect.any(Number), profile: { onMessage: { count: 1 } }, hooks: {} });
+    expect((await shown()).recording).toBeNull();
+    expect((await get(recording)).status).toBe(409);
+    expect((await post(`${server.url}/v1/dev/rooms/demo/nope/profile/recording`)).status).toBe(404);
     client.close();
   });
 
@@ -279,19 +596,75 @@ describe("inspector", () => {
     client.close();
   });
 
-  it("keeps automatic saves 10 seconds apart for 2 minutes, 30 for 10 and 2 minutes for an hour", () => {
+  it("keeps automatic saves 10 seconds apart for a minute, a minute apart for 10 and 10 minutes apart for an hour, 20 at most", () => {
     const now = 10_000_000;
     // One every 10 seconds for the last 70 minutes, the newest 5 seconds ago.
     const saves = Array.from({ length: 420 }, (_, i) => ({ at: now - 5_000 - i * 10_000 }));
     const ages = keptAutosaves(saves, now).map((s) => now - s.at);
+    expect(ages.length).toBeLessThanOrEqual(MAX_AUTOSAVES);
     expect(ages[0]).toBeLessThanOrEqual(60 * 60_000);
     expect(ages.at(-1)).toBe(5_000);
-    expect(ages.filter((a) => a <= 2 * 60_000)).toHaveLength(12);
-    expect(ages.filter((a) => a > 2 * 60_000 && a <= 10 * 60_000).length).toBeGreaterThanOrEqual(15);
-    expect(ages.filter((a) => a > 2 * 60_000 && a <= 10 * 60_000).length).toBeLessThanOrEqual(17);
-    expect(ages.filter((a) => a > 10 * 60_000).length).toBeGreaterThanOrEqual(24);
-    expect(ages.filter((a) => a > 10 * 60_000).length).toBeLessThanOrEqual(26);
+    expect(ages.filter((a) => a <= 60_000)).toHaveLength(6);
+    expect(ages.filter((a) => a > 60_000 && a <= 10 * 60_000).length).toBeGreaterThanOrEqual(8);
+    expect(ages.filter((a) => a > 10 * 60_000).length).toBeGreaterThanOrEqual(4);
     expect(keptAutosaves([{ at: now - 2 * 60 * 60_000 }], now)).toHaveLength(1);
+  });
+
+  it("drops a room's automatic saves a day after its newest", () => {
+    const now = 100 * 24 * 60 * 60_000;
+    expect(keptAutosaves([{ at: now - AUTOSAVES_KEPT_FOR + 1000 }], now)).toHaveLength(1);
+    expect(keptAutosaves([{ at: now - AUTOSAVES_KEPT_FOR - 1000 }, { at: now - AUTOSAVES_KEPT_FOR - 2000 }], now)).toEqual([]);
+  });
+
+  it("thins the automatic saves of rooms that aren't running when it starts, leaving saves people made", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "irt-autosaves-"));
+    const now = Date.now();
+    const write = (room: string, id: number, at: number, auto: boolean) => {
+      const dir = join(dataDir, "dev", "saves", "demo", room);
+      mkdirSync(dir, { recursive: true });
+      const name = String(id).padStart(6, "0");
+      writeFileSync(join(dir, `${name}.bin`), new Uint8Array(4));
+      writeFileSync(join(dir, `${name}.json`), JSON.stringify({ id: name, at, tick: 0, bytes: 4, auto }));
+    };
+    // A room last seen two days ago, with an automatic save and one made by hand.
+    write("old", 1, now - 2 * AUTOSAVES_KEPT_FOR, false);
+    write("old", 2, now - 2 * AUTOSAVES_KEPT_FOR, true);
+    // A room whose only saves are automatic, from two days ago.
+    write("gone", 1, now - 2 * AUTOSAVES_KEPT_FOR, true);
+    // A room seen 20 minutes ago, with more automatic saves than it keeps.
+    for (let i = 1; i <= 30; i++) write("recent", i, now - 20 * 60_000 - (30 - i) * 1000, true);
+    const server = await startLocalServer({ room: game, dataDir, port: 0, inspector: true });
+    servers.push(server);
+    const saves = async (room: string) => JSON.parse((await get(`${server.url}/v1/dev/rooms/demo/${room}/saves`)).body).saves as { id: string; auto: boolean }[];
+    expect(await saves("old")).toEqual([expect.objectContaining({ id: "000001", auto: false })]);
+    expect(existsSync(join(dataDir, "dev", "saves", "demo", "gone"))).toBe(false);
+    const recent = await saves("recent");
+    expect(recent.length).toBeGreaterThan(0);
+    expect(recent.length).toBeLessThan(30);
+    expect(recent.at(-1)!.id).toBe("000030");
+  });
+
+  it("thins past a saved state it can't read, which it skips and logs, and removes data no saved state lists", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "irt-autosaves-"));
+    const dir = join(dataDir, "dev", "saves", "demo", "broken");
+    mkdirSync(dir, { recursive: true });
+    const old = new Date(Date.now() - 2 * AUTOSAVES_KEPT_FOR);
+    writeFileSync(join(dir, "000001.json"), "{ cut short");
+    writeFileSync(join(dir, "000002.bin"), new Uint8Array(4));
+    writeFileSync(join(dir, "000002.json"), JSON.stringify({ id: "000002", at: old.getTime(), tick: 0, bytes: 4, auto: true }));
+    // Data whose save was cut short before its JSON file, and data a save is still writing.
+    writeFileSync(join(dir, "000003.bin"), new Uint8Array(4));
+    utimesSync(join(dir, "000003.bin"), old, old);
+    writeFileSync(join(dir, "000004.bin"), new Uint8Array(4));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const server = await startLocalServer({ room: game, dataDir, port: 0, inspector: true });
+      servers.push(server);
+      expect(readdirSync(dir).sort()).toEqual(["000001.json", "000004.bin"]);
+      expect(errors.mock.calls.map((c) => JSON.parse(String(c[0])).msg)).toEqual([expect.stringMatching(/^skipped the saved state .*000001\.json: /)]);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it("keeps saved states in the data directory, the newest twenty of each room", async () => {
@@ -309,6 +682,134 @@ describe("inspector", () => {
     servers.push(second);
     const listed = JSON.parse((await get(`${second.url}/v1/dev/rooms/demo/r1/saves`)).body).saves.map((s: { id: string }) => s.id);
     expect(listed).toEqual(ids.slice(2));
+  });
+
+  it("deletes a running room, whose clients reconnect to a new one", async () => {
+    const server = await start(true);
+    const client = await connect(`${server.url}/demo/r1`, { schema });
+    client.send({ type: "move" });
+    await vi.waitFor(() => expect(client.state?.round).toBe(1));
+    const moved = new Promise<number>((resolve) => client.addEventListener("reconnecting", (e) => resolve((e as unknown as { code: number }).code), { once: true }));
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r1/delete`)).status).toBe(200);
+    expect(await moved).toBe(4008);
+    await vi.waitFor(() => expect(client.readyState).toBe("open"));
+    await vi.waitFor(() => expect(client.state?.round).toBe(0));
+    const room = JSON.parse((await get(`${server.url}/v1/dev/rooms/demo/r1`)).body);
+    expect(room).toMatchObject({ generation: 2, state: { round: 0 }, connections: [{ player: client.player }] });
+    expect(room.entities).toHaveLength(1);
+    client.close();
+  });
+
+  it("deletes a hibernated room and a sleeping one, and answers 404 for a room that doesn't exist", async () => {
+    const server = await start(true);
+    const client = await connect(`${server.url}/demo/r1`, { schema });
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r1/hibernate`)).status).toBe(200);
+    await vi.waitFor(() => expect(server.parent.status("demo", "r1")).toBe("hibernated"));
+    expect(JSON.parse((await get(`${server.url}/v1/dev/stored`)).body).rooms).toEqual([{ project: "demo", id: "r1", status: "hibernated" }]);
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r1/delete`)).status).toBe(200);
+    expect(server.parent.status("demo", "r1")).toBeUndefined();
+    expect(JSON.parse((await get(`${server.url}/v1/dev/stored`)).body).rooms).toEqual([]);
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r1/delete`)).status).toBe(404);
+    client.close();
+    const again = await connect(`${server.url}/demo/r1`, { schema });
+    expect(JSON.parse((await get(`${server.url}/v1/dev/rooms/demo/r1`)).body).generation, "a late frame of the deleted room can't pass for this one's").toBe(2);
+    again.close();
+
+    const sleeper = await connect(`${server.url}/demo/r2`, { schema });
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r2/sleep`)).status).toBe(200);
+    await vi.waitFor(() => expect(server.parent.heldConnections("demo", "r2")).toBe(1));
+    const moved = new Promise<number>((resolve) => sleeper.addEventListener("reconnecting", (e) => resolve((e as unknown as { code: number }).code), { once: true }));
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r2/delete`)).status).toBe(200);
+    expect(await moved).toBe(4008);
+    await vi.waitFor(() => expect(sleeper.readyState).toBe("open"));
+    expect(server.parent.status("demo", "r2")).toBe("active");
+    sleeper.close();
+  });
+
+  it("deletes a room that stopped as it woke, as one whose room state no longer fits does, so the next connection opens a new one", async () => {
+    let failWake = false;
+    const fragile = defineRoom({
+      schema,
+      onWake() {
+        if (failWake) throw new Error("room state doesn't fit");
+      },
+    });
+    const server = await startLocalServer({ room: fragile, dataDir: mkdtempSync(join(tmpdir(), "irt-stuck-")), port: 0, inspector: true });
+    servers.push(server);
+    const client = await connect(`${server.url}/demo/r1`, { schema });
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r1/hibernate`)).status).toBe(200);
+    await vi.waitFor(() => expect(server.parent.status("demo", "r1")).toBe("hibernated"));
+    client.close();
+    failWake = true;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r1/wake`)).status).toBe(200);
+    await vi.waitFor(() => expect(server.parent.status("demo", "r1")).toBe("stopped"));
+    logged.mockRestore();
+
+    expect((await post(`${server.url}/v1/dev/rooms/demo/r1/delete`)).status).toBe(200);
+    expect(server.parent.status("demo", "r1")).toBeUndefined();
+    expect(JSON.parse((await get(`${server.url}/v1/dev/stored`)).body).rooms).toEqual([]);
+    const fresh = await connect(`${server.url}/demo/r1`, { schema });
+    expect(fresh.readyState).toBe("open");
+    expect(server.parent.status("demo", "r1")).toBe("active");
+    fresh.close();
+  });
+
+  it("deletes a room's room-scoped entries, fences and once keys with it, and keeps global entries", async () => {
+    const writer = defineRoom({
+      schema,
+      async onJoin(_conn, { room }) {
+        await room.collection("chunks").put({ id: "c1", value: 1, once: "k1" });
+        await room.collection("levels").put({ id: "castle", value: 1 });
+        room.state.round = 1;
+      },
+    });
+    const dataDir = mkdtempSync(join(tmpdir(), "irt-delete-data-"));
+    const settings = { data: { collections: { chunks: { scope: "room" as const }, levels: {} } } };
+    const server = await startLocalServer({ room: writer, dataDir, port: 0, inspector: true, settings });
+    servers.push(server);
+    const client = await connect(`${server.url}/demo/r1`, { schema });
+    await vi.waitFor(() => expect(client.state?.round).toBe(1));
+    const db = new DatabaseSync(join(dataDir, "data.sqlite"), { readOnly: true });
+    const count = (table: string) => (db.prepare(`SELECT count(*) AS n FROM ${table} WHERE project = 'demo'`).get() as { n: number }).n;
+    client.close();
+    try {
+      expect([count("scoped_entries"), count("fences"), count("once_keys"), count("entries")]).toEqual([1, 1, 1, 1]);
+      expect((await post(`${server.url}/v1/dev/rooms/demo/r1/delete`)).status).toBe(200);
+      expect([count("scoped_entries"), count("fences"), count("once_keys"), count("entries")]).toEqual([0, 0, 0, 1]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("deletes every room as it starts with reset, keeping player data", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "irt-reset-"));
+    const first = await startLocalServer({ room: game, dataDir, port: 0, inspector: true });
+    servers.push(first);
+    const client = await connect(`${first.url}/demo/r1`, { schema });
+    client.send({ type: "move" });
+    await vi.waitFor(() => expect(client.state?.round).toBe(1));
+    expect(first.parent.query("demo", { kind: "server" }, { op: "player.set", player: "ada", key: "coins", value: 3 })).toMatchObject({ ok: true });
+    client.close();
+    await first.close();
+    servers.splice(servers.indexOf(first), 1);
+    // As a crash can leave a room's directory before its record is written.
+    const orphan = join(dataDir, "rooms", "demo", "orphan");
+    mkdirSync(orphan, { recursive: true });
+    writeFileSync(join(orphan, "base"), new Uint8Array(4));
+
+    const logged = vi.spyOn(console, "log").mockImplementation(() => {});
+    const second = await startLocalServer({ room: game, dataDir, port: 0, inspector: true, reset: true });
+    servers.push(second);
+    expect(logged.mock.calls.map((c) => JSON.parse(String(c[0])).msg)).toEqual(["deleted 1 room and its room state and room-scoped entries; player data, global and player collections, replays and clips are kept"]);
+    logged.mockRestore();
+    expect(second.parent.status("demo", "r1")).toBeUndefined();
+    expect(existsSync(orphan)).toBe(false);
+    expect(JSON.parse((await get(`${second.url}/v1/dev/stored`)).body).rooms).toEqual([]);
+    expect(second.parent.data.inspect("demo").players).toEqual([expect.objectContaining({ player: "ada", key: "coins", value: 3 })]);
+    const again = await connect(`${second.url}/demo/r1`, { schema });
+    await vi.waitFor(() => expect(again.state?.round).toBe(0));
+    again.close();
   });
 
   it("takes posts only from localhost pages, and lets them read the answer", async () => {

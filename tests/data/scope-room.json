@@ -1,0 +1,31 @@
+{
+  "name": "scope room: each incarnation of a room has its own entries, which only it writes and the server API reads",
+  "config": {"collections": {"chunks": {"scope": "room"}, "levels": {}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "at": 1793966400000, "request": {"op": "entry.put", "collection": "chunks", "id": "12:-4", "value": "a", "score": 2}, "expect": {"ok": true, "result": {"id": "12:-4", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 2000}, "request": {"op": "entry.put", "collection": "chunks", "id": "12:-4", "value": "b"}, "expect": {"ok": true, "result": {"id": "12:-4", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "12:-4", "room": "r2", "incarnation": 2000}, "expect": {"ok": true, "result": {"id": "12:-4", "value": "a", "meta": {}, "score": 2, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 2000}, "request": {"op": "entry.list", "collection": "chunks", "order": "score"}, "expect": {"ok": true, "result": {"entries": [{"id": "12:-4", "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 3000}, "request": {"op": "entry.get", "collection": "chunks", "id": "12:-4"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 3000}, "request": {"op": "entry.list", "collection": "chunks"}, "expect": {"ok": true, "result": {"entries": [], "next": null}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "chunks", "room": "r1", "incarnation": 1000, "id": "12:-4"}, "expect": {"ok": true, "result": {"id": "12:-4", "value": "a", "meta": {}, "score": 2, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "chunks", "room": "r1", "incarnation": 3000, "id": "12:-4"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "chunks", "room": "r2", "incarnation": 2000}, "expect": {"ok": true, "result": {"entries": [{"id": "12:-4", "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}], "next": null}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "chunks", "room": "gone", "incarnation": 0}, "expect": {"ok": true, "result": {"entries": [], "next": null}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "chunks", "id": "12:-4"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "chunks", "room": "r1", "id": "12:-4"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "chunks", "room": "not a room", "incarnation": 1000}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "chunks", "room": "r1", "incarnation": -1}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.put", "collection": "chunks", "room": "r1", "incarnation": 1000, "id": "x", "value": 1}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.delete", "collection": "chunks", "room": "r1", "incarnation": 1000, "id": "12:-4"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.get", "collection": "chunks", "room": "r1", "incarnation": 1000, "id": "12:-4"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "chunks"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "x", "value": 1, "owner": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.list", "collection": "chunks", "owner": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 2000}, "request": {"op": "entry.delete", "collection": "chunks", "id": "12:-4", "version": 1}, "expect": {"ok": true, "result": {"deleted": true}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 2000}, "request": {"op": "entry.get", "collection": "chunks", "id": "12:-4"}, "expect": {"ok": true, "result": null}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "12:-4"}, "expect": {"ok": true, "result": {"id": "12:-4", "value": "a", "meta": {}, "score": 2, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "levels", "id": "l1", "value": 1, "room": "r9", "incarnation": 5}, "expect": {"ok": true, "result": {"id": "l1", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 2000}, "request": {"op": "entry.get", "collection": "levels", "id": "l1"}, "expect": {"ok": true, "result": {"id": "l1", "value": 1, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}}
+  ]
+}

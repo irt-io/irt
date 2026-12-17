@@ -126,7 +126,7 @@ export function manifestKinds(schema: Schema): ManifestKind[] {
       name: f.name,
       type: f.type,
       writable: f.writable,
-      ownerOnly: f.ownerOnly,
+      ownerOnly: f.restricted,
       ...(f.initial === undefined ? {} : { initial: f.initial }),
       ...(f.max === undefined ? {} : { max: f.max }),
     })),
@@ -143,7 +143,7 @@ export function nativeSchema(kinds: readonly ManifestKind[]): Schema {
   const kind = (k: ManifestKind) => {
     const fields = Object.fromEntries(k.fields.map((f) => [f.name, f.initial !== undefined ? json(JSON.parse(f.initial)) : f.max !== undefined ? string(f.max) : f.type])) as Fields;
     const pick = (flag: "writable" | "ownerOnly") => k.fields.filter((f) => f[flag]).map((f) => f.name);
-    return entity(k.name, fields, { writable: pick("writable"), ownerOnly: pick("ownerOnly"), ...(k.rules ? ruleOptions(k.rules) : {}) });
+    return entity(k.name, fields, { writable: pick("writable"), restricted: pick("ownerOnly"), ...(k.rules ? ruleOptions(k.rules) : {}) });
   };
   return defineSchema({ state: kind(kinds[0]!), private: kind(kinds[1]!), entities: kinds.slice(2, -1).map(kind) });
 }

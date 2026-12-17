@@ -20,7 +20,7 @@ get(entity)
 ### Parameters
 
 `entity`
-: A [client entity](/docs/client/client-entity) of the reckoner's kind.
+: A [client entity](/docs/client/client-entity) of the reckoner's kind, or a [predicted spawn](/docs/client/guides/prediction#predicted-spawns) of it from [`Prediction.all()`](/docs/client/prediction/all). When a spawn resolves, the reckoner carries its track over to the room's entity.
 
 ### Return value
 
@@ -67,7 +67,7 @@ const stepper = defineStepper<{ dx: number }>({
   },
 });
 
-const room = await connect("range", { schema });
+const room = await connect("https://rooms.irt.io/my-game/range", { schema });
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Archer)].find((p) => p.owner === r.player),
   sample: () => ({ dx: 0 }),

@@ -31,6 +31,62 @@ describe("joining", () => {
   });
 });
 
+it("loads a module that imports one with a top-level await, as @irtio/physics loads Rapier", async () => {
+  writeFileSync(join(project.root, "playtest", "loaded.ts"), "export const loaded = await Promise.resolve(42);\n");
+  writeFileSync(
+    join(project.root, "playtest", "awaits.ts"),
+    'import { definePlaytest } from "@irtio/playtest";\nimport { loaded } from "./loaded.js";\nexport default definePlaytest({ describe: () => ({ loaded }) });\n',
+  );
+  const awaiting = new Runner({ root: project.root, module: "playtest/awaits.ts", speech: shellSpeech });
+  try {
+    const joined = await awaiting.join({ url: "/?room=join-tla" });
+    expect(joined.module).toBeUndefined();
+    expect(joined.describe).toMatchObject({ loaded: 42 });
+  } finally {
+    await awaiting.close();
+  }
+});
+
+it("launches the Chromium it's given, and says how to fix a path that doesn't start", async () => {
+  const given = new Runner({ root: project.root, module: "playtest/game.ts", speech: shellSpeech, chromium: (await import("playwright")).chromium.executablePath() });
+  try {
+    expect((await given.join({ url: "/?room=given-chromium" })).player).toBe("p1");
+  } finally {
+    await given.close();
+  }
+  const missing = new Runner({ root: project.root, module: "playtest/game.ts", speech: shellSpeech, chromium: "/nowhere/chrome" });
+  try {
+    await expect(missing.join({ url: "/?room=no-chromium" })).rejects.toThrow(/^can't start Chromium: .*; check the path \/nowhere\/chrome, given by --chromium or IRT_PLAYTEST_CHROMIUM/);
+  } finally {
+    await missing.close();
+  }
+});
+
+it("joins a player whose module's describe throws, reporting the error in describe's place", async () => {
+  writeFileSync(
+    join(project.root, "playtest", "early.ts"),
+    'import { definePlaytest } from "@irtio/playtest";\nexport default definePlaytest({ describe: (ctx) => (ctx.exposed as any).notThereYet.x });\n',
+  );
+  const early = new Runner({ root: project.root, module: "playtest/early.ts", speech: shellSpeech });
+  try {
+    const joined = await early.join({ url: "/?room=join-early" });
+    expect(joined.player).toMatch(/^p\d+$/);
+    expect(joined.describe).toMatch(/^describe failed: .*notThereYet|^describe failed: .*'x'/);
+  } finally {
+    await early.close();
+  }
+});
+
+it("says a module that failed to bundle is why its join didn't run", async () => {
+  writeFileSync(join(project.root, "playtest", "broken.ts"), "export default definePlaytest({\n");
+  const broken = new Runner({ root: project.root, module: "playtest/broken.ts", speech: shellSpeech });
+  try {
+    await expect(broken.join({ url: "/?room=join-broken&menu" })).rejects.toThrow(/the playtest module's join didn't run, since the playtest module failed to bundle: /);
+  } finally {
+    await broken.close();
+  }
+}, 60_000);
+
 it("runs the module's join through the game's menu, with trusted input", async () => {
   const joined = await runner.join({ url: "/?room=join-b&menu", name: "Robin" });
   expect(joined.describe).toMatchObject({ me: { x: 100 } });
@@ -69,11 +125,45 @@ it("refuses playtest calls from a frame other than the page's main frame", async
   expect(r.result).toContain("playtest calls come only from the player's page's main frame");
 });
 
-it("runs a module command that moves the player, and returns its result with describe", async () => {
+it("runs a module command that moves the player, and returns its result with what describe changed", async () => {
   const { player } = await runner.join({ url: "/?room=walk" });
   const r = await runner.do(player, { command: "walkTo", args: { x: 200 } });
-  expect(r).toMatchObject({ command: "walkTo", result: { x: expect.any(Number) }, describe: { me: { y: 300 } } });
+  expect(r).toMatchObject({ command: "walkTo", result: { x: expect.any(Number) }, describeChanges: { me: { y: 300 } } });
+  expect(r.describeChanges).not.toHaveProperty("crates");
   expect(Math.abs((r.result as { x: number }).x - 200)).toBeLessThan(10);
+});
+
+it("returns only describe's changed fields from commands and listens, and the whole of it from describe", async () => {
+  const { player } = await runner.join({ url: "/?room=changes" });
+  expect(await runner.do(player, { source: "return 1" })).not.toHaveProperty("describeChanges");
+  expect((await runner.listen(player, 0)).describeChanges).toBeUndefined();
+  const toggled = async () => {
+    const r = await runner.do(player, { command: "toggleCrate" });
+    if (r.describeChanges !== undefined) return r.describeChanges;
+    for (;;) {
+      const { describeChanges } = await runner.listen(player, 0);
+      if (describeChanges !== undefined) return describeChanges;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  expect(await toggled()).toEqual({ crates: [expect.objectContaining({ open: true }), expect.objectContaining({ open: false })] });
+  expect((await runner.listen(player, 0)).describeChanges).toBeUndefined();
+  expect((await runner.describe(player)).describe).toMatchObject({ me: { x: 100 }, crates: [{ open: true }, { open: false }] });
+  expect(await toggled()).toEqual({ crates: [expect.objectContaining({ open: false }), expect.objectContaining({ open: false })] });
+});
+
+it("wakes when a notify is queued, leaving it for listen, and gives way to a newer wait", async () => {
+  const { player } = await runner.join({ url: "/?room=wake" });
+  const older = new AbortController();
+  const replaced = runner.wake(player, older.signal);
+  older.abort();
+  expect(await replaced).toBe(`this wait for ${player} was replaced by a newer one; nothing to do`);
+  const woken = runner.wake(player, new AbortController().signal);
+  await runner.do(player, { source: "await ctx.wait(300); ctx.notify('your turn')" });
+  expect(await woken).toContain(`${player} has 1 waiting; call play_listen for ${player} with timeout 0`);
+  expect(await woken).toContain('notify: "your turn"');
+  expect(await runner.wake(player, new AbortController().signal)).toContain("has 1 waiting");
+  expect((await runner.listen(player, 0)).events).toContainEqual(expect.objectContaining({ type: "notify", texts: ["your turn"] }));
 });
 
 it("names a bad argument, and an unknown command with the ones there are", async () => {
@@ -124,7 +214,7 @@ it("lets a reflex's claim interrupt a command's hold, and the command carries on
   });
   expect(r).toMatchObject({ result: { first: { interrupted: true }, second: { interrupted: false } } });
   expect((r.result as { ms: number }).ms).toBeLessThan(2500);
-  expect(r.describe).toMatchObject({ crates: [{ open: true }, { open: false }] });
+  expect(r.describeChanges).toMatchObject({ crates: [{ open: true }, { open: false }] });
   const { events } = await runner.listen(player, 0);
   expect(events.filter((e) => e.type === "emit").map((e) => [e.name, e.data])).toEqual([
     ["claimed", undefined],
@@ -361,7 +451,9 @@ it("drives the page's dev panel: lists, sets and presses its controls, and saves
   await runner.dev(player, { action: "press", key: "Cheats/Turn the swatch red" });
   expect(await runner.do(player, { source: "return getComputedStyle(document.querySelector('#swatch')).backgroundColor" })).toMatchObject({ result: "rgb(255, 0, 0)" });
   expect(await runner.dev(player, { action: "save" })).toMatchObject({ save: { id: expect.stringMatching(/^\d{6}$/) } });
-  expect(((await runner.dev(player, { action: "saves" })) as { saves: { saves: unknown[] } }).saves.saves).toHaveLength(1);
+  // The dev server also autosaves a changed room every 10 s, which a slow run lives long enough for.
+  const { saves } = ((await runner.dev(player, { action: "saves" })) as { saves: { saves: { auto: boolean }[] } }).saves;
+  expect(saves.filter((s) => !s.auto)).toHaveLength(1);
   const { player: other } = await runner.join({ url: "/?room=no-panel" });
   await expect(runner.dev(other, { action: "controls" })).rejects.toThrow("the page has no dev panel");
 });
@@ -445,6 +537,24 @@ it("says when irt dev isn't running, and refuses a ninth player", async () => {
   await expect(runner.join({ url: "/?room=crowd" })).rejects.toThrow("a runner has at most 8 players; play_leave one first");
 });
 
+it("refuses a URL that isn't http or https before opening a page", async () => {
+  await expect(runner.join({ url: "file:///C:/Program%20Files/Git/" })).rejects.toThrow(
+    "play_join opens a path on irt dev's site, such as /, or an http or https URL, not file:///C:/Program%20Files/Git/; a shell such as Git Bash turns / into a Windows path unless MSYS_NO_PATHCONV=1 is set",
+  );
+  await expect(runner.join({ url: "C:/Program Files/Git/" })).rejects.toThrow("not c:/Program%20Files/Git/; a shell such as Git Bash");
+  await expect(runner.join({ url: "ftp://example.com/" })).rejects.toThrow("an http or https URL, not ftp://example.com/");
+});
+
+it("refuses a page that answers with an error status", async () => {
+  const url = new URL("/no-such-page?room=missing", readFileSync(join(project.root, ".irt", "dev", "url"), "utf8").trim()).href;
+  await expect(runner.join({ url: "/no-such-page?room=missing" })).rejects.toThrow(`${url} answered 404; play_join needs a page of the game`);
+});
+
+it("names the page and what the module's join was waiting for when it times out", async () => {
+  const url = new URL("/main.js?menu", readFileSync(join(project.root, ".irt", "dev", "url"), "utf8").trim()).href;
+  await expect(runner.join({ url: "/main.js?menu" })).rejects.toThrow(`the module's join failed on ${url}: ctx.page.fill timed out after 10 s waiting for #name`);
+}, 30_000);
+
 describe("a module that changes", () => {
   let copy: Runner;
   const path = () => join(project.root, "playtest", "copy.ts");
@@ -523,12 +633,46 @@ describe("a module that changes", () => {
 describe("speaking without a working microphone", () => {
   it("says why a line wasn't heard: no voice, no voice server", async () => {
     const quiet = await runner.join({ url: "/?room=say-quiet" });
-    expect(await runner.sayAsPlayer(quiet.player, "hello")).toMatchObject({ spoken: false, reason: "the game never joined voice (joinVoice from @irtio/client/voice)" });
+    expect(await runner.sayAsPlayer(quiet.player, "hello")).toMatchObject({
+      spoken: false,
+      reason: "the game never joined voice (joinVoice from @irtio/client/voice); a chat hook in the playtest module would send the line in the game's text chat instead",
+    });
     const unserved = await runner.join({ url: "/?room=say-unserved&voice&mic" });
     expect(await runner.sayAsPlayer(unserved.player, "hello")).toMatchObject({ spoken: false, reason: "the room has no voice server: the router granted this connection no voice" });
     await runner.do(unserved.player, { source: "ctx.say('goblin at the door'); await ctx.wait(300);" });
     const said = (await runner.listen(unserved.player, 0)).events.find((e) => e.type === "said");
     expect(said).toMatchObject({ from: "sent code", text: "goblin at the door.", spoken: false, reason: "the room has no voice server: the router granted this connection no voice" });
+  });
+
+  it("says a line in the game's text chat through the module's chat hook, and hears the chat the module reports", async () => {
+    const module = (always: boolean) =>
+      `import { definePlaytest } from "@irtio/playtest";\nexport default definePlaytest({ chatAlways: ${always}, async chat(ctx, text) { if (!document.querySelector("#chat")) document.body.insertAdjacentHTML("beforeend", '<input id="chat">'); await ctx.page.fill("#chat", text); (globalThis as any).chatted = (document.querySelector("#chat") as HTMLInputElement).value; } });\n`;
+    writeFileSync(join(project.root, "playtest", "chat.ts"), module(false));
+    writeFileSync(join(project.root, "playtest", "chat-always.ts"), module(true));
+    const chatty = new Runner({ root: project.root, module: "playtest/chat.ts", speech: shellSpeech });
+    const always = new Runner({ root: project.root, module: "playtest/chat-always.ts", speech: shellSpeech });
+    try {
+      const quiet = await chatty.join({ url: "/?room=chat-quiet" });
+      expect(await chatty.sayAsPlayer(quiet.player, "over here")).toEqual({ spoken: true, chat: true });
+      expect(await chatty.do(quiet.player, { source: "return globalThis.chatted" })).toMatchObject({ result: "over here" });
+      // On voice, a module that doesn't say always speaks.
+      const voiced = await chatty.join({ url: "/?room=chat-voiced&voice&mic" });
+      expect(await chatty.sayAsPlayer(voiced.player, "hello")).toMatchObject({ spoken: false, reason: "the room has no voice server: the router granted this connection no voice" });
+      const onVoice = await always.join({ url: "/?room=chat-always&voice&mic" });
+      expect(await always.sayAsPlayer(onVoice.player, "typed anyway")).toEqual({ spoken: true, chat: true });
+
+      await chatty.do(quiet.player, { source: "ctx.heard('need a hand?', 'guest:bo')" });
+      expect(chatty.notifications(quiet.player)).toBe(1);
+      expect(await chatty.wake(quiet.player, new AbortController().signal)).toMatch(/chat: "need a hand\?"/);
+      const events = (await chatty.listen(quiet.player, 0)).events;
+      expect(events).toContainEqual(expect.objectContaining({ type: "speech", player: "guest:bo", text: "need a hand?", chat: true }));
+      await chatty.do(quiet.player, { source: "ctx.heard('my own line', ctx.room.player); ctx.heard('  ', 'guest:bo')" });
+      expect(chatty.notifications(quiet.player)).toBe(0);
+      expect(await chatty.sayAsPlayer(quiet.player, "not waiting", false)).toEqual({ spoken: true, chat: true, waited: false });
+    } finally {
+      await chatty.close();
+      await always.close();
+    }
   });
 
   it("doesn't load the speech engines for a game that joins voice in a room with no voice server", async () => {

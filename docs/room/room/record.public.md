@@ -32,7 +32,7 @@ record(options)
   : A boolean. If `true`, each player's private state is recorded too. Defaults to `false`, since whoever can watch a replay sees everything in it, such as every player's hand of cards.
 
   `messages`
-  : A boolean. If `true`, the messages the room sends with [`broadcast()`](/docs/room/room/broadcast) are recorded too. Messages sent with [`send()`](/docs/room/room/send) never are. Defaults to `false`.
+  : A boolean. If `true`, the messages the room sends with [`broadcast()`](/docs/room/room/broadcast) are recorded too, including one sent with `seeing` that reaches any connection. One sent with `seeing` that reaches none isn't, and messages sent with [`send()`](/docs/room/room/send) never are. Defaults to `false`.
 
 ### Return value
 

@@ -53,7 +53,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Piece = entity("piece", { col: "u8", row: "u8" }, { writable: ["col", "row"] });
 const schema = defineSchema({ entities: [Piece] });
 
-const room = await connect("board-12", { schema });
+const room = await connect("https://rooms.irt.io/my-game/board-12", { schema });
 const board = document.querySelector("canvas")!;
 
 board.addEventListener("pointerup", (event) => {

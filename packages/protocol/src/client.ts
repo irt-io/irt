@@ -6,22 +6,26 @@ import type { LobbyState } from "./lobby.js";
  * The newest client protocol this SDK speaks. A connection speaks the lowest of its client's,
  * the router's and its room's, which `welcome` names.
  */
-export const PROTOCOL_VERSION = 9;
+export const PROTOCOL_VERSION = 11;
 /** The oldest client protocol a router or room accepts; a client of an older one gets 4000. */
-export const MIN_PROTOCOL_VERSION = 6;
-/** The client protocol whose `hello` carries a 64-bit schema hash; before it, 32 bits. */
-export const WIDE_HASH_PROTOCOL = 7;
+export const MIN_PROTOCOL_VERSION = 10;
+/** The client protocol whose state updates may carry `spawn` ops; a room sends them to no older connection. */
+export const SPAWN_PROTOCOL = 10;
 /**
- * The client protocol whose `write` messages carry a sequence number, which the room answers with
- * `wrote`, so a client knows which of its writes a correction already saw.
+ * The client protocol whose `write` ends with the update number its client last applied, which
+ * a room compares with each entity's last change of owner to drop stale writes.
  */
-export const WRITE_SEQ_PROTOCOL = 9;
+export const OWNER_UPDATE_PROTOCOL = 10;
+/** The client protocol whose messages may name an entity with FLAG_ENTITY; a native room routes none to or from an older connection. */
+export const ENTITY_MESSAGE_PROTOCOL = 10;
 /**
- * The client protocol whose inputs' reckon fraction is how far past the tick two before the
- * input's the client drew reckoned entities, since it draws them a tick behind its newest step as
- * it does the local player; before it, past the tick before the input's.
+ * The client protocol whose `welcome` ends with the server's wall clock. It goes by the version the
+ * client's hello names, since the router or local server writes the welcome, not the room.
  */
-export const RECKON_BEHIND_PROTOCOL = 9;
+export const WELCOME_TIME_PROTOCOL = 11;
+
+/** The most other room types a hello may offer. */
+export const MAX_ALSO = 64;
 
 /** Payload flag: the payload is UTF-8 JSON rather than raw bytes. */
 export const FLAG_JSON = 1;
@@ -34,6 +38,12 @@ export const FLAG_TO = 2;
 export const FLAG_VIEW = 4;
 /** Server message flag: the sender's player ID follows the flags, empty for the server API. */
 export const FLAG_FROM = 2;
+/**
+ * Message flag, from client protocol 10: on a client's `message` or `unreliable` to a native room,
+ * the entity whose owner it goes to follows the flags and view tick, as a varint, and FLAG_TO
+ * can't be set; on a room's, the entity follows the sender's player ID.
+ */
+export const FLAG_ENTITY = 8;
 /** The most players a `message` or `unreliable` with FLAG_TO lists. */
 export const MAX_RECIPIENTS = 16;
 
@@ -79,17 +89,31 @@ export const INPUT_WINDOW = 32;
 
 export type ClientMessage =
   /**
-   * `schemaHash` goes as 64 bits from version 7 and as its low 32 bits before. `resume` is the
-   * generation of the room state the client holds, or 0.
+   * `resume` is the generation of the room state the client holds, or 0.
    * `roomType` is the room type the client expects; absent or empty for the build's `default`.
    */
-  | { type: "hello"; version: number; project: string; room: string; token: string; schemaHash: bigint; resume?: number; roomType?: string }
+  | {
+      type: "hello";
+      version: number;
+      project: string;
+      room: string;
+      token: string;
+      schemaHash: bigint;
+      resume?: number;
+      roomType?: string;
+      /**
+       * Other room types the client takes, each with its schema's hash, from a client given
+       * several schemas. Its `welcome` then names the room's type.
+       */
+      also?: { roomType: string; schemaHash: bigint }[];
+    }
   /**
-   * `to`, the players a native room sends it to, is encoded with FLAG_TO, and `view`, the view
-   * tick it was sent at, with FLAG_VIEW; the encoder sets both flags.
+   * `to`, the players a native room sends it to, is encoded with FLAG_TO, `view`, the view tick
+   * it was sent at, with FLAG_VIEW, and `entity`, whose owner a native room sends it to, with
+   * FLAG_ENTITY; the encoder sets the flags.
    */
-  | { type: "message"; flags: number; view?: number; to?: string[]; payload: Uint8Array }
-  | { type: "unreliable"; flags: number; view?: number; to?: string[]; payload: Uint8Array }
+  | { type: "message"; flags: number; view?: number; to?: string[]; entity?: number; payload: Uint8Array }
+  | { type: "unreliable"; flags: number; view?: number; to?: string[]; entity?: number; payload: Uint8Array }
   | { type: "input"; inputs: Input[] }
   /**
    * Inputs with consecutive sequence numbers and rising ticks, encoded with the schema's input
@@ -98,8 +122,12 @@ export type ClientMessage =
   | { type: "typedInput"; inputs: TypedInput[] }
   /** `rtt` is the client's lowest recent round trip in milliseconds, 0 before its first. */
   | { type: "ping"; clientTime: number; rtt: number }
-  /** `seq` numbers the connection's write messages from 1, from protocol 8; absent before. */
-  | { type: "write"; writes: Write[]; seq?: number }
+  /**
+   * `seq` numbers the connection's write messages from 1; the client SDK always sends it.
+   * `update`, from protocol 10, is the update number of the last whole state update the client
+   * applied, which a room compares with each entity's last change of owner; it needs `seq`.
+   */
+  | { type: "write"; writes: Write[]; seq?: number; update?: number }
   /**
    * A call to the room's `calls` handler `name`; the room answers with a reply or error of the
    * same ID. `view` is encoded with FLAG_VIEW, as on a message.
@@ -122,10 +150,24 @@ export type ServerMessage =
       tick: number;
       /** The client protocol the connection speaks. */
       version: number;
+      /**
+       * The server's wall clock when it sent the welcome, standing in for the room's as in a
+       * sleeping room's pong. Only to a client whose hello names WELCOME_TIME_PROTOCOL or later.
+       */
+      serverTime?: number;
+      /**
+       * The room's type, "" for the default, sent only to a client whose hello offered several,
+       * since an older client can't read past `version`. It follows `serverTime`, so a client of
+       * protocol 10 that offered several reads it straight after `version`.
+       */
+      roomType?: string;
     }
-  /** `from`, the sender's player ID in a native room, is encoded with FLAG_FROM, which the encoder sets. */
-  | { type: "message"; flags: number; from?: string; payload: Uint8Array }
-  | { type: "unreliable"; flags: number; from?: string; payload: Uint8Array }
+  /**
+   * `from`, the sender's player ID in a native room, is encoded with FLAG_FROM, and `entity`, the
+   * entity an entity message is to, with FLAG_ENTITY; the encoder sets both flags.
+   */
+  | { type: "message"; flags: number; from?: string; entity?: number; payload: Uint8Array }
+  | { type: "unreliable"; flags: number; from?: string; entity?: number; payload: Uint8Array }
   | { type: "state"; part: Uint8Array }
   /** `serverTime` is the room's wall clock, `room.now()`, when it answered. */
   | { type: "pong"; clientTime: number; tick: number; serverTime: number }
@@ -133,7 +175,7 @@ export type ServerMessage =
   | { type: "voice"; url: string; token: string }
   | { type: "ack"; tick: number; seq: number }
   /**
-   * The last write message of this connection's the room applied, from protocol 9, sent before the
+   * The last write message of this connection's the room applied, sent before the
    * state update whose corrections saw it.
    */
   | { type: "wrote"; seq: number }
@@ -157,7 +199,7 @@ export type ServerMessage =
   | { type: "sleeping" }
   /**
    * The room runs in another region, whose routers answer at `connect`, such as
-   * `https://usw.rooms.irt.io`. The client reconnects there to the same path. From protocol 8.
+   * `https://usw.rooms.irt.io`. The client reconnects there to the same path.
    */
   | { type: "moved"; connect: string };
 
@@ -176,19 +218,25 @@ export function encodeClient(m: ClientMessage, input?: Kind): Uint8Array {
   switch (m.type) {
     case "hello":
       w.varint(m.version).string(m.project).string(m.room).string(m.token);
-      if (m.version >= WIDE_HASH_PROTOCOL) w.u64(m.schemaHash);
-      else w.u32(Number(BigInt.asUintN(32, m.schemaHash)));
-      // The type follows the generation, so a hello with a type always has one.
-      if (m.roomType) w.varint(m.resume ?? 0).string(m.roomType);
+      w.u64(m.schemaHash);
+      // The type follows the generation, so a hello with a type always has one, and the types
+      // it also takes follow the type.
+      if (m.also?.length) {
+        w.varint(m.resume ?? 0).string(m.roomType ?? "").varint(m.also.length);
+        for (const a of m.also) w.string(a.roomType).u64(a.schemaHash);
+      } else if (m.roomType) w.varint(m.resume ?? 0).string(m.roomType);
       else if (m.resume) w.varint(m.resume);
       break;
     case "message":
     case "unreliable": {
-      let flags = m.flags & ~(FLAG_TO | FLAG_VIEW);
+      if (m.to && m.entity !== undefined) throw new Error("a message goes to players or to an entity's owner, not both");
+      let flags = m.flags & ~(FLAG_TO | FLAG_VIEW | FLAG_ENTITY);
       if (m.to) flags |= FLAG_TO;
       if (m.view !== undefined) flags |= FLAG_VIEW;
+      if (m.entity !== undefined) flags |= FLAG_ENTITY;
       w.u8(flags);
       if (m.view !== undefined) writeTicks(w, m.view);
+      if (m.entity !== undefined) w.varint(m.entity);
       if (m.to) {
         w.varint(m.to.length);
         for (const p of m.to) w.string(p);
@@ -206,7 +254,9 @@ export function encodeClient(m: ClientMessage, input?: Kind): Uint8Array {
     case "write":
       w.varint(m.writes.length);
       for (const x of m.writes) w.varint(x.id).bytes(x.changes);
+      if (m.update !== undefined && m.seq === undefined) throw new Error("a write's update number follows its sequence number");
       if (m.seq !== undefined) w.varint(m.seq);
+      if (m.update !== undefined) w.varint(m.update);
       break;
     case "call":
       w.varint(m.id).string(m.name);
@@ -302,12 +352,19 @@ export function decodeClient(buf: Uint8Array, input?: Kind): ClientMessage {
       {
         const version = r.varint();
         const [project, room, token] = [r.string(), r.string(), r.string()];
-        m = { type: "hello", version, project, room, token, schemaHash: version >= WIDE_HASH_PROTOCOL ? r.u64() : BigInt(r.u32()) };
+        m = { type: "hello", version, project, room, token, schemaHash: r.u64() };
       }
       if (r.remaining > 0) m.resume = r.varint();
       if (r.remaining > 0) {
         const roomType = r.string();
         if (roomType) m.roomType = roomType;
+      }
+      if (r.remaining > 0) {
+        const n = r.varint();
+        if (n > MAX_ALSO) throw new ProtocolError(`a hello offers ${n} room types; the most is ${MAX_ALSO}`);
+        const also: { roomType: string; schemaHash: bigint }[] = [];
+        for (let i = 0; i < n; i++) also.push({ roomType: r.string(), schemaHash: r.u64() });
+        if (also.length > 0) m.also = also;
       }
       break;
     case 2:
@@ -315,6 +372,8 @@ export function decodeClient(buf: Uint8Array, input?: Kind): ClientMessage {
       const flags = r.u8();
       const kind = type === 2 ? "message" : "unreliable";
       const view = flags & FLAG_VIEW ? readTicks(r) : undefined;
+      if (flags & FLAG_ENTITY && flags & FLAG_TO) throw new ProtocolError("a message with FLAG_ENTITY can't have FLAG_TO");
+      const entity = flags & FLAG_ENTITY ? r.varint() : undefined;
       let to: string[] | undefined;
       if (flags & FLAG_TO) {
         const n = r.varint();
@@ -322,7 +381,14 @@ export function decodeClient(buf: Uint8Array, input?: Kind): ClientMessage {
         if (n === 0) throw new ProtocolError("a message with FLAG_TO lists no players");
         to = Array.from({ length: n }, () => r.string());
       }
-      return { type: kind, flags: flags & ~(FLAG_TO | FLAG_VIEW), ...(view !== undefined && { view }), ...(to && { to }), payload: r.rest() };
+      return {
+        type: kind,
+        flags: flags & ~(FLAG_TO | FLAG_VIEW | FLAG_ENTITY),
+        ...(view !== undefined && { view }),
+        ...(to && { to }),
+        ...(entity !== undefined && { entity }),
+        payload: r.rest(),
+      };
     }
     case 4: {
       const n = r.varint();
@@ -342,6 +408,7 @@ export function decodeClient(buf: Uint8Array, input?: Kind): ClientMessage {
       for (let i = 0; i < n; i++) writes.push({ id: r.varint(), changes: r.bytes().slice() });
       m = { type: "write", writes };
       if (r.remaining > 0) m.seq = r.varint();
+      if (r.remaining > 0) m.update = r.varint();
       break;
     }
     case 7: {
@@ -384,11 +451,15 @@ export function encodeServer(m: ServerMessage): Uint8Array {
     case "welcome":
       w.varint(m.connection).string(m.player).string(m.guestToken).varint(m.generation).u16(m.tickRate).varint(m.tick);
       w.varint(m.version);
+      if (m.serverTime !== undefined) w.f64(m.serverTime);
+      if (m.roomType !== undefined) w.string(m.roomType);
       break;
     case "message":
     case "unreliable":
-      if (m.from === undefined) w.u8(m.flags & ~FLAG_FROM);
-      else w.u8(m.flags | FLAG_FROM).string(m.from);
+      if (m.entity !== undefined && m.from === undefined) throw new Error("an entity message names its sender");
+      if (m.from === undefined) w.u8(m.flags & ~(FLAG_FROM | FLAG_ENTITY));
+      else if (m.entity === undefined) w.u8((m.flags | FLAG_FROM) & ~FLAG_ENTITY).string(m.from);
+      else w.u8(m.flags | FLAG_FROM | FLAG_ENTITY).string(m.from).varint(m.entity);
       w.raw(m.payload);
       break;
     case "state":
@@ -455,6 +526,8 @@ export function decodeServer(buf: Uint8Array): ServerMessage {
         tick: r.varint(),
         version: r.varint(),
       };
+      if (r.remaining > 0) m.serverTime = r.f64();
+      if (r.remaining > 0) m.roomType = r.string();
       break;
     case 2:
     case 3: {
@@ -462,7 +535,9 @@ export function decodeServer(buf: Uint8Array): ServerMessage {
       const kind = type === 2 ? "message" : "unreliable";
       if (!(flags & FLAG_FROM)) return { type: kind, flags, payload: r.rest() };
       const from = r.string();
-      return { type: kind, flags: flags & ~FLAG_FROM, from, payload: r.rest() };
+      if (!(flags & FLAG_ENTITY)) return { type: kind, flags: flags & ~FLAG_FROM, from, payload: r.rest() };
+      const entity = r.varint();
+      return { type: kind, flags: flags & ~(FLAG_FROM | FLAG_ENTITY), from, entity, payload: r.rest() };
     }
     case 4:
       return { type: "state", part: r.rest() };
@@ -555,8 +630,10 @@ export const CloseCode = {
   Banned: 4013,
   /** The room banned the player, with `room.ban`; the reason is the room's. */
   RoomBanned: 4014,
-  /** The room's type isn't the one the client expects, or the live build has no such type; reloading doesn't help. */
+  /** The room's type isn't the one the client expects, or the live build has no such type, or the project has no live build; reloading doesn't help. */
   RoomTypeMismatch: 4015,
+  /** The project's account runs on free usage and is at one of its limits, which the reason names; the client doesn't reconnect by itself. */
+  FreeUsage: 4016,
 } as const;
 
 /** Whether the client SDK should reconnect after this close code, and how soon. */
@@ -572,6 +649,7 @@ export function reconnectAfter(code: number): "now" | "backoff" | "never" {
     case CloseCode.Banned:
     case CloseCode.RoomBanned:
     case CloseCode.RoomTypeMismatch:
+    case CloseCode.FreeUsage:
       return "never";
     default:
       return code >= 4000 && code <= 4099 ? "never" : "backoff";

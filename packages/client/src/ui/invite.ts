@@ -1,5 +1,5 @@
 import { encodeQr } from "../qr.js";
-import { resolveRoom } from "../url.js";
+import { projectUrl, roomUrl } from "../url.js";
 import { type BaseLabels, frame, IrtElement } from "./base.js";
 import { failure, findByCode, type RoomJoinDetail, target } from "./find.js";
 
@@ -36,7 +36,7 @@ const style = `
 
 const html = frame(`
 <section part="room" hidden>
-  <p><span data-label="code"></span> <strong part="code"></strong></p>
+  <p part="code-row"><span data-label="code"></span> <strong part="code"></strong></p>
   <label><span data-label="link"></span><input part="share-link" readonly></label>
   <button part="copy" type="button"></button>
   <svg part="qr" role="img" xmlns="http://www.w3.org/2000/svg" hidden><rect fill="var(--_qr-bg)"/><path fill="var(--_qr-fg)"/></svg>
@@ -126,7 +126,7 @@ export class Invite extends IrtElement<InviteLabels> {
 
   #joinRoom(room: string): void {
     try {
-      this.#joined({ room, url: resolveRoom(room, target(this).project).url, joinCode: null });
+      this.#joined({ room, url: roomUrl(projectUrl(target(this)).href, room), joinCode: null });
     } catch (e) {
       this.#error = (e as Error).message;
       this.update();
@@ -168,7 +168,9 @@ export class Invite extends IrtElement<InviteLabels> {
     const error = this.find("error");
     if (error.textContent !== this.#error) error.textContent = this.#error;
     if (!this.#room) return;
-    this.find("code").textContent = this.#code ?? this.#room;
+    // A room ID isn't a code anyone can type into joinByCode, so a room without one shows only its link.
+    this.find("code-row").hidden = !this.#code;
+    this.find("code").textContent = this.#code ?? "";
     const link = this.link;
     this.find<HTMLInputElement>("share-link").value = link;
     const qr = this.find<SVGSVGElement>("qr");

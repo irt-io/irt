@@ -1,13 +1,40 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { SchemaChange } from "./build.js";
-import { migrationStep } from "./migrate.js";
+import { migrationStep, roomStateBase, roomStateChanges } from "./migrate.js";
 
 // The control server's schema check of one change of each sort, which its own test,
 // structured_changes_match_the_cli_fixture in crates/control/src/schema.rs, checks it still returns.
 const fixture = JSON.parse(readFileSync(new URL("../../../tests/vectors/schema-check.json", import.meta.url), "utf8")) as {
+  live: string;
+  new: string;
   check: { fromVersion: number; changes: SchemaChange[] };
+  cases: { live: string; new: string; changes: SchemaChange[] }[];
 };
+
+/**
+ * The fixture's kinds, as the control server's test parses them: `name{field:type,...};...`,
+ * a type being followed by `(8)` for a string's bound, `!` for a writable field and `=` with a
+ * json field's initial value.
+ */
+function kindsOf(text: string) {
+  return text.split(";").map((k) => {
+    const [, name, body] = /^([^{]+)\{(.*)\}$/.exec(k)!;
+    const fields = body!
+      .split(",")
+      .filter(Boolean)
+      .map((f) => {
+        const [, field, type, max, marks, initial] = /^([^:]+):([a-z0-9]+)(?:\((\d+)\))?([!^]*)(?:=(.*))?$/.exec(f)!;
+        return { name: field!, type: type!, writable: marks!.includes("!"), ownerOnly: marks!.includes("^"), ...(max ? { max: Number(max) } : {}), ...(initial ? { initial } : {}) };
+      });
+    return { name: name!, fields };
+  });
+}
+
+/** Kinds as room state stores them: each field's name and type. */
+function storedOf(text: string) {
+  return kindsOf(text).map((k) => ({ name: k.name, fields: k.fields.map((f) => ({ name: f.name, type: f.type as never })) }));
+}
 
 /** Runs a printed step on `data`, as defineRoom's `migrations` would. */
 function runStep(step: string, data: unknown): unknown {
@@ -71,5 +98,17 @@ describe("irt migrate create", () => {
     expect(migrationStep("values", 2, [writable])).toBe(
       ["// values: room state from version 2 to 3.", "// The schema's room state is the same as the live build's, so this step only changes values.", "3: (data) => {", "  return data;", "},"].join("\n"),
     );
+  });
+
+  it("finds in room state's kinds the changes the control server finds, apart from a string's bound", () => {
+    expect(roomStateChanges(storedOf(fixture.live), kindsOf(fixture.new))).toEqual(fixture.check.changes.filter((c) => !(c.kind === "state" && c.field === "title")));
+    for (const c of fixture.cases) expect(roomStateChanges(storedOf(c.live), kindsOf(c.new)), c.new).toEqual(c.changes);
+  });
+
+  it("takes an irt dev saved state's base, or a base on its own", () => {
+    const saved = new Uint8Array([3, 0, 0, 0, 9, 1, 2, 2, 0, 0, 0, 7, 7]);
+    expect([...roomStateBase(saved)]).toEqual([9, 1, 2]);
+    const base = new Uint8Array([9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    expect(roomStateBase(base)).toBe(base);
   });
 });

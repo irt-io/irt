@@ -70,7 +70,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Paddle = entity("paddle", { y: "f32" }, { writable: ["y"] });
 const schema = defineSchema({ entities: [Paddle] });
 
-const room = await connect("pong-7", { schema });
+const room = await connect("https://rooms.irt.io/my-game/pong-7", { schema });
 
 room.entities.onCorrect(Paddle, (paddle, corrected) => {
   if (corrected.includes("y")) console.log(`snap paddle ${paddle.id} to ${paddle.y}`);

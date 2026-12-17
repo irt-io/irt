@@ -41,12 +41,15 @@ A `Promise` that resolves with `{ rank, entries }`, or `undefined`. `rank` is th
 
 ### Exceptions
 
+`TypeError`
+: Thrown if `options` is a string. Room code's [`Leaderboard.around()`](/docs/room/leaderboard/around) takes the player first; here it's `{ player }`.
+
 [`DataError`](/docs/room/data-error)
 : Rejects with this if the read fails, such as with `E_FORBIDDEN` when the board doesn't have `clientRead: true`, `E_INVALID` for a `count` out of range or `E_UNKNOWN` when the board isn't declared. An aborted call rejects with `E_UNAVAILABLE`, named `AbortError`, or `TimeoutError` for an `AbortSignal.timeout()`, with the signal's reason as its `cause`.
 
 ## Description
 
-Without a `player`, `around()` needs the client's player ID, so a client without a token gets a guest first. With a `player`, it goes without a token until the client has one, as `top()` does, and with the project's `players.readLeaderboardsWithoutToken` on it needs no guest.
+Without a `player`, `around()` needs the client's player ID, so a client without a token gets a guest first. With a `player`, it goes without a token until the client has one and needs no guest, as [`top()`](/docs/client/client-leaderboard/top#description) does.
 
 `around()` is never cached.
 
@@ -60,7 +63,7 @@ A profile screen shows where a friend stands this month, and says so when they h
 // friend-rank.ts
 import { dataClient } from "@irtio/client";
 
-const board = dataClient().leaderboard("points");
+const board = dataClient("https://rooms.irt.io/my-game/").leaderboard("points");
 
 export async function friendRank(friend: string) {
   const near = await board.around({ player: friend, period: "month", count: 1 });

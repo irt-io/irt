@@ -11,13 +11,20 @@ scene. It imports `shared.ts` from that page; read its
 [Connecting](/docs/client/guides/engines#connecting) and
 [Teardown](/docs/client/guides/engines#teardown) sections first.
 
+The code is for Phaser 3. npm's latest `phaser` is Phaser 4, so install
+version 3 by its major:
+
+```sh
+npm install phaser@3
+```
+
 The scene owns one `RoomClient`: it connects in `create()`, draws in
 `update()` and leaves on the scene's `shutdown` event, which Phaser emits
 when the scene stops or restarts.
 
 ```ts
 // arena-scene.ts
-import { IrtError, reloadForNewBuild, RoomClient } from "@irtio/client";
+import { IrtError, type Prediction, reloadForNewBuild, RoomClient } from "@irtio/client";
 import { joinVoice, type Voice } from "@irtio/client/voice";
 import Phaser from "phaser";
 import { type Input, Runner, schema, stepper, Wallet } from "./shared.js";
@@ -31,7 +38,7 @@ interface Sprite {
 }
 
 export class ArenaScene extends Phaser.Scene {
-  private roomId = "";
+  private roomUrl = "";
   private draw = () => {};
 
   constructor() {
@@ -39,11 +46,11 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   init(data: { room: string }) {
-    this.roomId = data.room;
+    this.roomUrl = data.room;
   }
 
   create() {
-    const room = new RoomClient(this.roomId, { schema });
+    const room = new RoomClient(this.roomUrl, { schema });
     const sprites = new Map<number, Sprite>();
     const status = this.add.text(8, 8, "connecting");
     const wallet = this.add.text(8, 32, "");
@@ -81,16 +88,12 @@ export class ArenaScene extends Phaser.Scene {
     ];
 
     const keys = this.input.keyboard!.createCursorKeys();
-    const me = room.predict(stepper, {
-      find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
-      sample: (): Input => ({
-        dx: (keys.right.isDown ? 1 : 0) - (keys.left.isDown ? 1 : 0),
-        dy: (keys.down.isDown ? 1 : 0) - (keys.up.isDown ? 1 : 0),
-      }),
-    });
     const others = room.interpolate(Runner, ["x", "y"]);
+    // predict() throws until the client is ready, so the prediction is made in ready.then()
+    let me: Prediction<Input, typeof Runner> | undefined;
 
     const aim = (pointer: Phaser.Input.Pointer) => {
+      if (!me) return;
       const at = me.render(["x", "y"]);
       for (const r of room.entities.mine(Runner)) {
         r.angle = Math.atan2(pointer.worldY - at.y * PX, pointer.worldX - at.x * PX);
@@ -100,6 +103,7 @@ export class ArenaScene extends Phaser.Scene {
     this.input.on("pointermove", aim);
 
     this.draw = () => {
+      if (!me) return;
       const local = me.render(["x", "y"]);
       for (const r of room.entities.all(Runner)) {
         const at = r.owner === room.player ? local : others.get(r);
@@ -109,6 +113,13 @@ export class ArenaScene extends Phaser.Scene {
 
     room.ready.then(
       () => {
+        me = room.predict(stepper, {
+          find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
+          sample: (): Input => ({
+            dx: (keys.right.isDown ? 1 : 0) - (keys.left.isDown ? 1 : 0),
+            dy: (keys.down.isDown ? 1 : 0) - (keys.up.isDown ? 1 : 0),
+          }),
+        });
         status.setText("");
         wallet.setText(`${room.private!.coins} coins`);
         voice = joinVoice(room, {
@@ -139,7 +150,7 @@ export class ArenaScene extends Phaser.Scene {
       listening.abort();
       for (const off of offs) off();
       this.input.off("pointermove", aim);
-      me.stop();
+      me?.stop();
       void voice?.disconnect();
       room.close();
       sprites.clear();
@@ -153,7 +164,7 @@ export class ArenaScene extends Phaser.Scene {
 }
 ```
 
-Start it with the room ID your lobby picked:
+Start it with the URL of the room your lobby picked:
 
 ```ts
 // main.ts
@@ -161,16 +172,20 @@ import Phaser from "phaser";
 import { ArenaScene } from "./arena-scene.js";
 
 const game = new Phaser.Game({ type: Phaser.AUTO, width: 960, height: 640 });
-// Added here rather than in the config, so that it starts with its room ID
-game.scene.add("arena", ArenaScene, true, { room: new URLSearchParams(location.search).get("room") ?? "arena" });
+// The room ID from the page's query, as a room URL under the project URL
+const room = new URL(new URLSearchParams(location.search).get("room") ?? "arena", "https://rooms.irt.io/my-game/").href;
+// Added here rather than in the config, so that it starts with its room URL
+game.scene.add("arena", ArenaScene, true, { room });
 ```
 
 How it fits together:
 
 - **`create()` is synchronous.** Phaser doesn't wait for a promise from
   `create()`, so the scene builds its listeners at once and continues in
-  `room.ready.then(...)`. The buttons that call the room appear only
-  then, because calls throw until the client is ready.
+  `room.ready.then(...)`. The prediction and the buttons that call the
+  room are made only then, because `predict()` and calls throw until the
+  client is ready. Until there's a prediction, the draw function and the
+  aim handler do nothing.
 - **`update()` draws.** It runs every frame, between Phaser's own updates
   and its render. Every runner but the player's is interpolated; the
   player's is predicted.

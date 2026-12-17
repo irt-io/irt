@@ -61,7 +61,7 @@ A `Promise` that resolves with `{ entries, next }`. `next` is `null` on the last
 
 ## Description
 
-`top()` goes without a token until the client has one. With the project's `players.readLeaderboardsWithoutToken` on, it needs no guest, so a start screen can show a board without making one; otherwise the router's 401 gets the client a guest first.
+`top()` goes without a token until the client has one, and needs no guest when the project has `players.guests` or `players.readLeaderboardsWithoutToken` on, so a start screen can show a board without making one. An address gets 60 reads a minute without a token for each project; past that, the client gets a guest and reads with its token, or with guests off the read rejects with `E_LIMIT`. With both settings off, the router's 401 gets the client a guest first.
 
 `top()` is never cached, so call it on an event or every few seconds rather than every frame.
 
@@ -75,7 +75,7 @@ A "more" button loads the next 20 entries of the all-time board, starting again 
 // all-time.ts
 import { dataClient } from "@irtio/client";
 
-const board = dataClient().leaderboard("highscores");
+const board = dataClient("https://rooms.irt.io/my-game/").leaderboard("highscores");
 let after: string | null = null;
 
 export async function nextPage() {

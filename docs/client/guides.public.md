@@ -1,6 +1,6 @@
 ---
 title: Client API guides
-description: Guides to the Client API, from client prediction to running the client in Node and using it with an engine or framework.
+description: Guides to the Client API, from client prediction and input to running the client in Node and using it with an engine or framework.
 section: Client API
 order: 2
 ---
@@ -11,6 +11,9 @@ Each guide explains one part of the [Client API](/docs/client) with working code
 
 [Client prediction](/docs/client/guides/prediction)
 : Make movement feel instant with a stepper shared by the room and the client.
+
+[Input](/docs/client/guides/input)
+: Read keyboard, mouse, gamepad and touch as named actions and axes, and let players rebind them.
 
 [Node clients and bots](/docs/client/guides/node)
 : Run `@irtio/client` from Node scripts, bots and load tests.

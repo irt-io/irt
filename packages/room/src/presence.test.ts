@@ -191,6 +191,32 @@ describe("presence", () => {
     expect(room.stored().entities).toEqual([]);
   });
 
+  it("tells onPlayerLeave whether the player left, timed out or the room is hibernating", async () => {
+    const reasons: string[] = [];
+    const room = testRoom(
+      defineRoom({ tickRate: 20,
+        bots: { idle: {} },
+        onPlayerLeave: (player, { reason }) => void reasons.push(`${player} ${reason}`),
+      }),
+    );
+    const alice = await room.connect({ player: "alice" });
+    const bob = await room.connect({ player: "bob" });
+    await room.connect({ player: "carol" });
+    const dave = await room.connect({ player: "dave" });
+    const erin = await room.connect({ player: "erin" });
+    room.live.bots.remove(room.live.bots.add("idle", { name: "Rival" }));
+    await alice.close();
+    bob.drop({ reconnect: false });
+    await room.host.advance(PRESENCE_GRACE);
+    await room.host.tick();
+    expect(reasons).toEqual(["bot:1 left", "alice left", "bob timeout"]);
+    dave.drop({ reconnect: false });
+    await room.host.tick();
+    await erin.close();
+    await room.hibernate();
+    expect(reasons.slice(3).sort()).toEqual(["carol hibernate", "dave hibernate", "erin left"]);
+  });
+
   it("still holds a leaving player's entry, not connected, while onPlayerLeave runs", async () => {
     const seen: string[] = [];
     const room = testRoom(
@@ -364,6 +390,8 @@ describe("presence with interest", () => {
     c.client.presence.addEventListener("join", ({ entry: p }) => events.push(`join ${p.player}`));
     c.client.presence.addEventListener("leave", ({ entry: p }) => events.push(`leave ${p.player}`));
     c.client.presence.addEventListener("change", ({ entry: p, changed }) => events.push(`change ${p.player} ${changed.join(",")}`));
+    // onEnter ran at once for the entries already in view; record only what happens from here.
+    events.length = 0;
     return events;
   };
 

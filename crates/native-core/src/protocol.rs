@@ -11,13 +11,9 @@ use serde_json::value::RawValue;
 use crate::schema::{Kind, Value};
 
 /// The client protocol native rooms speak.
-pub const CLIENT_PROTOCOL: u64 = 9;
-/// The oldest client protocol native rooms take: protocol 6 differs only in `hello`, which the
-/// router reads.
-pub const MIN_CLIENT_PROTOCOL: u64 = 6;
-/// The client protocol whose write messages carry a sequence number, which the room answers
-/// with `wrote`.
-pub const WRITE_SEQ_PROTOCOL: u64 = 9;
+pub const CLIENT_PROTOCOL: u64 = 10;
+/// The oldest client protocol native rooms take.
+pub const MIN_CLIENT_PROTOCOL: u64 = 10;
 
 pub const FLAG_JSON: u8 = 1;
 /// On a client's `message`: a list of recipients follows the flags.
@@ -27,6 +23,9 @@ pub const FLAG_FROM: u8 = 2;
 /// On a client's `message`, `unreliable` and `call`: the view tick follows the flags, which a
 /// native room has no use for.
 pub const FLAG_VIEW: u8 = 4;
+/// On a client's `message`: the ID of the entity whose owner it goes to follows the view tick.
+/// On a room's: the entity follows the sender's player ID.
+pub const FLAG_ENTITY: u8 = 8;
 
 /// The most players a `FLAG_TO` message lists.
 pub const MAX_RECIPIENTS: u64 = 16;
@@ -113,15 +112,19 @@ pub enum ClientMessage {
         json: bool,
         /// The listed recipients with `FLAG_TO`, else None for every other connection.
         to: Option<Vec<String>>,
+        /// With `FLAG_ENTITY`, the entity whose owner it goes to; never with `to`.
+        entity: Option<u64>,
         payload: Bytes,
     },
     Ping {
         client_time: f64,
     },
-    /// `seq` numbers the connection's write messages, from protocol 9.
+    /// `seq` numbers the connection's write messages, from protocol 9, and `update` is the last
+    /// state update the client applied, from protocol 10.
     Write {
         writes: Vec<EntityWrite>,
         seq: Option<u64>,
+        update: Option<u64>,
     },
     Call {
         id: u64,
@@ -152,6 +155,16 @@ pub fn decode_client(payload: Bytes) -> Result<ClientMessage, Malformed> {
             // Flags the room doesn't know are dropped, as TypeScript rooms drop them.
             let flags = r.u8()?;
             skip_view(&mut r, flags)?;
+            if flags & FLAG_ENTITY != 0 && flags & FLAG_TO != 0 {
+                return Err(Malformed(
+                    "a message goes to players or to an entity's owner, not both",
+                ));
+            }
+            let entity = if flags & FLAG_ENTITY != 0 {
+                Some(r.varint()?)
+            } else {
+                None
+            };
             let to = if flags & FLAG_TO != 0 {
                 let n = r.varint()?;
                 if n == 0 || n > MAX_RECIPIENTS {
@@ -169,6 +182,7 @@ pub fn decode_client(payload: Bytes) -> Result<ClientMessage, Malformed> {
                 unreliable: t == 3,
                 json: flags & FLAG_JSON != 0,
                 to,
+                entity,
                 payload: r.rest(),
             }
         }
@@ -196,7 +210,16 @@ pub fn decode_client(payload: Bytes) -> Result<ClientMessage, Malformed> {
             } else {
                 None
             };
-            ClientMessage::Write { writes, seq }
+            let update = if r.remaining() > 0 {
+                Some(r.varint()?)
+            } else {
+                None
+            };
+            ClientMessage::Write {
+                writes,
+                seq,
+                update,
+            }
         }
         7 => {
             let id = r.varint()?;
@@ -294,6 +317,24 @@ pub fn message(unreliable: bool, json: bool, from: &str, payload: &[u8]) -> Byte
                 FLAG_FROM
             })
             .string(from)
+            .raw(payload);
+    })
+}
+
+/// An entity message as the room sends it on to the entity's owner: the sender and the entity.
+pub fn entity_message(
+    unreliable: bool,
+    json: bool,
+    from: &str,
+    entity: u64,
+    payload: &[u8],
+) -> Bytes {
+    let flags = FLAG_FROM | FLAG_ENTITY | if json { FLAG_JSON } else { 0 };
+    encode_with(|w| {
+        w.u8(if unreliable { 3 } else { 2 })
+            .u8(flags)
+            .string(from)
+            .varint(entity)
             .raw(payload);
     })
 }
@@ -581,6 +622,7 @@ mod tests {
                 unreliable: false,
                 json: true,
                 to: Some(vec!["a".into(), "b".into()]),
+                entity: None,
                 payload: Bytes::from_static(b"{}"),
             }
         );
@@ -596,6 +638,7 @@ mod tests {
                 unreliable: false,
                 json: true,
                 to: Some(vec!["a".into()]),
+                entity: None,
                 payload: Bytes::from_static(b"{}"),
             }
         );
@@ -610,6 +653,41 @@ mod tests {
                 payload: Bytes::from_static(b"[]"),
             }
         );
+    }
+
+    #[test]
+    fn an_entity_message_names_its_entity_after_the_view_tick_and_never_lists_players() {
+        let payload = Bytes::from_static(b"\x02\x0d\x96\x01\x80\x2a{}");
+        assert_eq!(
+            decode_client(payload),
+            Ok(ClientMessage::Message {
+                unreliable: false,
+                json: true,
+                to: None,
+                entity: Some(42),
+                payload: Bytes::from_static(b"{}"),
+            })
+        );
+        assert!(decode_client(Bytes::from_static(b"\x02\x0a\x2a\x01\x01a")).is_err());
+        let sent = entity_message(true, false, "bob", 300, b"\x01");
+        assert_eq!(&sent[..], b"\x03\x0a\x03bob\xac\x02\x01");
+    }
+
+    #[test]
+    fn a_write_ends_with_its_sequence_and_update_numbers() {
+        let w = |tail: &'static [u8]| {
+            let mut b = vec![6u8, 1, 2, 1, 0];
+            b.extend_from_slice(tail);
+            decode_client(Bytes::from(b)).expect("valid write")
+        };
+        let ClientMessage::Write { seq, update, .. } = w(b"\x07\x2a") else {
+            panic!("a write")
+        };
+        assert_eq!((seq, update), (Some(7), Some(42)));
+        let ClientMessage::Write { seq, update, .. } = w(b"\x07") else {
+            panic!("a write")
+        };
+        assert_eq!((seq, update), (Some(7), None));
     }
 
     #[test]

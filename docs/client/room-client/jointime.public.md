@@ -35,7 +35,7 @@ The game sends each join's time to its own analytics, split by whether the room 
 // join-metrics.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 const { ms, started } = room.joinTime ?? { ms: 0, started: false };
 console.log(`joined in ${Math.round(ms)} ms${started ? ", room started" : ""}`);
 room.addEventListener("open", () => {

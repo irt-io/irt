@@ -24,11 +24,7 @@ export interface VoiceOptions {
    * speaker plays at full volume, unpanned, as on a call.
    */
   position?(player: string): Position | undefined;
-  /**
-   * Pans speakers in 3D through Web Audio. The graph plays through an `<audio>` element, since
-   * Chrome's echo cancellation ignores audio played straight from Web Audio. Default false: one
-   * `<audio>` element per speaker, attenuated by distance.
-   */
+  /** Pans speakers in 3D. Default false: speakers are only attenuated by distance. */
   spatial?: boolean;
   /** The distance at which a speaker falls silent. Default 20. */
   range?: number;
@@ -84,9 +80,16 @@ export function subscriptionChanges(
 
 interface Playing {
   element: HTMLMediaElement;
+  source: MediaStreamAudioSourceNode;
+  gain: GainNode;
   panner?: PannerNode;
-  gain?: GainNode;
-  source?: MediaStreamAudioSourceNode;
+}
+
+interface Graph {
+  ctx: AudioContext;
+  dest: MediaStreamAudioDestinationNode;
+  element: HTMLAudioElement;
+  started: boolean;
 }
 
 /** The local settings kept per project: volumes other than 1 and blocked players, by player ID. */
@@ -133,7 +136,12 @@ export interface VoiceEventMap {
   mutedPlayers: CustomEvent<ReadonlySet<string>>;
   /** The microphone failed to start and was turned off; the error is in `detail`. */
   micError: CustomEvent<Error>;
+  /** `canPlayAudio` changed; the new value is in `detail`. */
+  canPlayAudio: CustomEvent<boolean>;
 }
+
+// The events by which browsers count a user gesture, after which they let a page play audio.
+const GESTURES = ["pointerdown", "keydown", "touchend"] as const;
 
 function same(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return a.size === b.size && [...a].every((x) => b.has(x));
@@ -164,7 +172,10 @@ export class Voice extends TypedEventTarget<VoiceEventMap> {
   private meter:
     | { ctx: AudioContext; analyser: AnalyserNode; samples: Float32Array<ArrayBuffer>; track?: MediaStreamTrack; source?: MediaStreamAudioSourceNode; resuming?: Promise<void> }
     | undefined;
-  private audio: { ctx: AudioContext; dest: MediaStreamAudioDestinationNode; element: HTMLAudioElement } | undefined;
+  private audio: Graph | undefined;
+  private playRefused = false;
+  private canPlay = true;
+  private gestures: AbortController | undefined;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly listening = new AbortController();
   private rejoin: ReturnType<typeof setTimeout> | undefined;
@@ -198,6 +209,15 @@ export class Voice extends TypedEventTarget<VoiceEventMap> {
   /** The room connection's project URL, by which the player's voice settings are kept. */
   get project(): string {
     return this.room.project;
+  }
+
+  /**
+   * Whether the browser lets voice play. A browser may block audio in a page until the player
+   * clicks, taps or presses a key on it; this is false while it does, from the first speaker,
+   * so the page can ask for a tap. Voice plays from that gesture on.
+   */
+  get canPlayAudio(): boolean {
+    return this.canPlay;
   }
 
   /** Whether this player's microphone is muted by setMuted. */
@@ -354,6 +374,7 @@ export class Voice extends TypedEventTarget<VoiceEventMap> {
     clearTimeout(this.rejoin);
     clearInterval(this.timer);
     this.listening.abort();
+    this.gestures?.abort();
     await this.leave();
     this.audio?.element.remove();
     await this.audio?.ctx.close();
@@ -571,42 +592,99 @@ export class Voice extends TypedEventTarget<VoiceEventMap> {
     if (track.kind !== Track.Kind.Audio) return;
     this.stop(p.identity);
     tapSpeaker(p.identity, track.mediaStreamTrack);
-    // A detached element doesn't autoplay, so the speaker would be received but never heard.
-    const element = track.attach();
+    // Chrome only feeds a remote stream to Web Audio while a media element plays it, and a
+    // detached element doesn't play. It's muted before LiveKit plays it, so that only the gain
+    // below sets the speaker's volume: iOS ignores an element's volume.
+    const muted = document.createElement("audio");
+    muted.muted = true;
+    const element = track.attach(muted);
+    element.muted = true;
     element.hidden = true;
     document.body.append(element);
-    void element.play().catch(() => {});
+    void this.startPlaying(element);
+    const { ctx, dest } = this.graph();
+    const source = ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+    const gain = ctx.createGain();
     if (!this.opts.spatial || !this.opts.position) {
-      element.volume = 0;
-      this.playing.set(p.identity, { element });
+      source.connect(gain).connect(dest);
+      this.playing.set(p.identity, { element, source, gain });
       this.updateVolumes();
       return;
     }
-    // Chrome only feeds a remote stream to Web Audio while a media element plays it.
-    element.muted = true;
-    if (!this.audio) {
-      const ctx = new AudioContext();
-      const dest = ctx.createMediaStreamDestination();
-      const out = new Audio();
-      out.hidden = true;
-      if (this.outputId) void out.setSinkId(this.outputId).catch(() => {});
-      document.body.append(out);
-      out.srcObject = dest.stream;
-      void out.play().catch(() => {});
-      this.audio = { ctx, dest, element: out };
-    }
-    const { ctx, dest } = this.audio;
-    const source = ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
     const panner = new PannerNode(ctx, {
       panningModel: "HRTF",
       distanceModel: "linear",
       refDistance: 1,
       maxDistance: this.opts.range ?? DEFAULT_RANGE,
     });
-    const gain = ctx.createGain();
     source.connect(panner).connect(gain).connect(dest);
-    this.playing.set(p.identity, { element, panner, gain, source });
+    this.playing.set(p.identity, { element, source, gain, panner });
     this.updateVolumes();
+  }
+
+  /**
+   * The Web Audio graph every speaker plays through. It plays through one `<audio>` element
+   * rather than the context's own output, since Chrome's echo cancellation ignores audio played
+   * straight from Web Audio.
+   */
+  private graph(): Graph {
+    if (this.audio) return this.audio;
+    const ctx = new AudioContext();
+    const dest = ctx.createMediaStreamDestination();
+    const element = new Audio();
+    element.hidden = true;
+    if (this.outputId) void element.setSinkId(this.outputId).catch(() => {});
+    document.body.append(element);
+    element.srcObject = dest.stream;
+    const audio = { ctx, dest, element, started: false };
+    this.audio = audio;
+    ctx.addEventListener("statechange", () => this.checkPlayback());
+    // A context made before any user gesture starts suspended, and resume() waits for one.
+    void ctx.resume().catch(() => {});
+    // The context's state counts only once the element has tried to play, as a context the
+    // browser allows may still be starting until then.
+    void this.startPlaying(element).then(() => {
+      audio.started = true;
+      this.checkPlayback();
+    });
+    return audio;
+  }
+
+  private async startPlaying(element: HTMLMediaElement): Promise<void> {
+    try {
+      await element.play();
+    } catch (e) {
+      if ((e as { name?: unknown } | undefined)?.name === "NotAllowedError") this.playRefused = true;
+    }
+    this.checkPlayback();
+  }
+
+  private checkPlayback(): void {
+    if (this.closed) return;
+    const audio = this.audio;
+    const can = !this.playRefused && (!audio?.started || audio.ctx.state === "running");
+    if (!can) this.awaitGesture();
+    if (can === this.canPlay) return;
+    this.canPlay = can;
+    this.fire("canPlayAudio", can);
+  }
+
+  /** Resumes the audio contexts and plays every element again on the player's next gesture. */
+  private awaitGesture(): void {
+    if (this.gestures) return;
+    const gestures = new AbortController();
+    this.gestures = gestures;
+    const unblock = () => {
+      gestures.abort();
+      this.gestures = undefined;
+      this.playRefused = false;
+      // resume() must be called within the gesture's handler.
+      void this.audio?.ctx.resume().catch(() => {});
+      void this.meter?.ctx.resume().catch(() => {});
+      const elements = [...(this.audio ? [this.audio.element] : []), ...[...this.playing.values()].map((p) => p.element)];
+      for (const element of elements) void this.startPlaying(element);
+    };
+    for (const type of GESTURES) document.addEventListener(type, unblock, { capture: true, signal: gestures.signal });
   }
 
   private stop(identity: string): void {
@@ -614,9 +692,9 @@ export class Voice extends TypedEventTarget<VoiceEventMap> {
     if (!p) return;
     this.playing.delete(identity);
     tapSpeaker(identity, null);
-    p.source?.disconnect();
+    p.source.disconnect();
     p.panner?.disconnect();
-    p.gain?.disconnect();
+    p.gain.disconnect();
     p.element.srcObject = null;
     p.element.remove();
   }
@@ -631,12 +709,12 @@ export class Voice extends TypedEventTarget<VoiceEventMap> {
     }
     for (const [id, p] of this.playing) {
       if (!p.panner) {
-        p.element.volume = speakerVolume(this.opts, this.room.player, id) * this.volume(id);
+        p.gain.gain.value = speakerVolume(this.opts, this.room.player, id) * this.volume(id);
         continue;
       }
       const at = this.opts.position?.(id);
       // A speaker the game can't place is muted, as it is without spatial audio.
-      if (p.gain) p.gain.gain.value = this.opts.position && !at ? 0 : this.volume(id);
+      p.gain.gain.value = this.opts.position && !at ? 0 : this.volume(id);
       if (at) {
         p.panner.positionX.value = at.x;
         p.panner.positionY.value = at.y;

@@ -22,11 +22,19 @@ irt dev: http://127.0.0.1:7350 serves the site and room host; watching for chang
 irt dev: inspect rooms at http://127.0.0.1:7350/v1/dev/
 ```
 
-The page lists the running rooms and refreshes every second. For the room
-you pick it shows:
+The page lists the project's rooms, running and hibernated, and the
+projects with player data or collection entries, and refreshes every
+second. For a running room you pick it shows:
 
 - its generation, status, tick and tick rate
-- the tick profile of the last second
+- each kind's entities and their encoded size, against the room state
+  the room's size holds, such as 8 MB for a standard room
+- the tick profile of the last second, and how long `onCreate()`,
+  `onWake()` and `onHibernate()` took when each last ran
+- a Record button, which [records the profile](#recording-a-profile)
+  until you press it again, and the recording so far, or the last one
+- the room's [alarms](/docs/room/room/alarms), earliest first, each with
+  its name, its time and how far away it is
 - connections, with player ID and token meta
 - `room.state`
 - the private state of every player the room keeps it for, connected or not
@@ -36,25 +44,61 @@ you pick it shows:
 - the last 200 messages and calls from clients, newest first: kind, name,
   connection and player, tick, size in bytes, and the result or error
 
-Native rooms run on the same code as deployed ones, which keeps nothing
-for the inspector, so it lists them without opening them.
+For a hibernated room it shows its room state as last saved, read-only:
+when it was saved and at which tick, its size against the room size's
+limit, its alarms, `room.state`, private state and entities, as for a
+running room, with the lifecycle hooks' last runs and the Record button.
+Nothing changes it until the room wakes. Its Wake button wakes the room,
+as a connection or an [HTTP API](#http-api) call would, and the page
+then shows it running.
+
+Every room's page has a Delete room button, as does the error a room
+shows when its room state doesn't decode. It deletes the room and its
+room state, so the next connection to its ID creates it fresh, as after
+a schema change that old rooms don't fit and that you'd rather not
+write a migration for. A running room stops without saving, and its
+clients, those of a sleeping room too, close with 4008 and reconnect at
+once: to a new room when `players.createRooms` is on, and with 4002
+when it's off or `"createRoom"`. The new room is a plain one, as a
+connection creates: it doesn't keep the deleted room's meta, public
+setting, join code or `maxPlayers`. The room's room-scoped collection
+entries are deleted with it; player data, global and player
+collections, replays, clips and saved states are kept. To delete
+every room as `irt dev` starts, run
+[`irt dev --reset`](/docs/tools/cli#irt-dev---port-7350---no-watch---reset).
+
+Lobbies and parties run on the same code as deployed ones, which keeps
+nothing for the inspector, so it lists them without opening them.
 
 A message's name is its `type` when it's a JSON object with a string
 `type`. A call's result is the size of its reply, or the error the client
-got. `bytes` fields show as base64.
+got. A `bytes` field shows as its length, such as `"<8192 bytes>"`.
+
+For a project you pick, it shows the player data and the entries of
+every collection and leaderboard that `irt dev` keeps, most recently
+updated first, up to 500 of each, with their values.
 
 The same data is JSON, for scripts and agents:
 
 | Endpoint | Returns |
 |---|---|
-| `GET /v1/dev/rooms` | `{ rooms: [{ project, id, generation, status, tick, connections }], stats }`, `stats` being the room host's last `stats` frame |
-| `GET /v1/dev/rooms/{project}/{id}` | `{ project, id, generation, status, tick, tickRate, connections, state, private, entities, trace, profile }`, each entity being `{ id, kind, owner, hidden, values }`; 404 when the room isn't running |
+| `GET /v1/dev/rooms` | `{ rooms: [{ project, id, generation, status, tick, connections }], stats }`, the running rooms, `stats` being the room host's last `stats` frame |
+| `GET /v1/dev/stored` | `{ rooms: [{ project, id, status }] }`, the rooms kept that aren't running, `status` being `hibernated`, or `stopped` for one that stopped from an error |
+| `GET /v1/dev/rooms/{project}/{id}` | `{ project, id, generation, status, tick, tickRate, connections, state, private, entities, kinds, maxRoomState, trace, profile, hooks, recording, alarms }`, `hooks` being the [lifecycle hooks' last runs](#lifecycle-hooks), `recording` the [recording](#recording-a-profile) so far or `null`, and `alarms` `[{ name, at }]`, earliest first, with `at` in milliseconds since the epoch and `""` the unnamed alarm's name; each entity being `{ id, kind, owner, hidden, values }` and each of `kinds` `{ kind, count, bytes }`; a `bytes` field's value is `"<n bytes>"`, or base64 with `?bytes=1`; 404 when the room isn't running |
+| `GET /v1/dev/rooms/{project}/{id}/stored` | `{ project, id, type, generation, status, bytes, maxRoomState, hooks, recording, version, declared, tick, savedAt, alarms, state, private, entities }`, the room's room state as last saved, running or not, with `savedAt` in milliseconds since the epoch and `hooks`, `recording`, `alarms`, entities and `bytes` fields as above; `version` is its room state version and `declared` the kinds it was saved with, `[{ name, fields: [{ name, type }] }]`, shared and private state first. `bytes`, `version`, `declared`, `tick`, `savedAt` and `state` are `null` before its first save. 404 when the room doesn't exist |
+| `POST /v1/dev/rooms/{project}/{id}/profile/recording` | Starts [recording the room's profile](#recording-a-profile), without waking it, and answers `{ startedAt }`; 409 when it's already recording, 404 when the room doesn't exist |
+| `GET /v1/dev/rooms/{project}/{id}/profile/recording` | The recording so far, `{ startedAt, duration, profile, hooks }`; 409 when the room isn't recording |
+| `DELETE /v1/dev/rooms/{project}/{id}/profile/recording` | Stops the recording and answers it, as `GET` does |
+| `GET /v1/dev/host` | `{ dataDir, project }`: where the room host keeps its data, and the project it serves, or `null` for any. `irt rooms` checks it to know that what answers on the port is this project's `irt dev` |
+| `GET /v1/dev/data` | `{ projects }`, the projects with player data or collection entries |
+| `GET /v1/dev/data/{project}` | `{ players: [{ player, key, value, version, updated }], entries: [{ collection, part, id, value, meta, score, owner, version, updated }] }`, newest first, up to 500 of each; `part` is a leaderboard's period, or the player or room of a scoped collection |
 | `GET /v1/dev/rooms/{project}/{id}/saves` | `{ saves: [{ id, at, tick, bytes, auto }] }`, the room's [saved states](#room), oldest first, `auto` being `true` for the ones `irt dev` saved on its own |
 | `POST /v1/dev/rooms/{project}/{id}/saves` | Saves the room's state now and answers 201 with the saved state; 404 when the room doesn't exist |
 | `POST /v1/dev/rooms/{project}/{id}/saves/{save}/restore` | Puts the room back to a saved state; 404 when either doesn't exist |
-| `POST /v1/dev/rooms/{project}/{id}/sleep` | Hibernates the active room while holding its connections; 409 when it isn't active or its alarm is near |
+| `POST /v1/dev/rooms/{project}/{id}/sleep` | Hibernates the active room while holding its connections, waking it at its next alarm; 409 when it isn't active, or while `irt dev` stops or holds room state the disk refused |
 | `POST /v1/dev/rooms/{project}/{id}/hibernate` | Hibernates the active room, closing its connections with 4011; 409 when it isn't active |
-| `POST /v1/dev/rooms/{project}/{id}/wake` | Wakes the hibernated room; 409 when it isn't hibernated |
+| `POST /v1/dev/rooms/{project}/{id}/wake` | Wakes the hibernated or stopped room; 409 when it's neither |
+| `POST /v1/dev/rooms/{project}/{id}/delete` | Deletes the room and its room state, running or not, closing its connections with 4008, and answers `{ deleted: true }`; 404 when the room doesn't exist |
 | `GET /v1/dev/rooms/{project}/{id}/bots` | `{ behaviours, bots: [{ player, behaviour, name }] }` of the active room |
 | `POST /v1/dev/rooms/{project}/{id}/bots?behaviour=...` | Adds a bot, answering `{ player }`; 422 with the reason when the room refuses it |
 | `POST /v1/dev/rooms/{project}/{id}/bots/{player}/remove` | Removes a bot |
@@ -72,9 +116,90 @@ curl -s http://127.0.0.1:7350/v1/dev/rooms/my-game/main | jq '.entities'
 The inspector shows every player's private state and every hidden
 entity, so it's only there under `irt dev` (or `irt-room-host` with
 `IRT_INSPECTOR=1`). It answers only requests addressed to `localhost`,
-`127.0.0.1` or `[::1]`, sends CORS headers only to pages served from
-those hosts, and refuses posts from pages served from anywhere else, so
-another web page can't read it or change rooms through your browser.
+`127.0.0.1` or `[::1]` from your own machine, and sends CORS headers
+only to pages served from those hosts. It refuses a request that its
+`Origin` header, or else its `Sec-Fetch-Site` header, says comes from a
+page served anywhere else, so another web page can't read it or change
+rooms through your browser. A request with neither, such as from
+`curl`, is answered.
+
+### HTTP API
+
+`irt dev` also serves the [HTTP API](/docs/http#rooms)'s room routes for
+your project, under its own address with no API key: what a script or
+backend does with `https://api.irt.io/v1/projects/my-game/rooms`, it
+does with `http://127.0.0.1:7350/v1/projects/my-game/rooms`. They
+give the same JSON and errors as deployed, apart from the differences
+listed after the table:
+
+| Route | Returns |
+|---|---|
+| `GET /v1/projects/{p}/rooms` | Active rooms; `?public` for public ones only |
+| `GET /v1/projects/{p}/rooms?status=all` | Every room the project keeps, hibernated ones as `{id, status: "hibernated", players: 0}`, 500 a page with `cursor` |
+| `GET /v1/projects/{p}/rooms/{id}` | The room, with its status, `stateBytes` and alarms, without waking it |
+| `GET`, `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE` on `/v1/projects/{p}/rooms/{id}/fetch` and `/fetch/{path}` | The room's [`fetch()`](/docs/room/one-page#requests-from-your-backend) response, waking the room for it |
+| `POST /v1/projects/{p}/rooms/{id}/messages` | Sends a lobby or party a message, waking it |
+| `GET /v1/projects/{p}/rooms/{id}/state` | `room.state`, or with `?meta=1` `{state, tick, tickRate, savedAt}`, waking the room |
+| `GET /v1/projects/{p}/rooms/{id}/profile` | An active room's tick profile; `409 room_not_active` otherwise, without waking it |
+| `GET /v1/projects/{p}/rooms/{id}/replays` | The room's replays, newest first: `{replays}` |
+| `GET /v1/projects/{p}/rooms/{id}/replays/{replay}` | One replay |
+| `GET /v1/projects/{p}/rooms/{id}/replays/{replay}/file` | The replay's file |
+
+```sh
+curl -s 'http://127.0.0.1:7350/v1/projects/my-game/rooms?status=all' | jq '.rooms'
+```
+
+[`irt rooms`](/docs/tools/cli#irt-rooms) calls these routes while
+`irt dev` runs in the project, so `irt rooms list --all`, `show`,
+`profile`, `send` and `fetch` work on local rooms with no login.
+`irt rooms profile --record` and `--stop` use the inspector's
+[recording route](#recording-a-profile), since a profile recording is
+`irt dev`'s own.
+`--remote` sends them to the deployed project instead.
+
+`{p}` is the `project` of your `irt.config.ts`; another slug answers
+`404 not_found`, as a project you don't have does deployed. An
+`Authorization` header is ignored. The HTTP API's other routes, such as
+creating or deleting a room, aren't served here and answer `404
+not_found`.
+
+These routes are for scripts and backends, not pages, as deployed,
+where they need an API key that a page must never hold. A request from
+a browser gets `401 unauthorized`, as a request without a key does
+deployed, before the room wakes or its code runs. A browser is known by
+the headers it sends: an `Origin`, `Sec-Fetch-Site` or `Sec-Fetch-Dest`
+header, or a `User-Agent` starting `Mozilla/`, so a script that sends
+a browser's `User-Agent` is refused too. A preflight gets `405`. Like
+the inspector, these routes answer only requests addressed to
+`localhost`, `127.0.0.1` or `[::1]` from your own machine, so with
+`IRT_HOSTNAME=0.0.0.0` another machine on your network can connect to
+rooms but not call these routes.
+
+Some things differ from deployed:
+
+- A room's `url` is its local room URL, such as
+  `http://127.0.0.1:7350/my-game/forest-7`, and its `build` is `local`.
+- `stateBytes` is current, since `irt dev` writes room state as it
+  changes.
+- A room has `alarm`, the earliest alarm's time or `null`, and `alarms`,
+  every alarm as `{ name, at }`, earliest first, with `""` the unnamed
+  alarm's name. They come from the running room, or from a hibernated
+  room's room state as last saved, and are `null` when that doesn't
+  decode. A deployed room has neither.
+- A room's `/profile` has the last run of `onHibernate()` as well as
+  `onCreate()` and `onWake()` in `hooks`, and keeps them across the
+  room's wakes until the room host restarts; a deployed room's has only
+  the hooks of its current start. See
+  [Lifecycle hooks](#lifecycle-hooks).
+- A replay's `expiresAt` says when a deployed replay would be deleted,
+  but `irt dev` keeps replays in `.irt/data` until you delete them. A
+  replay file that doesn't decode, such as one cut short when `irt dev`
+  stopped, isn't listed.
+- Timestamps carry milliseconds, such as `2026-12-09T10:00:00.000Z`.
+- A refused `/messages` body gets a problem JSON body with the deployed
+  status (`415`, `400`, `422` or `413`), where deployed sends plain text.
+- A room's fetch passes on at most 32 headers each way, counted after
+  dropping the ones it doesn't pass on.
 
 ## Tick profiler
 
@@ -86,8 +211,12 @@ The room host times each room's code with `performance.now()`:
 | `writes` | Applying owner writes, write handlers included, in ticks that had any, and before a call, message or `onLeave()` of the writer's connection |
 | `stepper` | The stepper's `step()` |
 | `onTick` | `onTick()` |
-| `flush` | Sending a state update, interest functions and compression included: once per tick, or in a room without ticks once for each burst of changes |
-| `interest` | The part of `flush` that works out what each connection sees: interest keys, `sees` and `priority` |
+| `flush` | Saving what changed and sending a state update, interest functions and compression included: once per tick, or in a room without ticks once for each burst of changes |
+| `store` | The part of `flush` that encodes what changed, hidden kinds included, and hands the changes to be saved |
+| `assemble` | The part of `flush` that works out what each connection is sent, `interest` included |
+| `interest` | The part of `assemble` that works out what each connection sees: interest keys, `sees` and `priority` |
+| `pack` | The part of `flush` that packs each update's ops into parts and compresses large ones |
+| `send` | The part of `flush` that hands each update's parts, and acks of inputs and writes, to the room host's socket |
 | `onPlayerLeave` | Each run, when a presence ends or before hibernation |
 | `onJoin`, `onLeave`, `onMessage`, `call` | Each run of the hook or call handler, between ticks |
 | `onAlarm` | Each run |
@@ -97,9 +226,14 @@ Each second it reports, per phase, the count, total, self, p50, p95 and
 max in milliseconds. Percentiles come from the second's last 256 samples; count,
 total and max cover all of them. `self` is the phase's own time, its
 total less the phases that ran inside it, such as `interest` inside
-`flush` or `bots` inside `tick`, so the `self` of every phase adds up to
+`assemble` or `bots` inside `tick`, so the `self` of every phase adds up to
 the room's time once. Async hooks and calls count only up to
 their first `await`. Phases that didn't run are left out.
+
+A `flush` that spends most of its time in `store` is paying for the
+entities written since the last one, whether or not any client is sent
+them: a hidden kind is saved like any other. See
+[What writes cost](/docs/room/guides/room-state#what-writes-cost).
 
 Under `irt dev` the numbers are in the inspector. A `tick` p95 near the
 tick interval (50 ms at 20 ticks a second) means the room can't keep up,
@@ -113,6 +247,67 @@ longest tick and tick load per minute are in the dashboard's Stats tab,
 and the HTTP API; see [Stats and usage alerts](/docs/hosting/stats). An active deployed room's
 own profile of its last second is `irt rooms profile <id>` and `GET
 /projects/{p}/rooms/{id}/profile`; it doesn't wake a hibernated room.
+
+### Recording a profile
+
+A second of profile can miss what you're looking for, such as a round's
+end or a burst of joins. A recording gathers the same phases over as
+long as you let it run, then gives each one's count, total, self, p50,
+p95 and max over the whole of it. Start one with the inspector's Record
+button, or from the command line:
+
+```sh
+irt rooms profile forest-7 --record
+```
+
+```text
+recording since 2026-12-10T12:00:00.000Z; press Ctrl-C to stop and print the profile
+^C
+recorded 94.2 s from 2026-12-10T12:00:00.000Z, in milliseconds:
+tick              1884 × p50 0.42  p95 1.31  max 6.2  total 1021.5
+onTick            1884 × p50 0.18  p95 0.66  max 4.9  total 466.3
+flush             1884 × p50 0.21  p95 0.58  max 1.4  total 449.8
+onWake               1 × p50 3.1  p95 3.1  max 3.1  total 3.1
+last runs: onCreate 0.4 ms, onWake 3.1 ms
+```
+
+A recording belongs to the room and to `irt dev`, not to the page or
+command that started it, so a room records one at a time, and starting
+one doesn't wake a hibernated room. It goes on through the room's
+hibernations: `onHibernate()` and the next `onWake()` are in it, and
+the time it was hibernated counts toward its length but adds no
+samples. A change to room code, which restarts `irt dev`'s room host,
+ends it and loses it, as stopping `irt dev` does. Percentiles come from a
+histogram whose buckets are 4.4% apart, so a recording of any length
+takes the same memory, and a p50 or p95 is at most 4.4% over the true
+one and never over the max. The top bucket holds every run from about
+128.6 s up, so a percentile that falls there is the max. Count, total,
+self and max are exact.
+
+The inspector's Record button and `irt rooms profile --record` use
+`/v1/dev/rooms/{project}/{id}/profile/recording`, listed under
+[Inspector](#inspector). `irt rooms profile --stop` stops a recording
+that something else started.
+
+Recording is for local rooms only: `irt rooms profile --record` with
+`--remote` fails rather than record a deployed room.
+
+### Lifecycle hooks
+
+`onCreate()`, `onWake()` and `onHibernate()` run once each time a room
+starts or hibernates, so a second's profile would show them only for
+that second. The profile keeps each one's last run instead, in
+milliseconds, as `hooks`: the inspector shows them,
+`irt rooms profile` prints them on a `last runs:` line, and a recording
+also counts them as phases. An async hook is timed until its promise
+settles, its `await`s included, since a room isn't up until its
+`onWake()` is done. A hook that throws is timed until it throws. A hook
+the room doesn't define has no last run.
+
+Under `irt dev` the last runs are kept until its room host restarts,
+so `onHibernate()`'s shows once the room has hibernated. A deployed room's
+profile has the hooks that ran since it last started: `onCreate()` or
+`onWake()`.
 
 ## Simulated network conditions
 
@@ -130,7 +325,7 @@ if (new URLSearchParams(location.search).has("slow")) {
   init.dial = (await import("@irtio/client/dev")).simulateNetwork({ rttMs: 150, jitterMs: 20, loss: 0.05 });
 }
 
-const room = await connect("main", init);
+const room = await connect("https://rooms.irt.io/my-game/main", init);
 ```
 
 `DevConnectInit` is `connect()`'s `ConnectInit` with a `dial`, the hook
@@ -166,7 +361,8 @@ and `random`, which tests use to make delays and loss deterministic.
 
 ## Dev panel
 
-`<irt-dev-panel>`, from `@irtio/client/dev`, puts a small bar in the
+`<irt-dev-panel>`, from `@irtio/client/dev`, or
+`https://irt.io/client/5/dev.js` on a page without a build step, puts a small bar in the
 game page's bottom-right corner with the irt.io logo, a cog and its
 shortcut, Ctrl+`. While the panel's network settings are slowing the
 connection, the bar also shows an icon for each one in play, with its
@@ -191,7 +387,7 @@ const tuning = { speed: 6, gravity: 9.8, fly: false };
 const dev = new URLSearchParams(location.search).has("dev") ? (await import("@irtio/client/dev")).devPanel() : undefined;
 const init: DevConnectInit = {};
 if (dev) init.dial = dev.dial;
-const room = await connect("main", init);
+const room = await connect("https://rooms.irt.io/my-game/main", init);
 if (dev) {
   dev.client = room;
   dev.bind(tuning, "speed", { min: 0, max: 20, step: 0.5 });
@@ -271,9 +467,12 @@ newest 20; saving another drops the oldest.
 `irt dev` also saves each awake room's state on its own every 10
 seconds while it changes, so you can go back to just before something
 went wrong without having saved first. It keeps one of these automatic
-saves every 10 seconds for the last 2 minutes, every 30 seconds back to
-10 minutes and every 2 minutes back to an hour. The list marks them
-"(auto)", and they don't count toward the 20.
+saves every 10 seconds for the last minute, every minute back to 10
+minutes and every 10 minutes back to an hour, but at most 20 a room,
+so the oldest of the hour can go first. A day after a room's newest
+automatic save, as when it hasn't run since, it drops them all. The
+list marks them "(auto)", and they don't count toward the 20 saved by
+hand.
 
 ### Calls
 
@@ -481,13 +680,21 @@ runs: its verdict, `matched`, `jitter` or `diverging`, what that
 usually means, the share of replays that mispredicted, the average,
 peak and last misprediction with its fields, and the count of
 mispredictions. Each row is labelled with the predicted entity's kind
-and ID.
+and ID. A prediction whose [bubble](/docs/client/prediction/bubble)
+has had members adds a line on it: its members now and their peak, and
+[`bubbleDrift`](/docs/client/prediction/bubbledrift)'s verdict, share
+of replays that moved a member and peak move, in the danger colour
+while it's `diverging`. When the prediction's stepper has a status
+line, the row ends with it: a [physics stepper](/docs/room/physics-sdk) shows the contacts
+its replays use, such as `contacts: accurate`, or
+`contacts: fast (auto switched: over time budget)` once `"auto"` has
+fallen back.
 
 ```ts
 // web/debug.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 // Open the game with ?drift to watch its prediction.
 if (new URLSearchParams(location.search).has("drift")) {

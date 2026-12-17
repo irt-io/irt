@@ -43,33 +43,38 @@ It's for connecting only: opening one in a browser gets an error, not
 the game. A game's share links are its own page's URLs, such as
 `https://dots.irt-serve.com/?room=forest-7`.
 
-**Project URL.** `https://rooms.irt.io/<project>/`, which room URLs
-resolve against. A page declares it in a meta tag,
-`<meta name="irt-project" content="https://rooms.irt.io/dots/">`, so
-`connect("forest-7")` connects to `https://rooms.irt.io/dots/forest-7`,
-as `new URL("forest-7", "https://rooms.irt.io/dots/")` resolves it. IRT
-sites and `irt dev` add the tag to every HTML page; a page hosted
-elsewhere writes it or uses absolute room URLs. See [Hosting your
-page](/docs/hosting/pages).
+**Project URL.** `https://rooms.irt.io/<project>/`, which the project's
+room URLs go under: `new URL("forest-7", "https://rooms.irt.io/dots/")`
+is `https://rooms.irt.io/dots/forest-7`. The client's calls about a
+project's rooms rather than one room, such as creating a room, take it.
+Under `irt dev`, it's `http://127.0.0.1:7350/<project>/`. A game keeps it
+in one constant, as the `project.js` that `irt init` writes does. See
+[Hosting your page](/docs/hosting/pages).
 
 **Room type.** One of the named room definitions a build declares in
 `irt.config.ts`'s `rooms`, such as a `lobby` and a `match`, each with its
-own room module, schema, room state version and migrations, so the
-rooms of one project share its players and player data. A room's type is
+own room module, schema, room state version and migrations, or with a
+lobby's or party's settings. The rooms of one project share its players
+and player data. A room's type is
 set when it's created and never changes. A create, quick join or
 connection that names no type gets the type named `default`, which a
 project with `room` instead of `rooms` has as its only type; a build
 without one needs a type named every time. A connection for another type
-than its room's closes with 4015. A type can also be native, with no room
-code of yours: a **native room** runs only IRT's compiled code, natively
-rather than in a room host. It sends each message on to the other
-players and keeps presence and a leader, and with a schema whose entity
-kinds declare rules, players spawn, own and write its entities. (Native
-here means native to IRT, not a native, non-web client.) A type may set
-its own room size, `maxPlayers` and retention.
+than its room's closes with 4015. The room types are the live build's,
+so a project has none until its first deploy. A type may set its own
+room size, `maxPlayers` and retention.
+
+**Lobby and party.** Room types IRT runs from settings in
+`irt.config.ts`, with no room code of yours. A **lobby** gathers
+players, keeps their presence, who's ready and a leader, and when its
+start rule holds hands them all off to a new room of a type with room
+code. A **party** does the same, but its players stay connected to it
+while they play, so it keeps them together from one match to the next.
+Neither takes messages from players. See [Lobbies and
+parties](/docs/room/guides/lobbies).
 
 **Room host.** A Node process, isolated to your account, that runs one or more rooms of
-the same build, of any of its standard room types. Rooms in a room host start, hibernate and stop
+the same build, of any of its room types with room code. Rooms in a room host start, hibernate and stop
 independently. An exception in one room stops only that room.
 
 **Room size.** A room's class: standard, large or extra large. It sets

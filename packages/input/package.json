@@ -1,0 +1,43 @@
+{
+  "name": "@irtio/input",
+  "version": "5.6.0",
+  "description": "Named actions and axes over keyboard, mouse, gamepad and touch, with a rebinding panel. Works with or without IRT.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alex-irt/irt.git",
+    "directory": "packages/input"
+  },
+  "homepage": "https://irt.io/docs",
+  "type": "module",
+  "sideEffects": [
+    "./dist/ui.css"
+  ],
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ui": {
+      "source": "./src/ui/index.ts",
+      "types": "./dist/ui/index.d.ts",
+      "default": "./dist/ui/index.js"
+    },
+    "./ui.css": "./dist/ui.css"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-css.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "jsdom": "^30.1.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

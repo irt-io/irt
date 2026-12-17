@@ -3,21 +3,19 @@ import { CONNECTION_LIMITS, type RoomSize, SettingsError } from "./settings.js";
 /** When a lobby's countdown starts: every person ready, the leader's `start`, or the lobby full. */
 export type LobbyStart = "allReady" | "leader" | "full";
 
-/** A native room type's lobby settings, as irt.config.ts declares them. */
+/** A lobby type's settings in irt.config.ts: it gathers players and lets them go at every handoff. */
 export interface LobbySettings {
   /** The fewest people and bots the countdown starts with, 1 to `maxPlayers`. Default 1. */
   minPlayers?: number;
-  /** The lobby's seats, at most its native size's connection limit and the target type's `maxPlayers` and connection limit. */
+  /** The lobby's seats, 1 to 256, and at most the target type's `maxPlayers` and connection limit. */
   maxPlayers: number;
   /** Default "allReady". */
   start?: LobbyStart;
   /** Seconds from the start rule holding to the handoff, 0 to 60. Default 5. */
   countdown?: number;
-  /** The room type the lobby hands off to; with `quickJoin`, a public room of it, which needs `stay`. */
-  to: { type: string; quickJoin?: boolean };
-  /** Keep people connected to the lobby while they play, as a party does. Default false. */
-  stay?: boolean;
-  /** Fill seats with bots that run `behaviour` in the target room, which must be a standard type. */
+  /** The room type with room code the lobby hands off to, in a new private room. */
+  to: { type: string };
+  /** Fill seats with bots that run `behaviour` in the target room. */
   bots?: {
     /** Seconds from the first person joining to adding bots, 0 to 600. Default 20. */
     wait?: number;
@@ -25,6 +23,34 @@ export interface LobbySettings {
     upTo?: "min" | "max";
     behaviour: string;
   };
+}
+
+/** A party type's settings in irt.config.ts: a lobby whose players stay connected while they play. */
+export interface PartySettings {
+  /** The fewest people the countdown starts with, 1 to `maxPlayers`. Default 1. */
+  minPlayers?: number;
+  /** The party's seats, 1 to 256, and at most the target type's `maxPlayers` and connection limit. */
+  maxPlayers: number;
+  /** Default "allReady". */
+  start?: LobbyStart;
+  /** Seconds from the start rule holding to the handoff, 0 to 60. Default 5. */
+  countdown?: number;
+  /** The room type with room code the party hands off to; with `quickJoin`, a public room of it. */
+  to: { type: string; quickJoin?: boolean };
+}
+
+/**
+ * Lobby settings as a manifest carries them, with defaults left out: what a native type's
+ * `lobby` holds, where `stay` keeps people connected as a party does.
+ */
+export interface NativeLobbySettings {
+  minPlayers?: number;
+  maxPlayers: number;
+  start?: LobbyStart;
+  countdown?: number;
+  to: { type: string; quickJoin?: boolean };
+  stay?: boolean;
+  bots?: { wait?: number; upTo?: "min" | "max"; behaviour: string };
 }
 
 /** Lobby settings with every default filled in, as the manifest carries them. */
@@ -72,8 +98,11 @@ export interface Handoff {
   behaviour?: string;
 }
 
-/** Why the parent refused a handoff: a failure, or a request it can't act on. */
-export type HandoffRefusal = HandoffFailure | "invalid";
+/**
+ * Why the parent refused a handoff: a failure, a request it can't act on, or for a room
+ * `to.room` names, that it doesn't exist or has too few free seats.
+ */
+export type HandoffRefusal = HandoffFailure | "invalid" | "missing" | "full";
 
 /**
  * The answer to a handoff: the room the people go to, or why they don't. A `limit` for people
@@ -81,8 +110,10 @@ export type HandoffRefusal = HandoffFailure | "invalid";
  */
 export type HandoffReply = { room: string; type: string } | { error: HandoffRefusal; players?: string[] };
 
-/** How many handoffs may move a player in a minute. */
-export const HANDOFF_RATE = 6;
+/** How many handoffs that create or wake a room may move a player in a minute. */
+export const HANDOFF_RATE = 3;
+/** How many handoffs into an active room may move a player in a minute, counted apart from those that create or wake one. */
+export const HANDOFF_ACTIVE_RATE = 60;
 /** How long a lobby waits for its handoff's reply before failing it as `unavailable`. */
 export const HANDOFF_DEADLINE = 15_000;
 
@@ -90,6 +121,26 @@ const STARTS = ["allReady", "leader", "full"];
 
 /** The most connections a native room takes at each size, as the native room host keeps them. */
 export const NATIVE_CONNECTION_LIMITS: Record<RoomSize | "small", number> = { small: 32, standard: 64, large: 128, "extra-large": 256 };
+
+/** The native size a lobby or party type runs at: the smallest whose connection limit holds its `maxPlayers`. */
+export function lobbySize(maxPlayers: number): RoomSize | "small" {
+  const sizes = Object.keys(NATIVE_CONNECTION_LIMITS) as (RoomSize | "small")[];
+  return sizes.find((size) => NATIVE_CONNECTION_LIMITS[size] >= maxPlayers) ?? "extra-large";
+}
+
+/**
+ * Checks a lobby or party type's settings from irt.config.ts and fills in the defaults, throwing
+ * SettingsError naming `at`: the manifest's lobby settings, with `stay` true for a party, and the
+ * size the type runs at.
+ */
+export function resolveLobbyType(kind: "lobby" | "party", v: unknown, at: string): { size: RoomSize | "small"; lobby: ResolvedLobby } {
+  const party = kind === "party";
+  const o = keys(v, at, ["minPlayers", "maxPlayers", "start", "countdown", "to", ...(party ? [] : ["bots"])]);
+  keys(o.to, `${at}.to`, party ? ["type", "quickJoin"] : ["type"]);
+  const largest = NATIVE_CONNECTION_LIMITS["extra-large"];
+  const size = lobbySize(int(o.maxPlayers, `${at}.maxPlayers`, 1, largest));
+  return { size, lobby: resolveLobby({ ...o, stay: party }, at, size) };
+}
 
 /** The most connections a room of a type takes: its size's, a native type's own, the largest size's for a type without one. */
 export function typeConnectionLimit(t: { native?: boolean; size?: RoomSize | "small" }): number {
@@ -103,14 +154,14 @@ function int(v: unknown, at: string, min: number, max: number): number {
 
 function keys(v: unknown, at: string, allowed: string[]): Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) throw new SettingsError(`${at} must be an object`);
-  for (const k of Object.keys(v)) if (!allowed.includes(k)) throw new SettingsError(`${at}.${k} isn't a lobby setting; ${at} has ${allowed.join(", ")}`);
+  for (const k of Object.keys(v)) if (!allowed.includes(k)) throw new SettingsError(`${at}.${k} isn't a setting here; ${at} has ${allowed.join(", ")}`);
   return v as Record<string, unknown>;
 }
 
 /**
- * Checks one lobby's settings on their own and fills in the defaults, throwing SettingsError
- * naming `at`. `size` is the lobby type's own size, if it declares one; checks against other
- * types are `checkLobbies`'.
+ * Checks one native type's lobby settings, as a manifest carries them, on their own and fills in
+ * the defaults, throwing SettingsError naming `at`. `size` is the type's own size, if it has one;
+ * checks against other types are `checkLobbies`'.
  */
 export function resolveLobby(v: unknown, at: string, size?: RoomSize | "small"): ResolvedLobby {
   const o = keys(v, at, ["minPlayers", "maxPlayers", "start", "countdown", "to", "stay", "bots"]);
@@ -153,7 +204,7 @@ export interface LobbyCheckType {
 /**
  * Checks each lobby against the build's other types, throwing SettingsError naming `at` and the
  * type: lobbies only on native types, which don't also set `maxPlayers`; a `to.type` of the
- * build, standard for bots, whose `maxPlayers` or connection limit fits the lobby.
+ * build with room code, whose `maxPlayers` or connection limit fits the lobby.
  */
 export function checkLobbies(types: Record<string, LobbyCheckType>, at: string): void {
   for (const [name, t] of Object.entries(types)) {
@@ -164,11 +215,11 @@ export function checkLobbies(types: Record<string, LobbyCheckType>, at: string):
     if (t.maxPlayers !== undefined) throw new SettingsError(`${at}.${name} sets both maxPlayers and lobby.maxPlayers; a lobby's seats are its lobby.maxPlayers alone`);
     const target = types[lobby.to.type];
     if (!target) throw new SettingsError(`${where}.to.type is ${JSON.stringify(lobby.to.type)}, which isn't a room type of the build; its types are ${Object.keys(types).join(", ")}`);
+    if (target.native) throw new SettingsError(`${where}.to.type is ${JSON.stringify(lobby.to.type)}, a lobby or party type; a lobby or party hands off to a room type with room code`);
     const room = Math.min(target.maxPlayers ?? Infinity, typeConnectionLimit(target));
     if (lobby.maxPlayers > room) {
       throw new SettingsError(`${where}.maxPlayers is ${lobby.maxPlayers}, more than room type ${lobby.to.type} seats (${room}), so a full lobby couldn't hand off`);
     }
-    if (lobby.bots && target.native) throw new SettingsError(`${where}.bots needs a standard to.type, since only room code runs a bot behaviour; ${lobby.to.type} is native`);
     if (lobby.bots && target.behaviours && !target.behaviours.includes(lobby.bots.behaviour)) {
       throw new SettingsError(`${where}.bots.behaviour is ${JSON.stringify(lobby.bots.behaviour)}, which room type ${lobby.to.type} doesn't declare in its bots`);
     }

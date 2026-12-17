@@ -36,7 +36,7 @@ defineRoom({
 
 ### Exceptions
 
-If `seesPresence()` throws, the room stops and its connections close with close code 4007, as for an error in interest.
+If `seesPresence()` throws, the room stops; see [Hook errors](/docs/room/room-definition#hook-errors).
 
 ## Description
 

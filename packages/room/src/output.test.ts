@@ -13,6 +13,7 @@ interface Line {
   stream: "stdout" | "stderr";
   room?: string;
   type?: string;
+  level?: string;
   text: string;
 }
 
@@ -22,13 +23,13 @@ function lines(out: { stdout: string; stderr: string }): Line[] {
   for (const stream of ["stdout", "stderr"] as const) {
     for (const raw of out[stream].split("\n")) {
       if (!raw) continue;
-      let v: { room?: unknown; type?: unknown; console?: unknown } | undefined;
+      let v: { room?: unknown; type?: unknown; console?: unknown; level?: unknown } | undefined;
       try {
         v = JSON.parse(raw);
       } catch {
         // Not JSON, so not tagged.
       }
-      if (typeof v?.console === "string") all.push({ stream, room: v.room as string, type: v.type as string, text: v.console });
+      if (typeof v?.console === "string") all.push({ stream, room: v.room as string, type: v.type as string, ...(typeof v.level === "string" && { level: v.level }), text: v.console });
       else all.push({ stream, text: raw });
     }
   }
@@ -62,6 +63,10 @@ export default defineRoom({
     console.error("to stderr " + "x".repeat(4085) + "\\u{1F600}");
     process.stdout.write(Buffer.from("buffer write"));
     process.stdout.write("6869", "hex");
+    console.debug("level debug");
+    console.info("level info");
+    console.warn("level warn");
+    process.stderr.write("level none\\n");
     setInterval(() => console.log("timer " + room.id), 10);
     void (async () => {
       await new Promise((r) => setTimeout(r, 5));
@@ -149,12 +154,26 @@ export default defineRoom({ tickRate: 20,
     expect(all.filter((l) => l.text === "shared timer").every((l) => l.room === undefined)).toBe(true);
     const a = tagged("a1");
     expect(a.every((l) => l.type === "default")).toBe(true);
-    expect(a.filter((l) => l.stream === "stdout").slice(0, 5).map((l) => l.text)).toEqual(["created a1", "one", "two", "buffer write", "hi"]);
-    const long = a.filter((l) => l.stream === "stderr");
+    expect(a.filter((l) => l.stream === "stdout").slice(0, 5).map((l) => [l.text, l.level])).toEqual([
+      ["created a1", "info"],
+      ["one", "info"],
+      ["two", "info"],
+      ["buffer write", undefined],
+      ["hi", undefined],
+    ]);
+    // Each console method's level; a direct write has none, for the host daemon to take from its stream.
+    expect(a.filter((l) => l.text.startsWith("level ")).map((l) => [l.text, l.stream, l.level])).toEqual([
+      ["level debug", "stdout", "debug"],
+      ["level info", "stdout", "info"],
+      ["level warn", "stderr", "warn"],
+      ["level none", "stderr", undefined],
+    ]);
+    const long = a.filter((l) => l.stream === "stderr" && !l.text.startsWith("level "));
     expect(long).toHaveLength(1);
     // The cut splits the emoji's surrogate pair, which becomes U+FFFD rather than a lone surrogate.
     expect(long[0]!.text).toHaveLength(4096);
     expect(long[0]!.text.endsWith("x\uFFFD")).toBe(true);
+    expect(long[0]!.level).toBe("error");
     for (const t of ["after await a1", "message a1", "request a1", "alarm a1"]) expect(a.some((l) => l.text === t), t).toBe(true);
     expect(a.filter((l) => l.text === "timer a1").length).toBeGreaterThan(2);
     const m = tagged("m1");
@@ -165,7 +184,8 @@ export default defineRoom({ tickRate: 20,
     expect(all.filter((l) => l.text.endsWith(" m1") && l.room !== "m1")).toEqual([]);
     // The room SDK's own error line for the throw, tagged with the room as well as naming it.
     const error = m.find((l) => l.stream === "stderr" && l.text.startsWith("{"));
-    expect(JSON.parse(error!.text)).toMatchObject({ level: "error", project: "p", room: "m1", msg: "room stopped" });
+    expect(JSON.parse(error!.text)).toMatchObject({ level: "error", project: "p", room: "m1", msg: "room stopped", hook: "onTick" });
+    expect(error!.level).toBe("error");
     server.close();
   }, 30_000);
 });

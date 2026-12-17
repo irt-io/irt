@@ -59,6 +59,12 @@ All are read only. `data` is an object the room code fills in.
 [`Room.maxPlayers`](/docs/room/room/maxplayers)
 : The number of seats, which people and bots fill together.
 
+[`Room.stateSize`](/docs/room/room/statesize)
+: Room state's encoded size in bytes.
+
+[`Room.stateLimit`](/docs/room/room/statelimit)
+: The room state bytes the room's size holds; writes that would grow room state past it throw.
+
 [`Room.connections`](/docs/room/room/connections)
 : A read-only `Map` of the open connections, by connection ID.
 
@@ -66,7 +72,10 @@ All are read only. `data` is an object the room code fills in.
 : An object for the room's own use. It isn't synced and isn't saved in room state.
 
 [`Room.alarm`](/docs/room/room/alarm)
-: The time the room's alarm is set to, or `undefined`.
+: The time the room's unnamed alarm is set to, or `undefined`.
+
+[`Room.alarms`](/docs/room/room/alarms)
+: A read-only array of every alarm the room has set, with its name and time, earliest first.
 
 [`Room.recording`](/docs/room/room/recording)
 : The ID of the replay being recorded, or `undefined`.
@@ -86,7 +95,10 @@ All are read only. `data` is an object the room code fills in.
 : Sends a message to one connection.
 
 [`Room.broadcast()`](/docs/room/room/broadcast)
-: Sends a message to every connection.
+: Sends a message to every connection, or to those that see an entity.
+
+[`Room.sees()`](/docs/room/room/sees)
+: Says whether the last state update sent to a connection showed it an entity.
 
 [`Room.kick()`](/docs/room/room/kick)
 : Closes a connection with close code 4006.
@@ -116,10 +128,10 @@ All are read only. `data` is an object the room code fills in.
 : Hibernates the room now, closing its connections, or with `keepConnections` while the router holds them.
 
 [`Room.setAlarm()`](/docs/room/room/setalarm)
-: Sets the time at which `onAlarm` runs, whether the room is active or hibernated then.
+: Sets an alarm, by name or the unnamed one: a time at which `onAlarm` runs, whether the room is active or hibernated then.
 
 [`Room.clearAlarm()`](/docs/room/room/clearalarm)
-: Drops the room's alarm.
+: Drops one of the room's alarms.
 
 [`Room.handoff()`](/docs/room/room/handoff)
 : Moves people connected to this room into another room.

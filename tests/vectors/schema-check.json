@@ -78,5 +78,144 @@
         "message": "added entity kind barrier"
       }
     ]
-  }
+  },
+  "cases": [
+    {
+      "live": "state{};private{}",
+      "new": "match{level:json=[1]};private{hand:json=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "changes": [
+        {
+          "change": "kind_renamed",
+          "scope": "state",
+          "kind": "match",
+          "breaking": false,
+          "message": "the shared state is now kind match, not state; room state is unaffected"
+        },
+        {
+          "change": "field_added",
+          "scope": "state",
+          "kind": "match",
+          "field": "level",
+          "to": "json",
+          "breaking": false,
+          "message": "added match.level (json) with initial value [1]; room state without it loads with that value"
+        },
+        {
+          "change": "field_added",
+          "scope": "private",
+          "kind": "private",
+          "field": "hand",
+          "to": "json",
+          "breaking": false,
+          "message": "added private.hand (json) with initial value \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...; room state without it loads with that value"
+        }
+      ]
+    },
+    {
+      "live": "state{a:u8,b:u16,c:u32,d:i8,e:i16,f:i32,g:f32,h:angle,i:u32,j:f64};private{}",
+      "new": "state{a:i16,b:f32,c:f64,d:f64,e:i32,f:f64,g:angle,h:f32,i:i32,j:f32};private{}",
+      "changes": [
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "a",
+          "from": "u8",
+          "to": "i16",
+          "breaking": false,
+          "message": "changed state.a from u8 to i16; every stored value fits"
+        },
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "b",
+          "from": "u16",
+          "to": "f32",
+          "breaking": false,
+          "message": "changed state.b from u16 to f32; every stored value fits"
+        },
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "c",
+          "from": "u32",
+          "to": "f64",
+          "breaking": false,
+          "message": "changed state.c from u32 to f64; every stored value fits"
+        },
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "d",
+          "from": "i8",
+          "to": "f64",
+          "breaking": false,
+          "message": "changed state.d from i8 to f64; every stored value fits"
+        },
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "e",
+          "from": "i16",
+          "to": "i32",
+          "breaking": false,
+          "message": "changed state.e from i16 to i32; every stored value fits"
+        },
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "f",
+          "from": "i32",
+          "to": "f64",
+          "breaking": false,
+          "message": "changed state.f from i32 to f64; every stored value fits"
+        },
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "g",
+          "from": "f32",
+          "to": "angle",
+          "breaking": false,
+          "message": "changed state.g from f32 to angle; every stored value fits"
+        },
+        {
+          "change": "type_widened",
+          "scope": "state",
+          "kind": "state",
+          "field": "h",
+          "from": "angle",
+          "to": "f32",
+          "breaking": false,
+          "message": "changed state.h from angle to f32; every stored value fits"
+        },
+        {
+          "change": "type_changed",
+          "scope": "state",
+          "kind": "state",
+          "field": "i",
+          "from": "u32",
+          "to": "i32",
+          "breaking": true,
+          "message": "changed state.i from u32 to i32, so its stored values won't load"
+        },
+        {
+          "change": "type_changed",
+          "scope": "state",
+          "kind": "state",
+          "field": "j",
+          "from": "f64",
+          "to": "f32",
+          "breaking": true,
+          "message": "changed state.j from f64 to f32, so its stored values won't load"
+        }
+      ]
+    }
+  ]
 }

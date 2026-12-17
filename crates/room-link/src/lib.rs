@@ -9,19 +9,32 @@ pub use frames::*;
 pub use ids::*;
 
 /// The newest room host socket version this build speaks.
-pub const ROOM_HOST_VERSION: u64 = 11;
+pub const ROOM_HOST_VERSION: u64 = 14;
 
 /// The link and room host socket version from which `open` carries the whole 64-bit schema hash;
 /// to a peer before it, `open` goes as `Open::v10`.
 pub const WIDE_HASH_VERSION: u64 = 11;
 
+/// The room host socket version from which `open` carries a handoff's `Arrival`.
+pub const ARRIVAL_VERSION: u64 = 12;
+
+/// The room host socket version from which `open` carries the client's network and a room host
+/// sends `network-ban`.
+pub const NETWORK_VERSION: u64 = 12;
+
+/// The room host socket version from which `start-room` carries the room's `previous`.
+pub const PREVIOUS_VERSION: u64 = 13;
+
+/// The room host socket version from which a room host sends `room-refused`.
+pub const REFUSED_VERSION: u64 = 14;
+
 /// The name of a build's default room type, which a record and `start-room` leave out.
 pub const DEFAULT_ROOM_TYPE: &str = "default";
 
-/// The oldest room host version a parent accepts. Room hosts run the room SDK bundled in the
-/// tenant's build, so builds made before a version change keep running: a parent accepts any
-/// version from this one up and speaks the lower of its own and the room host's, and a build
-/// older than this must be rebuilt.
+/// The oldest room host version a parent accepts. The room hosts are the platform's: the room
+/// SDK's, which ships with the agent and host daemon, and the native one, which speaks an older
+/// version. A parent accepts any version from this one up and speaks the lower of its own and
+/// the room host's.
 pub const MIN_ROOM_HOST_VERSION: u64 = 10;
 
 /// The version a room host socket speaks: the lower of ours and the room host's, or None when

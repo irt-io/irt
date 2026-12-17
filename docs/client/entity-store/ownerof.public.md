@@ -47,7 +47,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Ship = entity("ship", { x: "f32", y: "f32" });
 const schema = defineSchema({ entities: [Ship] });
 
-const room = await connect("sector-4", { schema });
+const room = await connect("https://rooms.irt.io/my-game/sector-4", { schema });
 
 room.entities.onEnter(Ship, (ship) => {
   const pilot = room.entities.ownerOf(ship);

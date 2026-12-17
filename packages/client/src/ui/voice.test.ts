@@ -15,6 +15,7 @@ class FakeVoice extends CountingTarget {
   input: string | undefined;
   output: string | undefined;
   canSetOutput = false;
+  canPlayAudio = true;
   participants = new Set<string>();
   speaking = new Set<string>();
   mutedPlayers = new Set<string>();
@@ -26,7 +27,7 @@ class FakeVoice extends CountingTarget {
   enableError: Error | undefined;
   enables = 0;
   kept: [string, number][] = [];
-  emit(event: "participants" | "speaking" | "mutedPlayers") {
+  emit(event: "participants" | "speaking" | "mutedPlayers" | "canPlayAudio") {
     this.dispatchEvent(new CustomEvent(event, { detail: this[event] }));
   }
   /** Fails the microphone as Voice does: off again, reported to micError. */
@@ -346,7 +347,7 @@ describe("irt-voice-chat", () => {
 
   it("lists the other connected players by their presence name", async () => {
     const { el } = await chat();
-    expect(names(el)).toEqual(["Bob", "Caz", "Player"]);
+    expect(names(el)).toEqual(["Bob", "Caz", "Player dave"]);
     expect(part(el, "empty").hidden).toBe(true);
   });
 
@@ -365,6 +366,20 @@ describe("irt-voice-chat", () => {
     await settle();
     expect(names(el)).toEqual([]);
     expect(part(el, "empty").hidden).toBe(false);
+  });
+
+  it("asks the player to tap while the browser blocks voice", async () => {
+    const { el, voice } = await chat();
+    const play = part(el, "play");
+    expect(play.hidden).toBe(true);
+    voice.canPlayAudio = false;
+    voice.emit("canPlayAudio");
+    await settle();
+    expect([play.hidden, play.textContent]).toEqual([false, "Tap to hear voice chat"]);
+    voice.canPlayAudio = true;
+    voice.emit("canPlayAudio");
+    await settle();
+    expect(play.hidden).toBe(true);
   });
 
   it("lists no one without a voice", async () => {
@@ -435,7 +450,7 @@ describe("irt-voice-chat", () => {
     client.entries = [client.entries[0]!, client.entries[3]!, client.entries[1]!];
     client.emit("change");
     await settle();
-    expect(Array.from(el.shadowRoot!.querySelectorAll('[part~="name"]'), (n) => n.textContent)).toEqual(["Player", "Bob"]);
+    expect(Array.from(el.shadowRoot!.querySelectorAll('[part~="name"]'), (n) => n.textContent)).toEqual(["Player dave", "Bob"]);
   });
 
   it("follows its client and voice only while in the page", async () => {
@@ -445,7 +460,7 @@ describe("irt-voice-chat", () => {
     voice.speaking.add("bob");
     voice.emit("speaking");
     document.body.append(el);
-    expect([client.listenerCount(), voice.listenerCount()]).toEqual([3, 3]);
+    expect([client.listenerCount(), voice.listenerCount()]).toEqual([3, 4]);
     await settle();
     expect(row(el, "bob").hasAttribute("data-speaking")).toBe(true);
   });

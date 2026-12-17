@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { defineCalls, defineRoom, defineSchema } from "@irtio/room";
 import { startLocalServer } from "@irtio/room/host";
 import { TestClock } from "@irtio/testing";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { simulateNetwork } from "./dev.js";
 import { connect } from "./index.js";
 import { type Dial, type Transport } from "./transport.js";
@@ -44,6 +44,10 @@ function sequence(...values: number[]): () => number {
 const MESSAGE = 2;
 const UNRELIABLE = 3;
 const PONG = 5;
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("simulateNetwork", () => {
   it("delays each way by half the RTT, keeping reliable messages in order whatever the jitter", async () => {
@@ -134,6 +138,34 @@ describe("simulateNetwork", () => {
     expect(r.closedWith()).toBe(1000);
   });
 
+  it("drops every link open through it, as a failing network would", async () => {
+    const r = fakeRouter();
+    const dial = simulateNetwork({ rttMs: 40 }, { dial: r.dial, clock: r.clock });
+    const t = await dial("ws://localhost");
+    const closes: string[] = [];
+    t.onclose = (code, reason) => closes.push(`${code} ${reason}`);
+    dial.drop();
+    expect(closes).toEqual(["1006 dropped by the simulated network"]);
+    expect(r.closedWith(), "not 1000, which would tell the room the player left").toBe(3000);
+    dial.drop();
+    expect(closes).toHaveLength(1);
+  });
+
+  it("drops only links still open, whichever side closed the others", async () => {
+    const r = fakeRouter();
+    const dial = simulateNetwork({ rttMs: 0 }, { dial: r.dial, clock: r.clock });
+    const closed = await dial("ws://localhost");
+    let fired = 0;
+    closed.onclose = () => fired++;
+    closed.close(1000, "left");
+    const open = [await dial("ws://localhost"), await dial("ws://localhost")];
+    const closes: number[] = [];
+    for (const t of open) t.onclose = (code) => closes.push(code);
+    dial.drop();
+    expect(closes).toEqual([1006, 1006]);
+    expect(fired).toBe(0);
+  });
+
   it("refuses rooms that aren't local unless allowed", async () => {
     const r = fakeRouter();
     const dial = simulateNetwork({ rttMs: 50 }, { dial: r.dial, clock: r.clock });
@@ -149,6 +181,39 @@ describe("simulateNetwork", () => {
     await expect(dial("http://sketch-guess.localhost:7410/sketch-guess/r1")).resolves.toBeDefined();
     await expect(dial("ws://localhost.example.com/demo/r1")).rejects.toThrow(/won't run against/);
     await expect(simulateNetwork({ rttMs: 50 }, { dial: r.dial, clock: r.clock, allowRemote: true })("wss://rooms.irt.io/demo/r1")).resolves.toBeDefined();
+  });
+
+  it("dials the region the room resolver names for a remote room, unless it wraps a dial", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      asked.push(url);
+      return Promise.resolve(Response.json({ region: "eu", connect: "https://eu.rooms.irt.io/demo/r1" }));
+    });
+    const dialled: string[] = [];
+    vi.stubGlobal("WebTransport", undefined);
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        onclose: (ev: { code: number }) => void = () => {};
+        constructor(url: string) {
+          dialled.push(url);
+          setTimeout(() => this.onclose({ code: 1006 }));
+        }
+      },
+    );
+    await expect(simulateNetwork({ rttMs: 50 }, { allowRemote: true })("wss://rooms.irt.io/demo/r1")).rejects.toThrow("closed with 1006");
+    expect(asked).toEqual(["https://rooms.irt.io/demo/r1"]);
+    expect(dialled).toEqual(["wss://eu.rooms.irt.io/demo/r1"]);
+
+    const r = fakeRouter();
+    const wrapped: string[] = [];
+    const dial: Dial = (url) => {
+      wrapped.push(url);
+      return r.dial(url);
+    };
+    await simulateNetwork({ rttMs: 50 }, { dial, clock: r.clock, allowRemote: true })("wss://rooms.irt.io/demo/r1");
+    expect(wrapped).toEqual(["wss://rooms.irt.io/demo/r1"]);
+    expect(asked).toHaveLength(1);
   });
 
   it("rejects conditions out of range", () => {

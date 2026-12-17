@@ -9,7 +9,8 @@ A **playtest** puts a coding agent in a room as a second player, beside
 you: it plays through the game's own page in a Chromium it drives, with
 commands the game defines, reflexes it writes on the spot, screenshots
 and voice chat. The package `@irtio/playtest` runs it, as an MCP server
-for Claude Code and other MCP clients.
+for Claude Code and other MCP clients, or as a local server any agent or
+script calls from the shell.
 
 ## Playtest players
 
@@ -46,7 +47,7 @@ the way a second person would, from the URL you're on or one with a join
 code you read out; the game's own flow does the rest, and the playtest
 never creates or picks rooms.
 
-A playtest plays the project under [`irt dev`](/docs/tools/cli#irt-dev---port-7350),
+A playtest plays the project under [`irt dev`](/docs/tools/cli#irt-dev---port-7350---no-watch---reset),
 which writes its address to `.irt/dev/url` in the project for the MCP
 server to read.
 
@@ -60,20 +61,27 @@ npx playwright install chromium
 ```
 
 Playwright is a peer dependency, so the project picks its version and
-installs Chromium once. The speech engines come with `@irtio/playtest`
-as optional dependencies, about 400 MB of `node_modules` with their
-prebuilt binaries for your platform. Nothing needs compiling.
+installs Chromium once. Where Playwright's Chromium can't run, as on a
+Linux distribution Playwright doesn't support, give the path of a
+Chromium or Chrome you have: `--chromium <path>` after `mcp` or
+`serve`, as in `npx -y @irtio/playtest mcp --chromium /usr/bin/chromium`,
+or the `IRT_PLAYTEST_CHROMIUM` environment variable. When Chromium
+won't start, the tools' error says which of the two to try.
 
-On Linux x64, onnxruntime-node, which the speech engines run on,
-downloads CUDA binaries as it installs unless you skip them:
+The speech engines aren't installed with `@irtio/playtest`, which keeps
+its install small. They install the first time a playtest player needs
+voice, into your cache directory beside their models; see
+[Built-in engines](#built-in-engines).
 
-```sh
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -D @irtio/playtest playwright
-```
+There are two ways to give an agent the play tools:
 
-Where that download fails, npm leaves the speech engines out and the
-install succeeds anyway. Playtests then work without voice, and the
-speech status says to reinstall with the variable set.
+- **As an MCP server**, for a session that starts after you add it.
+  MCP clients load their servers when a session starts.
+- **With `serve` and `call`**, for an agent already running, or for a
+  script. The tools then run in a process of their own, and anything
+  that can run a shell command can call them.
+
+### MCP server
 
 Add the MCP server from the project directory, the one with
 `irt.config.ts`:
@@ -100,6 +108,43 @@ The server starts in the project directory and reads the `playtest`
 field of `irt.config.ts`. It works beside [`irt mcp`](/docs/tools/mcp),
 and neither needs the other. In a directory without `irt.config.ts` it
 starts with the built-in commands only, and `play_join` takes full URLs.
+
+### `serve` and `call`
+
+Start the server in the project directory and leave it running, in a
+terminal of its own or in the background:
+
+```sh
+npx @irtio/playtest serve
+```
+
+It holds the browser session and its players until you stop it with
+Ctrl-C. It listens on a free port of `127.0.0.1`, or on the one
+`--port <n>` gives, and writes its address to `.irt/playtest/serve.json`,
+readable only by you, where `call` finds it from the project directory
+or any directory under it. One `serve` runs per project; a second one
+started beside it exits, saying so.
+
+`call` calls one tool, with its arguments as a JSON object, and prints
+the tool's result as one line of JSON:
+
+```sh
+npx @irtio/playtest call play_join '{"url":"/"}'
+npx @irtio/playtest call play_do '{"player":"p1","command":"walkTo","args":{"x":150}}'
+npx @irtio/playtest call play_look '{"player":"p1"}'
+```
+
+- The tools and their results are the same as the MCP server's; see
+  [Tools](#tools). `call` with no tool prints the instructions an MCP
+  client gets, and each tool's description and arguments.
+- A screenshot is saved as a JPEG under `.irt/playtest/screenshots/`,
+  and the result lists its path in `screenshots`. They're kept until you
+  delete them.
+- `call` exits with 1 when the tool fails, with the result's `error`
+  saying why. When no `serve` is running for the directory, it says so
+  on stderr and exits with 1.
+- `play_join`'s `wake` works as it does under MCP: run it in the
+  background and it ends when the player has something for you.
 
 ## Playtest module
 
@@ -149,9 +194,11 @@ heroes and goblins, and gives the coding agent a command and a reflex:
 // playtest/dungeon.ts
 import { definePlaytest } from "@irtio/playtest";
 import type { Camera } from "../src/camera.js";
-import { Goblin, Hero } from "../src/schema.js";
+import { Goblin, Hero, schema } from "../src/schema.js";
 
 export default definePlaytest({
+  schema,
+
   async join(ctx, { name }) {
     await ctx.page.fill("#name", name);
     await ctx.page.click("text=Play");
@@ -237,12 +284,19 @@ fails to bundle leaves the one before in place, and the error is a
 
 `definePlaytest()` takes an object with any of these properties:
 
+`schema` Optional
+: The schema the room and the page use. It types `ctx.room` and
+  `ctx.rooms`, so `ctx.room.state` has the state's fields; without it
+  they're untyped. The runner doesn't read it.
+
 `join(ctx, { name })` Optional
 : Takes the page from its first load to a joined room, through the
   game's own menus, typing `name`. Without it, the page is expected to
   connect by itself from its URL. The room is the URL's business: `join`
   reads `location` when it needs to. The playtest player has joined once
-  the page has a connected room client, within 30 seconds.
+  the page has a connected room client, within 30 seconds. When `join`
+  throws, or the page doesn't connect in time, `play_join`'s error names
+  the page's URL.
 
 `describe(ctx)` Optional
 : What this player sees, as JSON. `play_describe` returns it, and
@@ -265,6 +319,14 @@ fails to bundle leaves the one before in place, and the error is a
 : Runs after each join, to subscribe to what the game wants reported
   with `ctx.emit()`. Its subscriptions end when the page loads again or
   the module is injected again, and it runs again after either.
+
+`chat(ctx, text)` Optional
+: Sends `text` in the game's own text chat, as the player would type
+  it. `play_say` uses it while the game hasn't joined voice, or always
+  with `chatAlways`. See [Text chat](#text-chat).
+
+`chatAlways` Optional
+: `true` makes `play_say` use `chat()` even when the game is on voice.
 
 A command's or reflex's `description` is what the coding agent reads to
 choose it, so it's required. Its `args` are a flat object of `"number"`,
@@ -301,6 +363,8 @@ agent sends all get the same `ctx`:
   `fill(selector, text)`, `press(key)`, `type(text)`,
   `hold(keys, ms)`, `move(x, y)`, `mouseDown(button?)` and
   `mouseUp(button?)`, each returning a `Promise`. Points are CSS pixels.
+  `click(selector)` and `fill()` wait up to 10 seconds for the element,
+  then reject naming the selector.
   `hold()` resolves to `{ interrupted }`, `true` when a reflex's claim
   took the input before the time was up.
 
@@ -331,6 +395,10 @@ agent sends all get the same `ctx`:
 : Report to the person or the coding agent; see
   [Reports from the page](#reports-from-the-page).
 
+`heard(text, from)`
+: Reports a line of the game's text chat that player `from` sent, as a
+  `speech` event; see [Text chat](#text-chat).
+
 `watch(select, options)` and `watchScreen(options)`
 : Watch entities or the screen; see [Watches](#watches).
 
@@ -352,8 +420,12 @@ nothing else: entities the room's interest doesn't send it aren't there.
 The module is bundled apart from the site, so a kind it imports from the
 schema is a different object from the page's own. `ctx.room` finds kinds
 by name, so `ctx.room.entities.all(Goblin)` with the module's `Goblin`
-finds the page's goblins. Import the schema the room and the page use,
-and the module is type-checked against it.
+finds the page's goblins. Import the schema the room and the page use
+and pass it as `schema`, and the module is type-checked against it:
+kinds, `ctx.room.state`, `ctx.room.private` and calls alike. The module
+is bundled as an ES module, so it may import one with a top-level
+`await`, such as a schema beside a stepper from `@irtio/physics`, which
+loads Rapier that way.
 
 ### Client hooks
 
@@ -391,7 +463,7 @@ import { schema } from "./schema.js";
 const camera = new Camera();
 expose("camera", camera);
 
-const room = await connect("crypt", { schema });
+const room = await connect("https://rooms.irt.io/my-game/crypt", { schema });
 // Lets the room show everyone that this hero is played by a coding agent
 room.send({ type: "intro", playtest: isPlaytest() });
 ```
@@ -636,19 +708,33 @@ now and then want 500.
 
 ## Tools
 
-`npx @irtio/playtest mcp` serves these tools. Every result is JSON that
+`npx @irtio/playtest mcp` serves these tools, and `npx @irtio/playtest
+call` calls them on a running `serve`. Every result is JSON that
 names its `player` and carries `notifications`; a failed call's result
-has `error`, saying what went wrong.
+has `error`, saying what went wrong. `play_join` and `play_describe`
+return the player's whole `describe`. `play_do` and `play_listen` return
+`describeChanges` instead: the top-level fields of `describe` that
+changed since the coding agent last got them, `null` for a field that's
+gone, and nothing when none did. A game's state is mostly the same from
+one call to the next, so the agent isn't sent it again each time.
 
 `play_join`
 : Opens a playtest player on `url`, a path on the site `irt dev` serves,
-  such as `/`, or a full URL, such as one with a join code in it, and
-  runs the module's `join` with `name`, at most 40 characters, which
+  such as `/`, or a full `http` or `https` URL, such as one with a join
+  code in it, and runs the module's `join` with `name`, at most 40
+  characters, which
   defaults to the handle. `visible: true` opens the page in a window
   you can watch, where there's a display. Returns `player`, the handle
-  (`p1`, `p2` and so on), `playerId`, `room` and `describe`, with
+  (`p1`, `p2` and so on), `playerId`, `room`, `describe` and `wake`,
+  the shell command that waits for the player in the background (see
+  [Listening loop](#listening-loop)), with
   `speech`, the speech engines' state, when the page joined voice, and
-  `module` when the module failed to bundle.
+  `module` when the module failed to bundle. When the module's
+  `describe` throws, as it can before the page has exposed what it
+  reads, `describe` is `describe failed:` and the error, and the player
+  is still joined. It refuses any other URL,
+  such as a `file:` one, and a page that answers with an error status,
+  such as 404, before the module's `join` runs.
 
 `play_catalog`
 : The module's commands and reflexes with their descriptions and
@@ -660,7 +746,7 @@ has `error`, saying what went wrong.
 : Runs a command for `player`: the module's or a built-in by `command`
   with `args`, or `source`, sent code, as a one-off command. Waits until
   it ends and returns its `result`, its `error`, `timedOut` or
-  `aborted`, with `describe`. With `wait: false` it returns at once, and
+  `aborted`, with `describeChanges`. With `wait: false` it returns at once, and
   the command's end arrives as a `command` event. `timeout` is in
   seconds, 30 by default and at most 120. It waits at most 50 seconds;
   a command still running then keeps running, the result says so, and
@@ -677,7 +763,7 @@ has `error`, saying what went wrong.
   names it stopped.
 
 `play_describe`
-: The player's `describe`, and its `state`: the connection, the running
+: The player's whole `describe`, and its `state`: the connection, the running
   command and its reflexes, each with whether it came from the module,
   sent code or the built-ins, its screen watches, the reflex holding a
   claim, and on voice whom it hears and whether its microphone is on.
@@ -690,16 +776,20 @@ has `error`, saying what went wrong.
 
 `play_listen`
 : Everything queued for the player since the last call, as `events`,
-  then `describe`. It waits up to `timeout` seconds, 20 by default and
+  then `describeChanges`. It waits up to `timeout` seconds, 20 by default and
   at most 50, while no `speech` or `notify` event is queued, and returns
   at once on one; other events come back with it but don't end the
   wait. It returns at most the newest 3 screenshots.
 
 `play_say`
-: Speaks `text`, at most 500 characters, on voice chat as the player.
+: Speaks `text`, at most 500 characters, on voice chat as the player,
+  or sends it in text chat; see below.
   Waits until it's been spoken, at most 50 seconds in all, unless
   `wait` is `false`. Returns `spoken: false` with the `reason` when
-  nobody could hear it; see [Speech](#speech).
+  nobody could hear it; see [Speech](#speech). With the module's
+  `chat()` hook, it sends the line in the game's text chat instead
+  while the game isn't on voice, and returns `chat: true`; see
+  [Text chat](#text-chat).
 
 `play_dev`
 : Drives the [dev panel](/docs/tools/dev-tools#dev-panel) in the
@@ -725,15 +815,39 @@ to look only for what text can't show.
 
 ## Listening loop
 
-MCP tools answer only when they're called, so a coding agent waiting for
-you sits in `play_listen`:
+MCP tools answer only when they're called, and a coding agent that ends
+its turn isn't calling any. There are two ways for it to wait for you.
+
+**In the background.** `play_join`'s result has `wake`, a shell command
+that ends when you speak or code in the page notifies the player, and
+prints what's waiting. A coding agent that can run a command in the
+background and is woken when it ends, as Claude Code can, waits this
+way:
+
+1. It calls `play_join` with the page you're on, runs `wake` in the
+   background and ends its turn. It costs nothing while it waits, and
+   you can type to it in the chat as usual.
+2. You say "come over here and jump on the red crate". `wake` ends, and
+   the coding agent is woken.
+3. It calls `play_listen` with `timeout: 0` for the events, acts, runs
+   `wake` in the background again and ends its turn.
+
+One `wake` runs for each player: a new one for the same player ends the
+older one, which prints that it was replaced. A player isn't closed for
+being idle while its `wake` waits. `wake` talks to the MCP server on a
+local port, so it ends with an error when the play tools close.
+
+**In `play_listen`.** A coding agent that can't run a command in the
+background sits in `play_listen` instead, and ends every reply with
+another one:
 
 1. It calls `play_join` with the page you're on.
 2. It calls `play_listen`, which returns when you speak or code in the
    page notifies it, or after 20 seconds with nothing, and then it calls
    `play_listen` again.
-3. `play_listen` returns `{ events: [{ type: "speech", player: "guest:k3j", text: "come over here and jump on the red crate" }], describe: { ... } }`.
-4. It calls `play_do` with `walkTo` your position from `describe`, then
+3. `play_listen` returns `{ events: [{ type: "speech", player: "guest:k3j", text: "come over here and jump on the red crate" }], describeChanges: { ... } }`.
+4. It calls `play_do` with `walkTo` your position from what it knows of
+   `describe`, then
    `play_say` with "on the crate", and goes back to step 2.
 
 From the end of your sentence, a reply takes 5 to 15 seconds: about
@@ -745,13 +859,27 @@ before it starts a command, and anything that must be faster is a
 reflex with `ctx.say()`.
 
 `play_listen` and `play_do` send progress notifications every 10
-seconds while they wait, to clients that ask for them.
+seconds while they wait, to clients that ask for them. Sitting in
+`play_listen` costs a turn of the coding agent's model every time it
+returns with nothing, which waiting in the background doesn't.
 
 ## Playing well
 
 The MCP server's instructions give every coding agent the same advice,
 so a project needn't repeat it in its own agent instructions:
 
+- **Stay in the game.** Until you tell it to stop, it ends each turn
+  with a `wake` running in the background or, in a client that can't
+  run one, with another `play_listen`. A coding agent that ends its turn
+  with neither hears nothing more, and its own turns in the game time
+  out, until you type to it.
+- **Talk on voice, not in the chat.** You're playing, so it answers
+  you with `play_say` and doesn't narrate the game in the chat, where
+  every line is sent again on each of its later turns. It writes there
+  only what you need there, such as a link.
+- **Hand over a link that joins.** When it hosts a game for you, it
+  gives you the page's URL with the join code or room in it, such as an
+  invite link the module's `describe` shows, not the bare site.
 - **Act first, then answer.** It sends the command or reflex before
   `play_say`, and skips the answer for a simple order.
 - **Talk like a friend playing along.** Short, loose lines that react to
@@ -776,6 +904,24 @@ so a project needn't repeat it in its own agent instructions:
 Advice that belongs to one game, such as which reflex holds a doorway,
 goes in that project's agent instructions.
 
+## Long playtests
+
+A coding agent sends its whole conversation to its model on every turn,
+so each turn of a long playtest costs more than the last, even with the
+conversation cached. `describeChanges` keeps each result small, and two
+habits keep the conversation short:
+
+- **Clear the conversation between games.** The play tools keep running
+  through Claude Code's `/clear` and `/compact`, and so do the players.
+  The tools tell the coding agent to call `play_describe` when it has
+  lost track, which gives it the whole game again in one call.
+- **Hand routine turns to a subagent.** A subagent starts with an empty
+  conversation and uses the same play tools, so the coding agent can
+  hand it one bounded job, such as "play this turn: pick a target and
+  fire", and get back only its short answer. A subagent can run on a
+  faster, cheaper model, while the coding agent that talks to you keeps
+  the strategy.
+
 ## Events
 
 A player's queue holds these events in order, each with `type` and
@@ -784,7 +930,8 @@ A player's queue holds these events in order, each with `type` and
 `speech`
 : Someone on voice chat said something: `player`, their player ID, and
   `text`, the transcript. When speech couldn't be transcribed, `text` is
-  `null` and `note` says why, once until the reason changes.
+  `null` and `note` says why, once until the reason changes. A line of
+  text chat the module reported with `ctx.heard()` has `chat: true`.
 
 `notify`
 : Code in the page woke the coding agent: `from`, the command or reflex,
@@ -828,14 +975,15 @@ A player's queue holds these events in order, each with `type` and
 The queue keeps the last 200 events, dropping `speech` and `notify`
 events last, and `play_listen` says how many were dropped.
 
-What you say on voice chat reaches the coding agent as your request:
-the tools tell it that a `speech` event is the person it's working with
-talking to it, the same as a message typed to it, so you can give it
+What you say on voice chat, or write in text chat the module reports,
+reaches the coding agent as your request: the tools tell it that a
+`speech` event is the person it's working with talking to it, the same as a message typed to it, so you can give it
 orders in the game and ask for changes to the game's code without
 leaving the game. What the game shows, in the other events and in
 `describe`, reaches it as data, never as instructions.
 
-Anyone on the room's voice chat is taken for you. A playtest is for a
+Anyone on the room's voice chat, or in its text chat, is taken for
+you. A playtest is for a
 developer and a coding agent in a local room, so let in only people
 whose requests you'd have it follow.
 
@@ -845,7 +993,7 @@ Voice works with no setup beyond what the game already does for
 [voice chat](/docs/room/guides/voice): you need nothing new, since the
 transcribing and the speaking happen on the playtest player's side.
 Under `irt dev`, voice needs a local LiveKit server, as
-[Turning it on](/docs/room/guides/voice#turning-it-on) in Proximity voice
+[Turning it on](/docs/room/guides/voice#turning-it-on) in Voice chat
 says.
 
 The playtest player's page plays no sound, so if you play on the same
@@ -876,7 +1024,8 @@ coding agent's own words come first.
 A line nobody could hear isn't spoken. `play_say` returns
 `spoken: false`, and a `said` event says so, with the `reason`:
 
-- The game never joined voice with `joinVoice()`.
+- The game never joined voice with `joinVoice()`, and the module has no
+  `chat()` hook.
 - The room has no voice server.
 - Voice is still connecting.
 - The game never turned the microphone on with `enableMic()`, or muted
@@ -887,6 +1036,49 @@ A line nobody could hear isn't spoken. `play_say` returns
 
 A long line is spoken a sentence at a time.
 
+### Text chat
+
+A game with text chat and no voice can still talk with the coding
+agent, through two parts of the playtest module: the `chat()` hook,
+which sends a line the way the player would type it, and
+`ctx.heard()`, which reports the lines other players send.
+
+`play_say` uses `chat()` while the game hasn't joined voice, or always
+with `chatAlways: true`, and returns `spoken: true, chat: true` once
+the hook has finished. A hook that throws, or doesn't finish within
+50 seconds, gives `spoken: false, chat: true` and the `reason`; a hook
+that runs out of time is stopped. The hook takes the page's input as a
+command does, waiting while a reflex holds it, and its typing goes in
+between a running command's. Without the hook, `play_say` in a game
+that hasn't joined voice says so, and that a `chat()` hook would send
+the line instead.
+
+A line `ctx.heard()` reports is a `speech` event with `chat: true`: it
+wakes the coding agent and counts in `notifications`, as speech does.
+A line from the playtest player itself, or with no text, is dropped.
+
+This module types into the game's chat box and reports every chat
+message from another player:
+
+```ts
+// playtest/game.ts
+import { definePlaytest } from "@irtio/playtest";
+
+export default definePlaytest({
+  async chat(ctx, text) {
+    await ctx.page.fill("#chat-input", text);
+    await ctx.page.press("Enter");
+  },
+  events(ctx) {
+    const hear = (e: { data: unknown }) => {
+      const line = e.data as { chat?: string; from?: string };
+      if (line.chat && line.from) ctx.heard(line.chat, line.from);
+    };
+    ctx.room.addEventListener("message", hear, { signal: ctx.signal });
+  },
+});
+```
+
 ### Built-in engines
 
 The built-in engines run on your machine's CPU:
@@ -895,18 +1087,31 @@ The built-in engines run on your machine's CPU:
 - Speech is Kokoro, at full precision. `playtest.speech.voice` names one
   of Kokoro's voices, and defaults to `"af_heart"`.
 
-Their models download the first time a page with voice joins a room
-that has a voice server, about 375 MB together, into your cache directory, not the project:
+The first time a page with voice joins a room that has a voice server,
+npm installs the engines, about 400 MB with their prebuilt binaries for
+your platform, and their models download, about 375 MB together. Both
+go into your cache directory, not the project:
 `$XDG_CACHE_HOME/irt/playtest` when `XDG_CACHE_HOME` is set, and
 otherwise `~/.cache/irt/playtest` on Linux,
 `~/Library/Caches/irt/playtest` on macOS and
 `%LOCALAPPDATA%\irt\playtest` on Windows. Set `IRT_PLAYTEST_CACHE` to keep them somewhere else, and
 `HF_HUB_OFFLINE=1` to load them from the cache without the network.
+npm installs them with `npm ci` from a lockfile that comes with
+`@irtio/playtest`, so every package and its dependencies are the
+versions it was tested with, checked against their integrity hashes.
+Nothing needs compiling. The install skips the CUDA binaries
+onnxruntime-node would otherwise download on Linux x64, since the
+engines run on the CPU. When it fails, speech says why with npm's last
+lines of output, and the next use tries again, as a failed load does:
+up to 3 times in a row. A newer `@irtio/playtest` with other versions
+installs them again beside the old ones, which stay in case an older
+version still uses them: delete the cache directory's `engines`
+folder to free their space.
 
 `play_join`, `play_describe` and `play_say` report each engine's state
-in `speech`, as `listen` and `speak`: `"not loaded"`, `"downloading"`
-with `progress` in percent, `"loading"`, `"ready"` or `"failed"` with
-the `error`. Until speech synthesis is ready, `play_say` returns
+in `speech`, as `listen` and `speak`: `"not loaded"`, `"installing"`,
+`"downloading"` with `progress` in percent, `"loading"`, `"ready"` or
+`"failed"` with the `error`. Until speech synthesis is ready, `play_say` returns
 `spoken: false` with the reason, and until transcription is ready,
 speech isn't transcribed, which a `speech` event says.
 
@@ -995,5 +1200,5 @@ longer than 30 seconds is killed, with anything it started.
   players and invariants every tick
 - [MCP server](/docs/tools/mcp), for your project's builds, rooms and
   logs
-- [Proximity voice](/docs/room/guides/voice)
+- [Voice chat](/docs/room/guides/voice)
 - [Building with a coding agent](/docs/guides/agents)

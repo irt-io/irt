@@ -41,6 +41,17 @@ None (`undefined`).
 `RangeError`
 : Thrown if the message is larger than 64 KB.
 
+## Description
+
+A message goes out as soon as `send()` is called. The changes room code
+makes to entities and state go out together in the state update at the
+end of the tick, or in a room without ticks once the handler yields. A
+reliable message therefore reaches each client before the state update
+with the changes made in the same tick or handler, so a client that
+gets a message about a robot's death still holds the robot's entity as
+it was before. An unreliable message sent over WebTransport has no such
+order: it can arrive before or after any state update.
+
 ## Examples
 
 ### Answering one player

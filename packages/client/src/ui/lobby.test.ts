@@ -17,7 +17,7 @@ afterEach(() => {
 
 describe("<irt-lobby>", () => {
   it("shows who is ready, counts down and fires handoff", async () => {
-    const host = createTestHost({ native: true, lobby: { minPlayers: 2, maxPlayers: 4, countdown: 3, to: { type: "match" } } }, {
+    const host = createTestHost({ lobby: { minPlayers: 2, maxPlayers: 4, countdown: 3, to: { type: "match" } } }, {
       types: { match: defineRoom({}) },
     });
     const lobby = host.room("lobby");
@@ -50,7 +50,7 @@ describe("<irt-lobby>", () => {
     await host.tick();
     await settle();
     expect(part(el, "ready").textContent).toBe("Not ready");
-    expect(names(el)).toEqual(["Player (you, leader, ready)", "Player (ready)"]);
+    expect(names(el)).toEqual(["Player ada (you, leader, ready)", "Player bob (ready)"]);
     expect(part(el, "phase").textContent).toBe("Starting in 3…");
     expect(part(el, "cancel").hidden).toBe(false);
 
@@ -65,8 +65,29 @@ describe("<irt-lobby>", () => {
     host.parent.close();
   });
 
+  it("shows a party's phase again once its people are in the match", async () => {
+    const host = createTestHost({ party: { maxPlayers: 4, countdown: 0, to: { type: "match" } } }, {
+      types: { match: defineRoom({}) },
+    });
+    const ada = await host.room("party").connect({ player: "ada" });
+    const el = document.createElement("irt-lobby");
+    document.body.append(el);
+    el.client = ada.client;
+    const handoffs: Handoff[] = [];
+    el.addEventListener("handoff", (e) => handoffs.push(e.detail));
+    part(el, "ready").click();
+    await settle();
+    await host.tick(4);
+    await settle();
+    expect(handoffs).toHaveLength(1);
+    expect(ada.client.readyState).toBe("open");
+    expect(part(el, "phase").textContent).toBe("Waiting for players");
+    expect(part(el, "phase").dataset.phase).toBe("waiting");
+    host.parent.close();
+  });
+
   it("shows why a handoff failed", async () => {
-    const host = createTestHost({ native: true, lobby: { maxPlayers: 4, countdown: 0, to: { type: "nowhere" } } });
+    const host = createTestHost({ lobby: { maxPlayers: 4, countdown: 0, to: { type: "nowhere" } } });
     const ada = await host.room("lobby").connect({ player: "ada" });
     const el = document.createElement("irt-lobby");
     document.body.append(el);

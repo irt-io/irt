@@ -44,7 +44,7 @@ After a run, the client shows the player's rank this week and the two players ei
 // my-rank.ts
 import { dataClient } from "@irtio/client";
 
-const laps = dataClient().leaderboard("laps");
+const laps = dataClient("https://rooms.irt.io/my-game/").leaderboard("laps");
 
 export async function showRank() {
   const near = await laps.around({ period: "week" });

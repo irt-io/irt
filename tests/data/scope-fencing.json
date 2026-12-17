@@ -1,0 +1,22 @@
+{
+  "name": "scope room: a write from an older generation of the room than one that has written is refused, before its version is checked",
+  "config": {"collections": {"chunks": {"scope": "room"}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "at": 1793966400000, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1}, "expect": {"ok": true, "result": {"id": "c", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 2}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 2, "version": 7}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "new", "value": 2}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.delete", "collection": "chunks", "id": "c"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "not an id", "value": 2}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "c"}, "expect": {"ok": true, "result": {"id": "c", "value": 1, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 3, "version": 1}, "expect": {"ok": true, "result": {"id": "c", "version": 2}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 3, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 4, "version": 2}, "expect": {"ok": true, "result": {"id": "c", "version": 3}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 2, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 5}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r2", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1}, "expect": {"ok": true, "result": {"id": "c", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 5000}, "request": {"op": "entry.put", "collection": "chunks", "id": "c", "value": 1}, "expect": {"ok": true, "result": {"id": "c", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 3, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "c"}, "expect": {"ok": true, "result": {"id": "c", "value": 4, "meta": {}, "score": null, "owner": null, "version": 3, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 4, "incarnation": 1000}, "request": {"op": "entry.delete", "collection": "chunks", "id": "gone"}, "expect": {"ok": true, "result": {"deleted": false}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 3, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "gone", "value": 1}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 3, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "gone"}, "expect": {"ok": true, "result": null}}
+  ]
+}

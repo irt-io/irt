@@ -26,4 +26,6 @@ it.skipIf(!hasImage())("sweeps only the voice test's containers whose run has en
   } finally {
     execFileSync("docker", ["rm", "-f", live, stale], { stdio: "ignore" });
   }
-});
+  // Each docker call writes to disks the CI runners share, and under load six of them have taken
+  // over a minute.
+}, 180_000);

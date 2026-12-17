@@ -39,7 +39,7 @@ The player sees "Starting the room" while a hibernated room wakes, and an error 
 // join-screen.ts
 import { IrtError, RoomClient } from "@irtio/client";
 
-const client = new RoomClient("main", { timeout: 20_000 });
+const client = new RoomClient("https://rooms.irt.io/my-game/main", { timeout: 20_000 });
 client.addEventListener("waking", () => console.log("Starting the room"));
 try {
   const room = await client.ready;

@@ -31,6 +31,7 @@ beforeAll(stubDialog);
 
 beforeEach(() => {
   localStorage.clear();
+  sessionStorage.clear();
   history.replaceState(null, "", "/play");
 });
 
@@ -115,12 +116,12 @@ describe("<irt-room-panel>", () => {
     client.emit("change", client.entries[1], ["connected"]);
     client.emit("join", client.entries[2]);
     await settle();
-    expect(players(panel)).toEqual(["player you: Alice (you)", "player away: Bob (away)", "player: Player"]);
+    expect(players(panel)).toEqual(["player you: Alice (you)", "player away: Bob (away)", "player: Player x"]);
 
     client.entries.splice(1, 1);
     client.emit("leave", { player: "bob" });
     await settle();
-    expect(players(panel)).toEqual(["player you: Alice (you)", "player: Player"]);
+    expect(players(panel)).toEqual(["player you: Alice (you)", "player: Player x"]);
   });
 
   it("stops following a client it was given before", async () => {
@@ -163,7 +164,7 @@ describe("<irt-room-panel>", () => {
     history.replaceState(null, "", "/play?screen=tv-1&mode=duel&code=OLDOLD#top");
     await settle();
     expect(panel.link).toBe(`${location.origin}/play?mode=duel&room=duel-7`);
-    expect(part(panel.invite, "code").textContent).toBe("duel-7");
+    expect(part(panel.invite, "code-row").hidden).toBe(true);
   });
 
   it("joins by code from the form, in any case", async () => {
@@ -285,13 +286,26 @@ describe("<irt-room-panel>", () => {
     expect(client.statuses).toEqual([{ name: "Alice" }, { name: "Alice" }]);
   });
 
-  it("keeps the name under the project's slug from the page's irt-project tag when it has no project attribute", () => {
-    const meta = document.createElement("meta");
-    meta.name = "irt-project";
-    meta.content = "https://rooms.irt.io/dots/";
-    document.head.append(meta);
-    onTestFinished(() => meta.remove());
+  it("keeps this tab's name when another tab saves one, and starts a new tab with the last one saved", async () => {
+    const panel = mount();
+    part<HTMLInputElement>(panel, "name").value = "Bob";
+    part<HTMLFormElement>(panel, "name-form").requestSubmit();
+    // Another tab of the same browser saves its name.
+    localStorage.setItem("irt.name.demo", "Carol");
+    const client = new FakeClient();
+    client.entries = [{ player: "alice", name: "", status: null, connected: true }];
+    panel.client = client.asClient();
+    client.open();
+    await settle();
+    client.reopen();
+    expect(client.statuses).toEqual([{ name: "Bob" }, { name: "Bob" }]);
+    sessionStorage.clear();
+    expect(mount().playerName).toBe("Carol");
+  });
+
+  it("keeps the name under the project's slug from its project attribute", () => {
     const panel = document.createElement("irt-room-panel");
+    panel.setAttribute("project", "https://rooms.irt.io/dots/");
     document.body.append(panel);
     part<HTMLInputElement>(panel, "name").value = "Alice";
     part<HTMLFormElement>(panel, "name-form").requestSubmit();

@@ -19,13 +19,23 @@
   td.n { text-align: right; }
   pre { margin: 0; white-space: pre-wrap; word-break: break-all; }
   .err { color: #d33; }
+  button { font: inherit; margin: 8px 0; }
 </style>
 </head>
 <body>
-<nav><h1>Rooms</h1><div id="rooms" class="muted">none running</div></nav>
-<main id="room"><p class="muted">Pick a room. Rooms appear when a client connects.</p></main>
+<nav><h1>Rooms</h1><div id="rooms" class="muted">none yet</div><h1 style="margin-top:20px">Data</h1><div id="data" class="muted">none yet</div></nav>
+<main id="room"><p class="muted">Pick a room. Rooms appear when a client connects, and stay listed once they hibernate.</p></main>
 <script>
 const api = location.pathname.replace(/\/?$/, "/");
+// Rooms that aren't running change only when they wake, so they're listed again every few seconds.
+const STORED_EVERY = 5000;
+let stored = { at: 0, rooms: [] };
+// A failed wake's reason, by room, shown until the room is picked again or wakes.
+const wakeErrors = new Map();
+// The room whose stored state is on the page, which is fetched again only after a wake, and
+// that state, whose recording and alarms' distances are drawn again each refresh.
+let shownStored = "";
+let storedShown;
 let picked = decodeURIComponent(location.hash.slice(1));
 
 function el(tag, text, cls) {
@@ -54,43 +64,197 @@ function wrap(node) {
 
 const json = (v) => el("pre", JSON.stringify(v, null, 1));
 
-function section(title, body) {
-  return [el("h2", title), body];
-}
-
 async function get(path) {
   const r = await fetch(api + path, { cache: "no-store" });
-  if (!r.ok) throw new Error((await r.json()).error?.message ?? r.statusText);
+  if (!r.ok) {
+    const body = await r.json().catch(() => ({}));
+    throw Object.assign(new Error(body.detail ?? body.error?.message ?? r.statusText), { status: r.status });
+  }
   return r.json();
 }
 
-function showRooms(rooms) {
+// Running rooms, and the rooms kept that aren't running: hibernated, or stopped from an error.
+function showRooms(running, kept) {
   const box = document.getElementById("rooms");
   box.replaceChildren();
-  box.className = rooms.length ? "" : "muted";
-  if (!rooms.length) box.textContent = "none running";
-  for (const r of rooms) {
-    const key = `${r.project}/${r.id}`;
+  const live = new Set(running.map((r) => `${r.project}/${r.id}`));
+  const all = [
+    ...running.map((r) => ({ key: `${r.project}/${r.id}`, note: `${r.status}, ${r.connections} connected, tick ${r.tick}` })),
+    ...kept.filter((r) => !live.has(`${r.project}/${r.id}`)).map((r) => ({ key: `${r.project}/${r.id}`, note: r.status })),
+  ].sort((a, b) => (a.key < b.key ? -1 : 1));
+  box.className = all.length ? "" : "muted";
+  if (!all.length) box.textContent = "none yet";
+  for (const r of all) {
     const a = el("a");
-    a.href = `#${encodeURIComponent(key)}`;
-    a.className = key === picked ? "on" : "";
-    a.append(el("div", key), el("small", `${r.status}, ${r.connections} connected, tick ${r.tick}`));
+    a.href = `#${encodeURIComponent(r.key)}`;
+    a.className = r.key === picked ? "on" : "";
+    a.append(el("div", r.key), el("small", r.note));
     box.append(a);
   }
 }
 
+async function keptRooms() {
+  if (Date.now() - stored.at >= STORED_EVERY) stored = { at: Date.now(), rooms: (await get("stored")).rooms };
+  return stored.rooms;
+}
+
+function showProjects(projects) {
+  const box = document.getElementById("data");
+  box.replaceChildren();
+  box.className = projects.length ? "" : "muted";
+  if (!projects.length) box.textContent = "none yet";
+  for (const p of projects) {
+    const a = el("a", p);
+    a.href = `#data/${encodeURIComponent(p)}`;
+    a.className = picked === `data/${p}` ? "on" : "";
+    box.append(a);
+  }
+}
+
+function showData(project, d) {
+  document.getElementById("room").replaceChildren(
+    el("h1", `${project} data`),
+    el("div", "player data and collection entries, most recently updated first; bytes values show their length", "muted"),
+    ...section(`Player data (${d.players.length})`, table(["player", "key", "version", "value"], d.players.map((r) => [r.player, r.key, r.version, json(r.value)]))),
+    ...section(
+      `Collections and leaderboards (${d.entries.length})`,
+      table(["collection", "part", "id", "owner", "score", "meta", "value"], d.entries.map((r) => [r.collection, r.part, r.id, r.owner ?? "", r.score ?? "", json(r.meta), json(r.value)])),
+    ),
+  );
+}
+
+const MB = 1024 * 1024;
+
+const profileTable = (profile) => {
+  const phases = Object.entries(profile ?? {});
+  return phases.length
+    ? table(["phase", "count", "p50", "p95", "max", "total"], phases.map(([p, s]) => [p, s.count, s.p50, s.p95, s.max, s.total]))
+    : el("p", "no samples yet", "muted");
+};
+
+function seconds(s) {
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+}
+
+function fromNow(at) {
+  const s = Math.round((at - Date.now()) / 1000);
+  return s >= 0 ? `in ${seconds(s)}` : `${seconds(-s)} ago`;
+}
+
+// Earliest first, as room.alarms lists them; the unnamed alarm's name is "".
+function alarmsSection(alarms) {
+  if (alarms === null) return section("Alarms", el("p", "the room state doesn't decode, so its alarms can't be read", "err"));
+  return section(
+    "Alarms",
+    alarms.length
+      ? table(["name", "at", "due"], alarms.map((a, i) => [a.name === "" ? "(unnamed)" : a.name, new Date(a.at).toLocaleString(), `${fromNow(a.at)}${i === 0 ? " (next)" : ""}`]))
+      : el("p", "none set", "muted"),
+  );
+}
+
+function hooksSection(hooks) {
+  const ran = Object.entries(hooks ?? {});
+  return section("Lifecycle hooks, last run (ms)", ran.length ? table(["hook", "took"], ran) : el("p", "none run since irt dev's room host started", "muted"));
+}
+
+// A recording is irt dev's, so it goes on through hibernations; the button is one element,
+// moved into each render, so a click isn't lost to the page redrawing every second.
+const recordButton = el("button");
+let recordFor = "";
+// The last finished recording of each room, and a failed start or stop's reason.
+const recorded = new Map();
+const recordErrors = new Map();
+recordButton.onclick = async () => {
+  const key = recordFor;
+  const stopping = recordButton.dataset.recording === "1";
+  recordButton.disabled = true;
+  try {
+    const res = await fetch(`${api}rooms/${key.split("/").map(encodeURIComponent).join("/")}/profile/recording`, { method: stopping ? "DELETE" : "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) recordErrors.set(key, body.detail ?? res.statusText);
+    else {
+      recordErrors.delete(key);
+      if (stopping) recorded.set(key, body);
+      else recorded.delete(key);
+    }
+  } catch (e) {
+    recordErrors.set(key, `irt dev didn't answer: ${e.message ?? e}`);
+  } finally {
+    recordButton.disabled = false;
+  }
+  shownStored = "";
+  void refresh();
+};
+
+function recordSection(key, recording) {
+  recordFor = key;
+  recordButton.dataset.recording = recording ? "1" : "";
+  recordButton.textContent = recording ? "Stop recording" : "Record";
+  const shown = recording ?? recorded.get(key);
+  const note = recording
+    ? `recording since ${new Date(recording.startedAt).toLocaleTimeString()}, ${seconds(Math.round(recording.duration / 1000))} so far`
+    : shown
+      ? `last recording: ${seconds(Math.round(shown.duration / 1000))} from ${new Date(shown.startedAt).toLocaleTimeString()}`
+      : "Record profiles the room until you stop it, through hibernations, with percentiles over the whole recording";
+  return section("Profile recording (ms)", [
+    recordButton,
+    ...(recordErrors.has(key) ? [el("p", recordErrors.get(key), "err")] : []),
+    el("div", note, "muted"),
+    ...(shown ? [profileTable(shown.profile)] : []),
+  ]);
+}
+
+// One element moved into each render, as the record button is.
+const deleteButton = el("button", "Delete room");
+let deleteFor = "";
+const deleteErrors = new Map();
+deleteButton.onclick = async () => {
+  const key = deleteFor;
+  if (!confirm(`Delete ${key} and its room state? Its connections reconnect, to a new room if the project lets clients create rooms.`)) return;
+  deleteButton.disabled = true;
+  try {
+    const res = await fetch(`${api}rooms/${key.split("/").map(encodeURIComponent).join("/")}/delete`, { method: "POST" });
+    if (res.ok) {
+      deleteErrors.delete(key);
+      // Clients reconnecting may create the room again, which the list then shows as new.
+      if (picked === key) location.hash = "";
+    } else deleteErrors.set(key, (await res.json().catch(() => ({}))).detail ?? res.statusText);
+  } catch (e) {
+    deleteErrors.set(key, `irt dev didn't answer: ${e.message ?? e}`);
+  } finally {
+    deleteButton.disabled = false;
+  }
+  wakeErrors.delete(key);
+  stored.at = 0;
+  shownStored = "";
+  void refresh();
+};
+
+function deleteSection(key) {
+  deleteFor = key;
+  return [deleteButton, ...(deleteErrors.has(key) ? [el("p", `Delete failed: ${deleteErrors.get(key)}`, "err")] : [])];
+}
+
+function section(title, body) {
+  return [el("h2", title), ...(Array.isArray(body) ? body : [body])];
+}
+
 function showRoom(r) {
   const main = document.getElementById("room");
-  const phases = Object.entries(r.profile ?? {});
+  const held = r.kinds.reduce((n, k) => n + k.bytes, 0);
   main.replaceChildren(
     el("h1", `${r.project}/${r.id}`),
     el("div", `generation ${r.generation}, ${r.status}, tick ${r.tick} at ${r.tickRate} Hz`, "muted"),
+    ...deleteSection(`${r.project}/${r.id}`),
     ...section(
-      "Tick profile, last second (ms)",
-      phases.length
-        ? table(["phase", "count", "p50", "p95", "max", "total"], phases.map(([p, s]) => [p, s.count, s.p50, s.p95, s.max, s.total]))
-        : el("p", "no samples yet", "muted"),
+      `Entities by kind: ${(held / MB).toFixed(2)} MB of the ${r.maxRoomState / MB} MB the room's size holds`,
+      table(["kind", "count", "bytes"], r.kinds.map((k) => [k.kind, k.count, k.bytes])),
     ),
+    ...section("Tick profile, last second (ms)", profileTable(r.profile)),
+    ...hooksSection(r.hooks),
+    ...recordSection(`${r.project}/${r.id}`, r.recording),
+    ...alarmsSection(r.alarms),
     ...section("Connections", table(["id", "player", "meta"], r.connections.map((c) => [c.id, c.player, json(c.meta)]))),
     ...section("room.state", json(r.state)),
     ...section("Private state", table(["player", "state"], Object.entries(r.private).map(([p, s]) => [p, json(s)]))),
@@ -105,18 +269,91 @@ function showRoom(r) {
   );
 }
 
+// The parts of a stored room's page that change while it's hibernated: its recording, and how
+// far away its alarms are.
+function storedLive(r, recording) {
+  const live = el("div");
+  live.id = "live";
+  live.append(...hooksSection(r.hooks), ...recordSection(`${r.project}/${r.id}`, recording), ...alarmsSection(r.alarms));
+  return live;
+}
+
+async function refreshStored(r) {
+  const res = await fetch(`${api}rooms/${encodeURIComponent(r.project)}/${encodeURIComponent(r.id)}/profile/recording`, { cache: "no-store" });
+  const recording = res.ok ? await res.json() : null;
+  document.getElementById("live")?.replaceWith(storedLive(r, recording));
+}
+
+// A room that isn't running, as stored, which nothing changes until it wakes.
+function showStored(r) {
+  storedShown = r;
+  const main = document.getElementById("room");
+  const key = `${r.project}/${r.id}`;
+  const wake = el("button", "Wake");
+  wake.onclick = async () => {
+    wake.disabled = true;
+    const res = await fetch(`${api}rooms/${encodeURIComponent(r.project)}/${encodeURIComponent(r.id)}/wake`, { method: "POST" });
+    if (res.ok) {
+      wakeErrors.delete(key);
+      // The wake answers once it's begun, so this watches it end, for a room whose code fails on wake.
+      for (let i = 0; i < 50; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if ((await get("rooms")).rooms.some((x) => `${x.project}/${x.id}` === key && x.status === "active")) break;
+        if ((await get("stored")).rooms.some((x) => `${x.project}/${x.id}` === key && x.status === "stopped")) {
+          wakeErrors.set(key, "the room stopped as it woke; its error is in irt dev's log");
+          break;
+        }
+      }
+    } else wakeErrors.set(key, (await res.json().catch(() => ({}))).detail ?? res.statusText);
+    stored.at = 0;
+    shownStored = "";
+    void refresh();
+  };
+  const wakeError = wakeErrors.has(key) ? [el("p", `Wake failed: ${wakeErrors.get(key)}`, "err")] : [];
+  const saved = r.savedAt === null ? "no room state saved yet" : `room state as saved at tick ${r.tick}, ${new Date(r.savedAt).toLocaleString()}: ${(r.bytes / MB).toFixed(2)} MB of the ${r.maxRoomState / MB} MB the room's size holds`;
+  main.replaceChildren(
+    el("h1", `${r.project}/${r.id}`),
+    el("div", `generation ${r.generation}, ${r.status}; ${saved}. Read-only: waking the room runs it from this state.`, "muted"),
+    wake,
+    ...wakeError,
+    ...deleteSection(key),
+    storedLive(r, r.recording),
+    ...(r.savedAt === null
+      ? []
+      : [
+          ...section("room.state", json(r.state)),
+          ...section("Private state", table(["player", "state"], Object.entries(r.private).map(([p, s]) => [p, json(s)]))),
+          ...section(`Entities (${r.entities.length})`, table(["id", "kind", "owner", "values"], r.entities.map((e) => [e.id, e.hidden ? `${e.kind} (hidden: no client is sent it)` : e.kind, e.owner ?? "room", json(e.values)]))),
+        ]),
+  );
+}
+
 async function refresh() {
   try {
     const { rooms } = await get("rooms");
-    showRooms(rooms);
-    if (picked) showRoom(await get(`rooms/${picked.split("/").map(encodeURIComponent).join("/")}`));
+    showRooms(rooms, await keptRooms());
+    showProjects((await get("data")).projects);
+    const room = picked.split("/").map(encodeURIComponent).join("/");
+    if (picked.startsWith("data/")) showData(picked.slice(5), await get(`data/${encodeURIComponent(picked.slice(5))}`));
+    else if (picked && rooms.some((r) => `${r.project}/${r.id}` === picked)) {
+      shownStored = "";
+      showRoom(await get(`rooms/${room}`));
+    } else if (picked && shownStored !== picked) {
+      showStored(await get(`rooms/${room}/stored`));
+      shownStored = picked;
+    } else if (picked && storedShown && `${storedShown.project}/${storedShown.id}` === picked) await refreshStored(storedShown);
   } catch (e) {
-    document.getElementById("room").replaceChildren(el("p", String(e.message ?? e), "err"));
+    shownStored = "";
+    // A room whose state doesn't decode can still be deleted.
+    const room = e.status === 422 && picked && !picked.startsWith("data/") ? deleteSection(picked) : [];
+    document.getElementById("room").replaceChildren(el("p", String(e.message ?? e), "err"), ...room);
   }
 }
 
 addEventListener("hashchange", () => {
   picked = decodeURIComponent(location.hash.slice(1));
+  wakeErrors.clear();
+  shownStored = "";
   void refresh();
 });
 setInterval(refresh, 1000);

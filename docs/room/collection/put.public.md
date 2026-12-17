@@ -43,6 +43,9 @@ put(entry)
   `once` Optional
   : A key that makes the write safe to repeat, as for [`PlayerData.set()`](/docs/room/player-data/set).
 
+  `files` Optional
+  : The entry's files, by file field: a `Uint8Array` of at most 32 MB, or the field's `maxBytes`, puts a new file, and a file of the entry's from [`get()`](/docs/room/collection/get) or [`list()`](/docs/room/collection/list) keeps it. A field left out has no file after the put. Without `files`, the entry keeps the files it has.
+
 ### Return value
 
 A `Promise` that resolves with `{ id, version }`.
@@ -55,14 +58,25 @@ The promise rejects with a [`DataError`](/docs/room/data-error) whose `code` is,
 : Rejects with this if the entry doesn't have the `version` given.
 
 `E_QUOTA`
-: Rejects with this if the collection holds 1,000,000 entries.
+: Rejects with this if the collection holds 1,000,000 entries, or a new file would take the project past 20 GB of files in the region.
+
+`E_INVALID`
+: Rejects with this if a file is over its field's `maxBytes`, a field isn't one the collection declares, or a kept file isn't the entry's own in that field.
+
+`E_LIMIT`
+: Rejects with this if the room is over its 200 data calls a second or 64 at once.
+
+`E_UNAVAILABLE`
+: Rejects with this if storage refused a new file or didn't take it within 60 seconds.
 
 `E_UNKNOWN`
 : Rejects with this if the collection isn't declared in the live build, or is the wrong kind for the call.
 
 ## Description
 
-`put()` replaces the whole entry and keeps its `created` time: `meta`, `score` and `owner` left out become empty. So pass `owner` on every `put()` of an entry a player owns, or the entry loses its owner, and with it its place in that player's lists.
+`put()` replaces the whole entry and keeps its `created` time: `meta`, `score` and `owner` left out become empty. So pass `owner` on every `put()` of an entry a player owns, or the entry loses its owner, and with it its place in that player's lists. Files are the exception: a `put()` without `files` keeps them.
+
+Each new file in `files` is put before the entry, one at a time, as a data call of its own, the room then sending its bytes straight to storage over its outbound network. If the entry's write then fails, as with `E_VERSION`, the files it put are deleted later. A file the put replaces or drops can still be read for an hour.
 
 ## Examples
 

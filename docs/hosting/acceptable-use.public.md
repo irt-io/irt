@@ -2,7 +2,7 @@
 title: Acceptable use
 description: What IRT may be used for, what it may not, and how to report abuse.
 section: Hosting
-order: 7
+order: 9
 ---
 
 IRT is for games and interactive apps. This policy applies to everything

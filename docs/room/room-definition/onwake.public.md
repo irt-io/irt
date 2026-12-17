@@ -31,7 +31,7 @@ defineRoom({
   : The milliseconds from `savedAt` to now, never negative.
 
   `reason`
-  : What woke the room: `"connect"` (a connection), `"api"` (a server API call), `"alarm"` (its alarm was due) or `"message"` (a held connection of a sleeping room sent something or closed).
+  : What woke the room: `"connect"` (a connection), `"api"` (a server API call), `"alarm"` (one of its alarms was due) or `"message"` (a held connection of a sleeping room sent something or closed).
 
   `slept`
   : `true` when the room went to sleep, so its connections are back in [`room.connections`](/docs/room/room/connections).
@@ -45,11 +45,11 @@ None, or a `Promise`. The room starts once `onWake()` has run, or once the promi
 
 ### Exceptions
 
-If `onWake()` throws, or its promise rejects, the room stops and its connections close with close code 4007.
+If `onWake()` throws, or its promise rejects, the room stops; see [Hook errors](/docs/room/room-definition#hook-errors).
 
 ## Description
 
-Room state comes back as it was saved: entities, `room.state`, private state, the tick, the alarm, bans and bots. What wasn't room state doesn't, so `onWake()` rebuilds it:
+Room state comes back as it was saved: entities, `room.state`, private state, the tick, the alarms, bans and bots. What wasn't room state doesn't, so `onWake()` rebuilds it:
 
 - [`room.data`](/docs/room/room/data) is new: what the definition's [`data`](/docs/room/room-definition/data) returned, or `{}`.
 - A replay recording stopped at hibernation; start it again here.

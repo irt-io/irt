@@ -9,7 +9,9 @@ This page builds the runners game from
 [Engines and frameworks](/docs/client/guides/engines) in 3D with
 Three.js. It imports `shared.ts` from that page; read its
 [Connecting](/docs/client/guides/engines#connecting) and
-[Teardown](/docs/client/guides/engines#teardown) sections first.
+[Teardown](/docs/client/guides/engines#teardown) sections first, and
+[Loading the engine](/docs/client/guides/engines#loading-the-engine) for
+a page with no build, like the one `irt init` makes.
 
 The room's world is flat, in `x` and `y`. The scene puts it on the
 ground plane: a runner at room `(x, y)` stands at `(x, 0, y)` in Three.js,
@@ -17,14 +19,14 @@ and its `angle` turns it about the vertical axis.
 
 ```ts
 // arena.ts
-import { reloadForNewBuild, RoomClient } from "@irtio/client";
+import { type Prediction, reloadForNewBuild, RoomClient } from "@irtio/client";
 import { joinVoice } from "@irtio/client/voice";
 import * as THREE from "three";
 import { type Input, Runner, schema, stepper } from "./shared.js";
 
 
-export function startArena(parent: HTMLElement, roomId: string, show: (status: string) => void) {
-  const room = new RoomClient(roomId, { schema });
+export function startArena(parent: HTMLElement, roomUrl: URL, show: (status: string) => void) {
+  const room = new RoomClient(roomUrl, { schema });
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setSize(parent.clientWidth, parent.clientHeight);
@@ -76,19 +78,37 @@ export function startArena(parent: HTMLElement, roomId: string, show: (status: s
   ];
 
   const keys = new Set<string>();
-  const down = (e: KeyboardEvent) => keys.add(e.key);
+  // A tap released between two samples is never held at one, so presses wait for the next sample.
+  const pressed = new Set<string>();
+  const down = (e: KeyboardEvent) => {
+    keys.add(e.key);
+    pressed.add(e.key);
+  };
   const up = (e: KeyboardEvent) => keys.delete(e.key);
+  const held = (key: string) => keys.has(key) || pressed.has(key);
   addEventListener("keydown", down);
   addEventListener("keyup", up);
 
-  const me = room.predict(stepper, {
-    find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
-    sample: (): Input => ({
-      dx: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
-      dy: (keys.has("ArrowDown") ? 1 : 0) - (keys.has("ArrowUp") ? 1 : 0),
-    }),
-  });
   const others = room.interpolate(Runner, ["x", "y", "angle"]);
+  // predict() throws until the client is ready, so the prediction is made in ready.then()
+  let me: Prediction<Input, typeof Runner> | undefined;
+  room.ready.then(
+    () => {
+      me = room.predict(stepper, {
+        find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
+        sample: (): Input => {
+          const input: Input = {
+            dx: (held("ArrowRight") ? 1 : 0) - (held("ArrowLeft") ? 1 : 0),
+            dy: (held("ArrowDown") ? 1 : 0) - (held("ArrowUp") ? 1 : 0),
+          };
+          pressed.clear();
+          return input;
+        },
+      });
+    },
+    // The close listener has reported it
+    () => {},
+  );
 
   const ground = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   const raycaster = new THREE.Raycaster();
@@ -99,6 +119,7 @@ export function startArena(parent: HTMLElement, roomId: string, show: (status: s
     pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     raycaster.setFromCamera(pointer, camera);
     if (!raycaster.ray.intersectPlane(ground, hit)) return;
+    if (!me) return;
     const at = me.render(["x", "y"]);
     for (const r of room.entities.mine(Runner)) {
       r.angle = Math.atan2(hit.z - at.y, hit.x - at.x);
@@ -118,6 +139,7 @@ export function startArena(parent: HTMLElement, roomId: string, show: (status: s
   });
 
   renderer.setAnimationLoop(() => {
+    if (!me) return;
     const local = me.render(["x", "y"]);
     for (const r of room.entities.all(Runner)) {
       const mesh = meshes.get(r.id);
@@ -144,7 +166,7 @@ export function startArena(parent: HTMLElement, roomId: string, show: (status: s
     renderer.domElement.removeEventListener("pointermove", aim);
     removeEventListener("keydown", down);
     removeEventListener("keyup", up);
-    me.stop();
+    me?.stop();
     room.close();
     await voice.disconnect();
     for (const mesh of meshes.values()) scene.remove(mesh);
@@ -167,7 +189,9 @@ import { IrtError } from "@irtio/client";
 import { startArena } from "./arena.js";
 
 const status = document.querySelector("#status")!;
-const arena = startArena(document.querySelector("#game")!, new URLSearchParams(location.search).get("room") ?? "arena", (s) => {
+// The room ID from the page's query, as a room URL under the project URL
+const roomUrl = new URL(new URLSearchParams(location.search).get("room") ?? "arena", "https://rooms.irt.io/my-game/");
+const arena = startArena(document.querySelector("#game")!, roomUrl, (s) => {
   status.textContent = s;
 });
 
@@ -204,8 +228,12 @@ How it fits together:
   its right, as the camera does, so a speaker on the right of the screen
   is heard on the right.
 - **The buy button checks `readyState`.** A call throws before the
-  client is first ready and rejects while it reconnects, so the button
-  does nothing until the room is open.
+  client is first ready, and one made while it reconnects waits to be
+  sent once it's back, so the button does nothing until the room is
+  open rather than queue a purchase the player can't see.
+- **The prediction waits for `ready`.** `predict()` throws before the
+  client is ready, so it's made in `room.ready.then(...)`, and the
+  animation loop and the aim handler do nothing until it exists.
 - **Teardown frees GPU memory.** Removing a mesh from the scene doesn't
   free its geometry or material; the shared ones are disposed once, in
   `stop()`, with the renderer.

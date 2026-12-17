@@ -56,7 +56,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Settings = entity("settings", { volume: "u8", coins: "u32" }, { writable: ["volume"] });
 const schema = defineSchema({ private: Settings });
 
-const room = await connect("lobby", { schema });
+const room = await connect("https://rooms.irt.io/my-game/lobby", { schema });
 
 export function setVolume(volume: number): void {
   try {

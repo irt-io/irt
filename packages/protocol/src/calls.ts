@@ -70,6 +70,11 @@ export interface CallOptions {
   timeout?: number;
   /** Rejects the call with an AbortError when aborted; the room may still run it. */
   signal?: AbortSignal;
+  /**
+   * Whether a call made while the client reconnects waits to be sent once it's open again, rather
+   * than failing at once. Default true, or the connection's `calls.wait`.
+   */
+  wait?: boolean;
 }
 
 /** A declared call as a client calls it: its args, if it takes any, then options. */
@@ -134,7 +139,6 @@ function parser(fields: Readonly<Record<string, ArgType | BoundedString>>): (raw
     for (const [field, type, max] of entries) {
       if (!Object.hasOwn(raw, field)) throw new TypeError(`${field} is missing; it must be ${expected(type)}`);
       const v = coerce(type, (raw as Record<string, unknown>)[field], field, max);
-      if ((type === "f32" || type === "f64" || type === "angle") && !Number.isFinite(v)) throw new RangeError(`${field} must be a finite number`);
       args.push([field, v]);
     }
     // fromEntries defines own properties, so a field named __proto__ can't set the prototype.

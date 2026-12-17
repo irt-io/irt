@@ -82,14 +82,24 @@ const stepper = defineStepper<{ jump: boolean }>({
   },
 });
 
-const room = await connect("rooftops", { schema });
+const room = await connect("https://rooms.irt.io/my-game/rooftops", { schema });
 const keys = new Set<string>();
-addEventListener("keydown", (e) => keys.add(e.key));
+// A tap released between two samples is never held at one, so presses wait for the next sample.
+const pressed = new Set<string>();
+addEventListener("keydown", (e) => {
+  keys.add(e.key);
+  pressed.add(e.key);
+});
 addEventListener("keyup", (e) => keys.delete(e.key));
+const held = (key: string) => keys.has(key) || pressed.has(key);
 
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Runner)].find((runner) => runner.owner === r.player),
-  sample: () => ({ jump: keys.has(" ") }),
+  sample: () => {
+    const input = { jump: held(" ") };
+    pressed.clear();
+    return input;
+  },
 });
 me.onEvent(Landed, {
   predict: (land) => console.log(`thud at ${land.speed.toFixed(1)} m/s`),

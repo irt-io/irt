@@ -3,7 +3,7 @@ import type { RoomCloseEvent, RoomOpenEvent } from "../events.js";
 import type { PresenceEntry } from "../presence.js";
 import { resolveProject } from "../url.js";
 import { type AnyClient, displayName, frame, IrtElement, isRecord, listen, NAME_LIMIT } from "./base.js";
-import { defaultFindLabels, type FindLabels, findActions, RoomFinder, type RoomJoinDetail, target } from "./find.js";
+import { defaultFindLabels, type FindLabels, findActions, RoomFinder, type RoomJoinDetail } from "./find.js";
 import { defaultInviteLabels, type Invite, type InviteLabels } from "./invite.js";
 import "./invite.js";
 
@@ -166,10 +166,15 @@ export class RoomPanel extends IrtElement<RoomPanelLabels> {
     return this.invite.link;
   }
 
-  /** The local player's name, kept per project in localStorage. */
+  /**
+   * The local player's name, kept per project. Each tab keeps its own in sessionStorage, so a name
+   * typed in another tab doesn't rename this tab's player; the last one typed in any tab, kept in
+   * localStorage, is a new tab's.
+   */
   get playerName(): string {
     try {
-      return localStorage.getItem(this.#nameKey()) ?? "";
+      const key = this.#nameKey();
+      return sessionStorage.getItem(key) ?? localStorage.getItem(key) ?? "";
     } catch {
       return "";
     }
@@ -182,11 +187,12 @@ export class RoomPanel extends IrtElement<RoomPanelLabels> {
 
   /** Keyed by the project's slug, from the panel's project URL, else its client's. */
   #nameKey(): string {
-    let slug: string;
+    const project = this.getAttribute("project") ?? this.#client?.project;
+    let slug = "";
     try {
-      slug = resolveProject(target(this).project).slug;
+      if (project) slug = resolveProject(project).slug;
     } catch {
-      slug = this.#client?.project ?? "";
+      // A project attribute that isn't a URL keeps the name unkeyed until it's fixed.
     }
     return `irt.name.${slug}`;
   }
@@ -207,6 +213,7 @@ export class RoomPanel extends IrtElement<RoomPanelLabels> {
     this.find<HTMLInputElement>("name").value = name;
     this.#savedName = name;
     try {
+      sessionStorage.setItem(this.#nameKey(), name);
       localStorage.setItem(this.#nameKey(), name);
     } catch {
       // Blocked storage; #savedName still reaches the room through presence, until a reload.

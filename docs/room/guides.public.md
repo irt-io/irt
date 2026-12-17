@@ -36,8 +36,14 @@ Each guide explains one part of the [Room API](/docs/room) with a working room: 
 [Physics](/docs/room/guides/physics)
 : Simulate rigid bodies and characters with Rapier 2D or 3D, stepped by the room and predicted on the client.
 
+[Many moving entities](/docs/room/guides/many-entities)
+: Measure what thousands of moving entities cost, and sync what they intend rather than where they are to fit a room's CPU and each client's bandwidth.
+
 [Bots](/docs/room/guides/bots)
 : Add players the room drives itself, which give their seat to a person who joins a full room.
+
+[Spectators](/docs/room/guides/spectators)
+: Seat the first players to join and let everyone after them watch, from a link with the room's ID.
 
 [Replays and clips](/docs/room/guides/replays)
 : Record a room tick by tick, keep its best moments as clips and play them back.
@@ -45,5 +51,5 @@ Each guide explains one part of the [Room API](/docs/room) with a working room: 
 [Lobbies and parties](/docs/room/guides/lobbies)
 : Gather players in a lobby, hand them off to a room of another type and keep a party together.
 
-[Proximity voice](/docs/room/guides/voice)
+[Voice chat](/docs/room/guides/voice)
 : Let each listener hear the closest speakers they can see.

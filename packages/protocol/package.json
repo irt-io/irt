@@ -1,6 +1,6 @@
 {
   "name": "@irtio/protocol",
-  "version": "5.1.0",
+  "version": "5.6.0",
   "description": "Wire formats shared by IRT rooms and clients.",
   "license": "MIT",
   "repository": {

@@ -32,13 +32,13 @@ export default defineRoom({ schema, tickRate: 30, stepper, history: [poses] /* .
 ```
 
 After each tick's state update, the room copies those fields of every
-entity of the kind into a ring of recent ticks. Only `bool` and number
-fields can be recorded. Record what a hit check reads, usually the
+entity of the kind into a ring of recent ticks. Only `bool`, number and
+`quat` fields can be recorded. Record what a hit check reads, usually the
 position and maybe a rotation, and not the rest: each field costs memory
 for every entity of the kind. A rewind between ticks interpolates every
-number field, integer types included, so record fields that move
-continuously; a discrete number such as a team reads as 1.5 at the tick
-it changes from 1 to 2, unless you round it.
+number field, integer types included, and every `quat` field, so record
+fields that move continuously; a discrete number such as a team reads
+as 1.5 at the tick it changes from 1 to 2, unless you round it.
 
 `room.rewind(history, tick)` returns the entities as that tick's state
 update sent them, as a `ReadonlyMap` from entity ID to a frozen object
@@ -46,7 +46,7 @@ holding `id` and the recorded fields:
 
 - A tick with a fraction interpolates between the two recorded ticks
   either side, as `room.interpolate()` does on the client: number fields
-  linearly, `angle` fields the short way round, and `bool` fields take
+  linearly, `angle` and `quat` fields the short way round, and `bool` fields take
   the earlier tick's value. An entity recorded at only one of the two,
   because it was created or deleted between them, gives its values
   there.
@@ -184,12 +184,18 @@ what was on screen when the player clicked. It fires toward a click:
 import { connect } from "@irtio/client";
 import { type Input, Player, schema, stepper } from "./shared.js";
 
-const room = await connect("pit-1", { schema });
+const room = await connect("https://rooms.irt.io/my-game/pit-1", { schema });
 const UNIT = 32;
 
 const keys = new Set<string>();
-addEventListener("keydown", (e) => keys.add(e.key));
+// A tap released between two samples is never held at one, so presses wait for the next sample.
+const pressed = new Set<string>();
+addEventListener("keydown", (e) => {
+  keys.add(e.key);
+  pressed.add(e.key);
+});
 addEventListener("keyup", (e) => keys.delete(e.key));
+const held = (key: string) => keys.has(key) || pressed.has(key);
 let clicked: { x: number; y: number } | undefined;
 addEventListener("pointerdown", (e) => (clicked = { x: e.clientX / UNIT, y: e.clientY / UNIT }));
 
@@ -197,9 +203,10 @@ const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Player)].find((p) => p.owner === r.player),
   sample: (prediction): Input => {
     const input: Input = {
-      dx: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
-      dy: (keys.has("ArrowDown") ? 1 : 0) - (keys.has("ArrowUp") ? 1 : 0),
+      dx: (held("ArrowRight") ? 1 : 0) - (held("ArrowLeft") ? 1 : 0),
+      dy: (held("ArrowDown") ? 1 : 0) - (held("ArrowUp") ? 1 : 0),
     };
+    pressed.clear();
     const at = prediction.entity;
     if (clicked && at && (clicked.x !== at.x || clicked.y !== at.y)) input.fire = { x: clicked.x - at.x, y: clicked.y - at.y };
     clicked = undefined;
@@ -364,7 +371,12 @@ export default defineRoom({
 Walls and other fixed bodies don't move, so their present is their
 past: to stop shots at walls, cast against the room's own world with
 `stepper.rapierWorld(room.entities)!.castRay(ray, maxToi, true)` and
-count a player hit only if it's nearer than the wall. In 2D, `castRay()`
+count a player hit only if it's nearer than the wall.
+
+A target that turns, such as a crate whose body's `rotation` is its `q`
+field, is cast against at its rotation when `q` is recorded in the
+history too and `castRay()` gets `(c) => c.q` as its fifth argument.
+In 2D, `castRay()`
 takes poses of `x`, `y` and an optional `angle`, as the
 [physics reference](/docs/room/physics-sdk#castray) shows.
 
@@ -504,13 +516,315 @@ Rewind in `onTick()`, not in the stepper: a reckon tick usually falls
 after the newest recorded tick, so the rewind reads the present, which
 the stepper is still moving.
 
+A kind the client draws with
+[`prediction.draw()`](/docs/client/prediction/draw) is on both timelines
+at once: members of the shooter's prediction bubble, such as a crate it
+pushes, on the shooter's, and the rest on the room's. The room rewinds a
+kind one way, and doesn't know which entities the shooter drew where.
+Rewound to `viewTick`, a member is off by about a round trip; rewound to
+`reckonTick`, the rest are. Rewind such a kind to `viewTick` when shots
+mostly hit what the shooter isn't touching, as in most games.
+
+## Targets on moving platforms
+
+A player riding a moving platform, such as a lift, is on both timelines
+too. The shooter's client [reckons the platform](/docs/client/guides/prediction#riding-moving-platforms)
+on its own timeline and draws the interpolated rider moved by how far
+the reckoned platform is ahead of the interpolated one, so the rider
+stands on it. Rewound to `viewTick` alone, the rider is where the
+platform carried them a round trip earlier, and a shot at them misses by
+the platform's movement over the round trip.
+
+Check the shot as the shooter's client draws the rider: record the
+platform's pose in a history and move the rewound rider by the
+platform's offset between the two timelines, in `onTick()`:
+
+```ts nocheck
+const riders = room.rewind(poses, conn.viewTick);
+const ahead = room.rewind(lifts, conn.reckonTick);
+const behind = room.rewind(lifts, conn.viewTick);
+for (const past of riders.values()) {
+  const on = room.entities.get(past.id)?.on;
+  // Drawn moved with the reckoned lift it stands on
+  const dy = on && ahead.has(on) && behind.has(on) ? ahead.get(on)!.y - behind.get(on)!.y : 0;
+  if (Math.abs(past.y + dy - aim.y) < 0.5) room.broadcast({ type: "hit", target: past.id });
+}
+```
+
+The sample moves the rider by the whole offset whenever it stands on
+the lift. The client eases that offset in and out over a moment as the
+rider lands and leaves, so a shot in that moment can be off by part of
+it. To match it, ease the offset the same way in the room, from a
+field the step sets when the rider lands, recorded in the history too.
+
+In a schema that [holds inputs](/docs/client/guides/prediction#predicting-other-players),
+a client can reckon other players instead of interpolating them. Then
+riders are on the shooter's timeline with the lift, and need no offset:
+rewind both kinds to `connection.reckonTick`, as for
+[Reckoned targets](#reckoned-targets).
+
+A stepper can't make this check: it has no history, and on the client
+it steps the room's latest state, not the poses the shooter drew. A hit
+the step emits as a
+[predicted event](/docs/client/guides/prediction#predicted-events) is
+checked against the present on both sides, so its `confirm` and
+`reject` say what the room's step found, not what `onTick()` decides
+with the rewind. Send the result of `onTick()`'s check to the shooter
+as a message, or as room state such as the target's health, and draw
+the hit from that.
+
+## Slow projectiles
+
+A shot that flies, such as a bullet a player can dodge, hits over many
+ticks rather than at the tick it was fired. How to compensate depends
+on where the shooter's client draws the bullet.
+
+A bullet the room creates in `onTick()` reaches the shooter's client as
+any entity does and is drawn interpolated, on the same late timeline as
+the targets. The shooter then sees bullet and targets as the room had
+them at the same tick, so check each tick's flight against the present,
+with no rewind. To make up for the time the shot took to arrive, start
+the bullet as far along its path as it would have flown since the
+shooter fired: `room.tick - viewTick` ticks of flight.
+
+A bullet the stepper creates as a
+[predicted spawn](/docs/client/guides/prediction#predicted-spawns) is
+drawn by the shooter's client from the moment of firing, on the
+shooter's own timeline, while the targets stay behind. Rewind each tick
+of its flight by the shooter's lag when they fired, so it meets targets
+where the shooter's screen shows them:
+
+```ts nocheck
+const Bullet = entity("bullet", {
+  shooter: "string",
+  x: "f32",
+  y: "f32",
+  vx: "f32",
+  vy: "f32",
+  ttl: "u16",
+});
+// The shooter's lag at the shot, kept in room state but sent to nobody
+const Lag = entity("lag", { ticks: "f32" }, { hidden: true });
+
+// In onTick(), for each bullet, with its lag
+const from = { x: b.x, y: b.y };
+b.x += b.vx * dt;
+b.y += b.vy * dt;
+for (const target of room.rewind(poses, room.tick - lag.ticks).values()) {
+  if (crosses(from, b, target)) hit(target);
+}
+```
+
+Keep the lag in room state, not in `room.data`, so a bullet in flight
+survives hibernation, and in a hidden kind, or another place clients
+aren't sent, rather than a field of the bullet, which would send every
+player each shooter's latency. Take it from the input's
+`connection.viewTick`, or the context's `viewTick` for a shot sent in a
+message or a call. The room clamps a rewind to `MAX_REWIND_MS` behind
+it, so a lag never reaches further back than that, however long the
+bullet flies. A target is hit where the shooter saw it, which can be a
+little behind cover the target has already reached on its own screen;
+cap the lag you keep, such as at 150 ms, when a long compensation feels
+unfair to the target.
+
+## Fairness between fast and slow players
+
+A rewind settles a shot against what the shooter saw. An exchange
+between two players, such as two fighters kicking at once or two
+players grabbing the same item, is settled by whose action comes first
+in the room, and the round trip moves that. A player sees the room
+about half a round trip late, and an input lands at the tick it was sent
+for, [the lead](/docs/client/guides/prediction#the-lead) ahead of the
+room's clock, which grows by half the round trip too. Between a player
+on a 10 ms round trip and one on 150 ms, the same reaction to the same
+thing on screen lands in the room up to 140 ms apart, more than 8 ticks
+at 60 ticks a second. Where the first action wins, as in a grab, the
+faster player has the edge; where acting later wins, as with a kick that
+beats one already under way, the slower one does.
+
+There are two ways to even it out, one for exchanges room code decides
+and one for exchanges the stepper decides.
+
+### Deciding by view tick
+
+An exchange decided in `onTick()`, a call or a message can compare the
+actions' view ticks instead of when they arrived. A view tick is when,
+on the player's own screen, they acted, so two players who react to the
+same thing equally fast act at the same view tick, whatever their round
+trips. The slower player's action arrives later, so hold the first claim
+for a few ticks before deciding. In this arena, the player who saw a
+power-up and grabbed it first gets it:
+
+```ts
+// grab.ts
+import { call, CallRejected, defineCalls, defineRoom, defineSchema, entity, string } from "@irtio/room";
+
+const PowerUp = entity("powerup", { slot: "string", since: "u32", heldBy: "string" }, { key: "slot" });
+// The claim waiting to be decided, kept in room state but sent to nobody
+const Claim = entity("claim", { slot: "string", player: "string", viewTick: "f64", decideAt: "u32" }, { key: "slot", hidden: true });
+const schema = defineSchema({ entities: [PowerUp, Claim], calls: defineCalls({ grab: call({ slot: string(16) }) }) });
+
+const TICK_RATE = 20;
+// How many ticks a claim waits for a slower player's
+const WINDOW = 3;
+
+export default defineRoom({
+  schema,
+  tickRate: TICK_RATE,
+  onCreate({ room }) {
+    room.entities.create(PowerUp, { slot: "centre", since: room.tick });
+  },
+  calls: {
+    grab({ slot }, { room, connection, viewTick }) {
+      const item = room.entities.get(PowerUp, slot);
+      if (!item || item.heldBy) throw new CallRejected("the power-up is gone");
+      // A view tick from before the power-up appeared counts as when it appeared
+      const seen = Math.max(viewTick, item.since);
+      const claim = room.entities.get(Claim, slot);
+      if (!claim) room.entities.create(Claim, { slot, player: connection.player, viewTick: seen, decideAt: room.tick + WINDOW });
+      else if (seen < claim.viewTick) Object.assign(claim, { player: connection.player, viewTick: seen });
+    },
+  },
+  onTick({ room }) {
+    for (const claim of [...room.entities.all(Claim)]) {
+      if (room.tick < claim.decideAt) continue;
+      const item = room.entities.get(PowerUp, claim.slot);
+      if (item) item.heldBy = claim.player;
+      room.entities.delete(claim);
+    }
+  },
+});
+```
+
+The window is how much later a slower player's claim can arrive and
+still win. A claim is decided in the third `onTick()` after it arrives,
+100 to 150 ms later at 20 ticks a second depending on when in the tick
+it came, which covers round trips up to about that much longer than the
+first claimant's. A claim that arrives after the window is decided loses,
+whatever its view tick. Two claims at the same view tick go to the one
+that arrived first. A view tick is the client's report, so a modified
+client can claim to have acted earlier than it did, but by no more than
+the window, and no earlier than the power-up appeared.
+
+Equal view ticks for equal reactions hold for what the client draws at
+its interpolation time. A new entity is in the client's `room.entities`
+at least a tick and 50 ms before its view tick reaches the tick the
+entity appeared at, so a client that draws it as soon as it arrives lets
+its player react before then. Such reactions, faster than about 100 ms,
+count as `since` and fall back to arrival order. A player on a
+connection with jitter interpolates further back, and so reports a
+slightly earlier view tick for the same reaction.
+
+### Holding back the fast player's input
+
+An exchange the stepper decides, such as two kicks that meet in the
+step, can't wait: the room applies each input at its tick. Where an
+exchange must be even, as in a fighting game, hold the faster player's
+inputs back by the difference of round trips. The faster player sees the
+opponent's action half that difference sooner and their reaction lands
+half of it sooner, so holding it back by the whole difference lands the
+same reaction from both players at the same tick. When the duel's
+`start` call begins a round, the room works out each fighter's delay, in
+ticks, from [`connection.rtt`](/docs/room/connection/rtt), and gives it
+to that player alone in their private state:
+
+```ts
+// duel.ts
+import { call, CallRejected, defineCalls, defineRoom, defineSchema, defineStepper, entity } from "@irtio/room";
+
+export const Fighter = entity("fighter", { owner: "string", kicking: "bool" }, { key: "owner" });
+export const Match = entity("match", { fighting: "bool" });
+// Each player's own delay, in private state, so no player learns the other's round trip
+export const Seat = entity("seat", { delay: "u8" });
+export const schema = defineSchema({ state: Match, private: Seat, entities: [Fighter], calls: defineCalls({ start: call() }) });
+export type Input = { kick: boolean };
+
+export const stepper = defineStepper<Input>({
+  step(world, inputs) {
+    // Kicks meet here: the one applied at the earlier tick lands first
+    for (const fighter of world.all(Fighter)) fighter.kicking = inputs.get(fighter.owner)?.kick ?? false;
+  },
+});
+
+const TICK_RATE = 60;
+// The longest round trip a client may report, so a player can't hold their opponent back further
+const MAX_RTT = 250;
+
+export default defineRoom({
+  schema,
+  tickRate: TICK_RATE,
+  stepper,
+  onJoin(conn, { room }) {
+    // The first two players fight; everyone else watches
+    if (!room.entities.get(Fighter, conn.player) && [...room.entities.all(Fighter)].length < 2) {
+      room.entities.create(Fighter, { owner: conn.player });
+    }
+  },
+  calls: {
+    start(_args, { room }) {
+      if (room.state.fighting) throw new CallRejected("the round has started");
+      // Set only between rounds: a delay that changes mid-round drops or holds up a press
+      const fighters = [...room.connections.values()].filter((c) => room.entities.get(Fighter, c.player));
+      const rtt = (c: (typeof fighters)[number]) => Math.min(c.rtt ?? 0, MAX_RTT);
+      const slowest = Math.max(0, ...fighters.map(rtt));
+      for (const c of fighters) room.private(c).delay = Math.round((slowest - rtt(c)) / (1000 / TICK_RATE));
+      room.state.fighting = true;
+      // Set fighting back to false when the round ends
+    },
+  },
+});
+```
+
+The client keeps its inputs in a queue and sends each one `delay` samples
+after it was made, with idle inputs while the queue fills:
+
+```ts
+// duel-client.ts
+import { connect } from "@irtio/client";
+import { Fighter, type Input, schema, stepper } from "./duel.js";
+
+const room = await connect("https://rooms.irt.io/my-game/duel-1", { schema });
+let kick = false;
+addEventListener("keydown", (e) => {
+  if (e.key === " ") kick = true;
+});
+
+const queue: Input[] = [];
+room.predict(stepper, {
+  find: (r) => r.entities.get(Fighter, r.player),
+  sample: (): Input => {
+    queue.push({ kick });
+    kick = false;
+    const delay = room.private.delay;
+    while (queue.length > delay + 1) queue.shift();
+    return queue.length > delay ? queue.shift()! : { kick: false };
+  },
+});
+```
+
+The price is the delay itself: the faster player's own presses show
+`delay` ticks late, the input delay fighting games give both players.
+Use it only where an exchange must be even, not in a game where a
+responsive feel matters more.
+
+The hold-back is voluntary: the client holds its own inputs, so a
+modified client can skip the queue and keep its edge. The round trips
+are the clients' reports too, so cap them, as `MAX_RTT` does: a player
+who reports a long round trip delays their opponent's presses, never
+their own. And the delay is an estimate. `connection.rtt` is the lowest
+recent round trip, while the lead follows the longest of the last few,
+and a player's view of the room lags by its interpolation delay, which
+grows with jitter. On a connection with jitter, the slower player sees
+and lands a little later than the delay allows for, and some of the edge
+remains.
+
 ## What the room keeps
 
 - **How far back.** A view tick is never more than `MAX_REWIND_MS`
   (1000 ms) behind the room; the room clamps it. A history keeps that
   many ticks plus two: 22 ticks at 20 ticks a second, 62 at 60, 122 at 120.
 - **Memory.** Each recorded entity costs 8 bytes per field per kept
-  tick, plus about 128 bytes. Three fields at 60 ticks a second is 536
+  tick, 32 for a `quat`, plus about 128 bytes. Three fields at 60 ticks a second is 536
   bytes an entity, so 1000 players take about half a megabyte. A room's
   histories together are capped at 8 MB (`MAX_HISTORY`). Over it, the
   room logs an error once and new entities aren't recorded, so they're

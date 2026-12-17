@@ -17,6 +17,19 @@ export interface Drift {
   verdict: DriftVerdict;
 }
 
+/** A running summary of the mispredictions of a prediction's bubble's members, with its size. */
+export interface BubbleDrift extends Drift {
+  /** The bubble's members now, roots aside. */
+  members: number;
+  /** The most members over about the last second of live steps. */
+  membersPeak: number;
+  /**
+   * `diverging` when a member was drawn more than `bubbleTolerance` off lately, that is when
+   * `peak` is over it; `jitter` when members mispredicted by less; `matched` when they didn't.
+   */
+  verdict: DriftVerdict;
+}
+
 /** Seconds over which `rate` and `average` forget. */
 const TIME_CONSTANT = 0.5;
 /** What's left of `peak` after a second. */
@@ -43,13 +56,15 @@ export class DriftTracker {
   /** The room tick the rest were folded or decayed to; 0 before the first replay. */
   private tick = 0;
 
-  /** Adds a replay of `tick` that found `fields` different, the largest by `size`; none for a match. */
-  fold(tick: number, tickRate: number, fields: readonly string[], size: number): void {
+  /**
+   * Adds a replay of `tick` that found `fields` different, the largest by `size`; none for a
+   * match. `missed` is a miss with no fields, as of entities alone.
+   */
+  fold(tick: number, tickRate: number, fields: readonly string[], size: number, missed = fields.length > 0): void {
     // The ticks since the last replay, before this one, were matched.
     if (this.tick > 0) [this.rate, this.average, this.peak] = this.decayed(tick - 1, tickRate);
     this.tick = Math.max(this.tick, tick);
     const alpha = 1 - Math.exp(-1 / (TIME_CONSTANT * tickRate));
-    const missed = fields.length > 0;
     this.rate += ((missed ? 1 : 0) - this.rate) * alpha;
     this.average += (size - this.average) * alpha;
     this.peak = Math.max(size, this.peak * PEAK_PER_SECOND ** (1 / tickRate));

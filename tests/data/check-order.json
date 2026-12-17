@@ -14,6 +14,7 @@
     {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "mine", "owner": "bob", "order": "best"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
     {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.list", "collection": "mine", "owner": "bob"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
     {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "unknown"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.purge", "player": "bob", "once": "k"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
     {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "player.get", "player": "ada", "key": "settings", "pad": "$fill:131072"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}}
   ]
 }

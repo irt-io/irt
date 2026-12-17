@@ -29,7 +29,7 @@ An integer from 1 to 120, the ticks per second. Without one, the room has no tic
 
 Give a room a `tickRate` when it simulates: something changes every moment whether or not players act, as in physics, movement that clients predict or interpolate, or a timer counted in ticks.
 
-Leave it out when the room only changes because a player did something, as in a board, card or turn-based game, a chat or a shared editor. A room without ticks sends what its code changed as soon as that code yields, so a move reaches the other players one round trip after the player made it, and it costs nothing while nothing happens. Its [`room.tick`](/docs/room/room/tick) stays 0 and [`room.tickRate`](/docs/room/room/tickrate) is 0.
+Leave it out when the room only changes because a player did something, as in a board, card or turn-based game, a chat or a shared editor. A room without ticks sends what its code changed as soon as that code yields, so a move reaches the other players one round trip after the player made it, and it costs nothing while nothing happens. Under a steady stream of writes it sends at most one update every 16 milliseconds, gathering what changed since, and holds the replies to the calls that changed it for that update; a write after a quiet spell still goes out at once. Its [`room.tick`](/docs/room/room/tick) stays 0 and [`room.tickRate`](/docs/room/room/tickrate) is 0.
 
 Ticks run with a fixed timestep, `1 / tickRate` seconds, which `onTick()` and the stepper get as `dt`. After a stall a room runs at most 4 ticks to catch up and drops the rest. Ticks stop while the room is hibernated.
 

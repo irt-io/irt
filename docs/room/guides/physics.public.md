@@ -15,32 +15,81 @@ stepper rebuilds from them, or restores from room state on wake.
 Install the package and the one engine your game uses:
 
 ```sh
-npm install @irtio/physics @dimforge/rapier2d-compat   # or @dimforge/rapier3d-compat
+npm install @irtio/physics @dimforge/rapier2d-compat@0.21.0   # or @dimforge/rapier3d-compat@0.21.0
 ```
+
+The package takes exactly that version of Rapier as a peer dependency:
+another version fails to install, or leaves the package running on a
+Rapier it wasn't built for.
+
+A page with no build step, such as the one `irt init` writes, gets the
+stepper from irt.io, as it gets the client. Add it to the page's import
+map:
+
+```html
+<script type="importmap">
+  {
+    "imports": {
+      "@irtio/client": "https://irt.io/client/5.js",
+      "@irtio/physics/rapier2d": "https://irt.io/physics/5/rapier2d.js"
+    }
+  }
+</script>
+```
+
+The module the room and the page share then imports
+`@irtio/physics/rapier2d` in both places: the room from npm, which
+`irt build` bundles, and the page from irt.io. Write it as JavaScript in
+the site's directory, and import `defineSchema()` and `entity()` from
+`@irtio/client`, which the page can load, rather than `@irtio/room`.
+For 3D, map `@irtio/physics/rapier3d` to
+`https://irt.io/physics/5/rapier3d.js`. `irt init --template physics`
+scaffolds a project wired this way, with a predicted character.
+
+`physics/5/` is the latest 5.x version, as `client/5.js` is. To keep
+the page's Rapier exactly the room's after a release, so prediction
+steps the same engine, load the exact version `npm ls @irtio/physics`
+shows, such as `https://irt.io/physics/5.5.0/rapier2d.js`, which never
+changes.
 
 Import `@irtio/physics/rapier2d` or `@irtio/physics/rapier3d`. Each loads
 only its own engine, and games that don't import either ship none of it.
 Rapier is compiled to WebAssembly and inlined in the package, so it works
 in any bundler and in the room host with no setup, but it adds over a
 megabyte, gzipped, to a client that imports it. The import finishes
-loading Rapier before your code runs.
+loading Rapier before your code runs, with a top-level `await`, so a
+bundler must target ES2022 or later: in Vite, `build.target: "es2022"`,
+as the [Vite and SvelteKit](/docs/hosting/vite) page shows.
+
+A page built with a bundler, such as Vite, imports it from npm like any
+package; see [Sites](/docs/hosting/sites#adding-a-site). Room code
+needs nothing more: `irt build` bundles it with its dependencies.
 
 ## Bodies
 
 `physics({ gravity, bodies })` returns a stepper. Each `body(kind, ...)`
-gives entities of a kind a body, posed by fields with fixed names:
+gives entities of a kind a body, posed by fields with fixed names; a 3D
+rotation is the `quat` field that `body()`'s `rotation` option names:
 
 | | 2D | 3D |
 |---|---|---|
 | Position, required | `x`, `y` | `x`, `y`, `z` |
-| Rotation | `angle` | `qx`, `qy`, `qz`, `qw` |
+| Rotation | `angle` | a `quat` field, such as `q` with `rotation: "q"` |
 | Velocity, dynamic bodies only | `vx`, `vy` | `vx`, `vy`, `vz` |
 | Angular velocity, dynamic bodies only | `spin` | `wx`, `wy`, `wz` |
 
+```ts nocheck
+const Crate = entity("crate", { x: "f32", y: "f32", z: "f32", q: "quat" });
+
+body(Crate, { type: "dynamic", rotation: "q", colliders: () => RAPIER.ColliderDesc.cuboid(0.5, 0.5, 0.5) });
+```
+
 The 2D `angle` must be an `angle` field, so `interpolate()` turns it the
-short way round; the other fields must be `f32` or `f64`. A kind without
-rotation fields gets a
-body that doesn't rotate. A dynamic body's velocity is kept in the
+short way round, as it does a `quat`; the other fields must be `f32` or
+`f64`. A kind with no `rotation` option can instead hold a 3D rotation
+in four `f32` fields `qx`, `qy`, `qz`, `qw`, which step the same, but
+`interpolate()` blends those one by one, which can turn the long way. A
+kind without rotation fields gets a body that doesn't rotate. A dynamic body's velocity is kept in the
 Rapier world and saved with it, so declare velocity fields only when
 clients need them, such as to predict a dynamic body; they add bytes to
 every state update while the body moves. On other body types those
@@ -104,9 +153,9 @@ export const stepper = physics<Input>({
       player: (h) => h.owner,
       character: (c) => c.enableSnapToGround(0.1),
       control({ entity: hero, move }, input, dt) {
-        if (!input) return;
-        hero.vy = input.jump && hero.grounded ? 9 : hero.vy - 20 * dt;
-        hero.grounded = move(input.dx * 6 * dt, hero.vy * dt);
+        // No input is a player standing still, and gravity applies either way
+        hero.vy = input?.jump && hero.grounded ? 9 : hero.vy - 20 * dt;
+        hero.grounded = move((input?.dx ?? 0) * 6 * dt, hero.vy * dt);
         if (hero.grounded && hero.vy < 0) hero.vy = 0;
       },
     }),
@@ -145,18 +194,28 @@ The client predicts its own hero and interpolates the rest:
 import { connect } from "@irtio/client";
 import { Crate, Hero, type Input, schema, stepper } from "./shared.js";
 
-const room = await connect("yard-1", { schema });
+const room = await connect("https://rooms.irt.io/my-game/yard-1", { schema });
 
 const keys = new Set<string>();
-addEventListener("keydown", (e) => keys.add(e.key));
+// A tap released between two samples is never held at one, so presses wait for the next sample.
+const pressed = new Set<string>();
+addEventListener("keydown", (e) => {
+  keys.add(e.key);
+  pressed.add(e.key);
+});
 addEventListener("keyup", (e) => keys.delete(e.key));
+const held = (key: string) => keys.has(key) || pressed.has(key);
 
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Hero)].find((h) => h.owner === r.player),
-  sample: (): Input => ({
-    dx: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
-    jump: keys.has(" "),
-  }),
+  sample: (): Input => {
+    const input: Input = {
+      dx: (held("ArrowRight") ? 1 : 0) - (held("ArrowLeft") ? 1 : 0),
+      jump: held(" "),
+    };
+    pressed.clear();
+    return input;
+  },
 });
 const heroes = room.interpolate(Hero, ["x", "y"]);
 const crates = room.interpolate(Crate, ["x", "y", "angle"]);
@@ -217,7 +276,17 @@ Each tick, on the room, the stepper:
    input for the tick. `input` is undefined when the player sent none or
    the kind has no `player`.
 3. Steps the Rapier world, unless every body sleeps and nothing was
-   moved or woken, so a settled pile of crates costs almost nothing.
+   moved, made or reshaped, so a settled pile of crates costs a check of
+   each body's sleep state per tick, about 30 to 50 ns a body, instead
+   of a step. A body that room code wakes counts as awake: pass `true`
+   for `wakeUp` when applying an impulse or force or setting a velocity
+   from `onTick()` or a call, as a pool cue does. Without it, a sleeping
+   body stays asleep, as in Rapier. Before `@irtio/physics` 5.6, a wake
+   from room code is ignored while every body sleeps, so a build needs
+   5.6 for it.
+   Then it clears every force added with `addForce()` since the last
+   step, so a force acts in one step, whether `control` or `onTick()`
+   added it.
 4. Writes the pose, and the velocity fields if declared, of every body
    that moved into its entity. Writing a field its current value records
    nothing, so sleeping bodies send nothing.
@@ -231,6 +300,124 @@ entity leaves a client's view and comes back, so look it up each time
 rather than keeping it. To check a shot against where the shooter saw
 its target, cast against rewound poses with `castRay()`; see
 [Lag compensation](/docs/room/guides/lag-compensation#with-physics).
+
+## Game rules in the step
+
+Rules that follow from movement, such as picking up a star, a hit or a
+score, show a round trip late when `onTick()` applies them, since the
+client doesn't predict `onTick()`. Put them in the step to predict
+them. A body's `control` can't apply them: it gets its own entity and
+the Rapier world, but not the room's entities, so it can't delete a
+star, emit an event or write another entity.
+
+`physics()` returns an ordinary stepper object, so make one of your own
+that spreads it and replaces `step()` with one that runs the physics
+step first and then the rules. The room and the client both run it:
+
+```ts
+// stars.ts
+import { defineSchema, entity } from "@irtio/room";
+import { body, physics, type PhysicsStepper, RAPIER } from "@irtio/physics/rapier2d";
+
+export const Ground = entity("ground", { x: "f32", y: "f32" });
+export const Star = entity("star", { x: "f32", y: "f32" });
+export const Dude = entity("dude", { owner: "string", x: "f32", y: "f32", vy: "f32", grounded: "bool", score: "u16" });
+export const schema = defineSchema({ entities: [Ground, Star, Dude] });
+
+export interface Input {
+  dx: number;
+  jump: boolean;
+}
+
+const bodies = physics<Input>({
+  gravity: { x: 0, y: -20 },
+  bodies: [
+    body(Ground, { type: "fixed", colliders: () => RAPIER.ColliderDesc.cuboid(30, 0.5) }),
+    body(Dude, {
+      type: "character",
+      colliders: () => RAPIER.ColliderDesc.capsule(0.3, 0.4),
+      player: (d) => d.owner,
+      control({ entity: dude, move }, input, dt) {
+        dude.vy = input?.jump && dude.grounded ? 9 : dude.vy - 20 * dt;
+        dude.grounded = move((input?.dx ?? 0) * 6 * dt, dude.vy * dt);
+        if (dude.grounded && dude.vy < 0) dude.vy = 0;
+      },
+    }),
+  ],
+});
+
+export const stepper: PhysicsStepper<Input> = {
+  ...bodies,
+  step(world, inputs, dt, tick) {
+    bodies.step(world, inputs, dt, tick);
+    // Stars have no body, so a pickup is a distance check against this tick's poses
+    for (const star of [...world.all(Star)]) {
+      const dude = [...world.all(Dude)].find((d) => Math.hypot(star.x - d.x, star.y - d.y) < 0.8);
+      if (!dude) continue;
+      world.delete(star);
+      dude.score += 1;
+    }
+  },
+};
+```
+
+Pass this `stepper` to `defineRoom()` and to `room.predict()`. Spreading
+keeps the physics stepper's other members, which the room, the client
+and `@irtio/testing` call when a stepper has them: `parseInput()`,
+`save()`, `load()` and `release()`; `touching()`, `disturbed()` and
+`attached()`, which build the
+[prediction bubble](/docs/client/guides/prediction#prediction-bubble);
+`status()`, which `<irt-drift>` shows; and `rapierWorld()`, `bodyOf()`
+and `entityOf()` for queries. Each keeps its state per `world`, so the
+copy and the original share it.
+
+The rules see the poses this tick's physics step wrote, as `onTick()`
+does. What they write follows the order in
+[How a tick runs](#how-a-tick-runs): a pose field written by a rule,
+such as a respawn's, moves the body at the start of the next step, and
+an entity a rule deletes loses its body then. On the client, a
+deletion hides the entity until the next replay, as any step's does;
+see [Predicted spawns](/docs/client/guides/prediction#predicted-spawns).
+For an effect to play once, such as a pickup sound, emit an event; see
+[Predicted events](/docs/client/guides/prediction#predicted-events).
+
+A test checks that the star is picked up on the room, and that the
+prediction made the same pickup:
+
+```ts
+// stars.test.ts
+import { defineRoom } from "@irtio/room";
+import { testRoom } from "@irtio/testing";
+import { expect, test } from "vitest";
+import { Dude, Ground, schema, Star, stepper } from "./stars.js";
+
+const yard = defineRoom({
+  schema,
+  tickRate: 30,
+  stepper,
+  onCreate({ room }) {
+    room.entities.create(Ground, { y: -0.5 });
+    room.entities.create(Star, { x: 3, y: 0.7 });
+  },
+  onJoin(conn, { room }) {
+    room.entities.create(Dude, { owner: conn.player, y: 1 });
+  },
+});
+
+test("a dude runs into a star and scores, as its prediction did", async () => {
+  const t = testRoom(yard);
+  const alice = await t.connect({ player: "alice" });
+  const me = alice.predict(stepper, {
+    find: (r) => [...r.entities.all(Dude)].find((d) => d.owner === r.player),
+    sample: () => ({ dx: 1, jump: false }),
+  });
+  await t.host.tick(30);
+
+  expect([...t.live.entities.all(Star)]).toHaveLength(0);
+  expect([...t.live.entities.all(Dude)][0]!.score).toBe(1);
+  expect(me.mispredictions).toBe(0);
+});
+```
 
 ## Shapes that change
 
@@ -314,20 +501,46 @@ the client predicts its own body with
 
 On the client the stepper keeps a Rapier world for the prediction:
 
-- The predicted entity gets its real body type and runs `control`.
+- Each root of the prediction, the entities its `find` returns, gets its
+  real body type and runs `control`. Return every body the player's
+  input drives from `find`: one left out runs its `control` only on the
+  room, and the stepper warns once in the console naming it.
 - Every other body of a `dynamic` kind is a dynamic proxy. It's posed
   where it would be at the tick being predicted: its last pose the
   client received, carried on at its velocity fields if its kind has
   them, or else at the velocity between its last two poses, and at rest
   when its last update didn't move it. In 2D its angle is extrapolated
-  too; in 3D its rotation isn't. From there the steps carry it on, so
+  too; in 3D its rotation isn't, and it turns from there at its spin
+  fields' rate. From there the steps carry it on, so
   it falls, bounces and takes hits as on the room, until the room's
   state arrives and the prediction replays, which poses it again.
   [`prediction.reckon()`](/docs/client/guides/prediction#reckoning-remote-entities)
   draws it from there. Give a dynamic kind `vx` and `vy` fields (and
   `vz` in 3D) so a proxy starts from the room's velocity.
-- Every `kinematic` body with no `player` runs `control`, as on the
-  room, from the room's last state.
+- A dynamic body the room has asleep sleeps on the client too, the
+  predicted body included: one whose pose the last update didn't change
+  and whose velocity fields are 0. So the client steps only what moves:
+  its own body, what that touches and what the room has moving. Contact
+  with an awake body wakes a sleeping one, as on the room, and so does
+  an update that moves it. In `control`, pass `true` for `wakeUp` when
+  applying an impulse or force, or setting a velocity, so a sleeping
+  predicted body moves as the room's does. A kind
+  without velocity fields counts as asleep once its pose has been the
+  same for 2 ticks, so a slow mover can sleep until the next update
+  moves it.
+- Every `dynamic` or `kinematic` body with no `player` runs `control`,
+  as on the room, from the room's last state, with `input` undefined.
+- In a room whose schema lists input fields in
+  [`held`](/docs/room/defineschema), every other player's body runs
+  `control` with that player's held input: the last input the room
+  sent, assumed held until it sends another. A `dynamic` one is posed
+  as a proxy first; a `character` or `kinematic` one is moved by its
+  `control` as a root is, rather than posed where the room last had it.
+  Draw those bodies with `prediction.reckon()`: `touching()` never names
+  another player's body, so they never join the
+  [bubble](/docs/client/guides/prediction#prediction-bubble) and
+  `prediction.draw()` draws them interpolated. See
+  [Predicting other players](/docs/client/guides/prediction#predicting-other-players).
 - Every other `character` or `kinematic` body is a kinematic proxy at
   the pose the client last received, moved there over a step when a new
   one arrives, so the solver sees its velocity. Fixed bodies stay fixed.
@@ -335,25 +548,125 @@ On the client the stepper keeps a Rapier world for the prediction:
   predicted body is moved back to the room's pose first.
 - `control` gets `tick`, the room tick being stepped, the same on the
   room and in a replay.
+- A [predicted spawn](/docs/client/guides/prediction#predicted-spawns)
+  of a body's kind gets a body from the step after it's created, as any
+  entity does, and at resolution its body goes and the room's entity's
+  comes. Each replay that makes it again inserts a body, so predicting
+  many spawns of physics kinds a second is untested.
 
 This is prediction of the local player against everything else, not
 rollback of the whole world: the client steps other dynamic bodies only
 from the room's last state to the tick being predicted, with no inputs
-but its own. Contact with other dynamic bodies can differ from the
-room's: a rival's steering, a hit on a third body, and pushing or
-landing on a body all show up as mispredictions. Other characters,
-and kinematic bodies with a `player`, are where the client last saw
-them, a few ticks behind, which costs little at walking speed. A predicted dynamic body
+but its own and other players' held ones. Contact with other dynamic
+bodies can differ from the room's: a rival's change of steering, a hit
+on a third body, and pushing or landing on a body all show up as
+mispredictions. Without `held`, other characters, and kinematic bodies
+with a `player`, are where the client last saw them, a few ticks
+behind, which costs little at walking speed. A predicted dynamic body
 agrees exactly while it touches nothing, rotation included: after each
 step the stepper rebuilds a body's rotation from its fields, as a replay
 does. Around contacts, expect mispredictions: a few centimetres at a dynamic
 body's impact with a wall, and up to tens of centimetres for a
 character pushing a box across a long replay. Rapier's contact solver
 starts each step from the impulses of the last one, which live in the
-Rapier world, and a replay from the room's pose doesn't have the room's. Assert a
+Rapier world, and a replay from the room's pose doesn't have the room's.
+So a replay is exact for an ordinary stepper, but with physics it's
+exact only away from contacts; [Accurate contacts](#accurate-contacts)
+cuts most of the rest. Assert a
 bound on mispredictions in such tests rather than `settled`. A predicted
 `dynamic` body needs velocity fields, or the replay starts from a stale
 velocity.
+
+## Accurate contacts
+
+`physics()` takes `contacts`: `"auto"` by default, `"accurate"` or
+`"fast"`. It changes only how a client replays; the room ignores it.
+
+```ts nocheck
+const stepper = physics<Input>({
+  gravity: { x: 0, y: 0 },
+  contacts: "accurate",
+  bodies: [/* ... */],
+});
+```
+
+With `"accurate"`, the client keeps a copy of its prediction's Rapier world after the
+step of the tick the room's next state update is for, and starts each
+replay from that copy instead of from the world as its newest step left
+it. The copy holds the client's contacts, impulses and sleep state at
+the room's tick, so when the earlier prediction of that tick was right,
+the replay runs what the room ran. When the state is for a tick with no
+copy, as on the first replay or after an update was lost, the replay
+carries on as with `"fast"`.
+
+It costs a copy and a restore of the whole Rapier world for each
+replay, about one per state update, fixed bodies included, so a level's
+terrain counts as much as what moves. Each copy is memory for the
+garbage collector to free. A world with no `dynamic` bodies keeps no
+copy, so `"accurate"` costs it nothing extra.
+
+`"auto"` is `"accurate"` until a copy is over 1 MB, or the
+prediction's physics takes more than 15% of a core, the median of 5
+seconds of play. From then on it's `"fast"` for the rest of the
+prediction, and the client logs why with `console.info`. Each client
+decides for itself, so a desktop keeps accurate contacts where a phone
+or a large world falls back. `stepper.contactsIn(world)` says which a
+prediction uses now.
+
+Each restore replaces the prediction's Rapier world, so don't keep
+Rapier objects from it across steps, such as the world, a body, a
+collider or a character controller you made; look them up each step
+with `bodyOf()` and `rapierWorld()`. A body's `userData` is kept.
+
+### Choosing contacts for your game
+
+Measured in a test room per kind of game at 30 ticks a second, the
+measured player on a 100 ms round trip. A misprediction's size and the error drawn are in
+body lengths: the error drawn is the largest distance `render()` drew
+the predicted body from its prediction while smoothing a misprediction
+away.
+
+| Game | Scene | Mispredictions a minute, fast and accurate | Largest error drawn, fast and accurate | Physics a second, fast and accurate | Copy |
+|---|---|---|---|---|---|
+| Racing | 2D car, 1000 fixed boxes | 42 and 0 | 0 and 0 | 104 and 145 ms | 528 KB |
+| Arena | 3D, 4 robots rolling into each other, 4 walls | 486 and 16 | 0.05 and 0.05 | 10 and 13 ms | 11 KB |
+| Co-op physics | 3D, 300 fixed blocks, 300 crates, 6 players | 1114 and 966 | 0.01 and 0.008 | 134 and 207 ms | 759 KB |
+| Shooter, light physics | 3D, 6 characters, 300 fixed blocks, 30 crates | 0 and 0 | 0 and 0 | 58 and 78 ms | 278 KB |
+| Large world | 2D car, 5000 fixed boxes | 48 and 0 | 0 and 0 | 1040 and 2140 ms | 2.6 MB |
+
+Times are from a desktop CPU shared with other work; a phone takes
+about 3 to 5 times as long, an estimate rather than a measurement. With
+`"auto"`, the arena and shooter scenes keep accurate contacts on that
+desktop and the large world falls back for the size of its copy. The
+co-op scene, at 21% of a core with accurate contacts, falls back for
+the time its physics takes, and the racing scene, at about 15%, keeps
+them or falls back depending on the device.
+
+What to pass, by kind of game:
+
+- **Arena games** with a few dynamic bodies colliding in a small world,
+  such as bumper cars or ball robots: `"accurate"`. The copy is small,
+  and it removes most mispredictions, 486 to 16 a minute above.
+- **Racing and driving**: leave the default, `"auto"`. Against walls, accurate contacts
+  remove the corrections of a car sliding along one, 19 to 0 a minute,
+  and 166 to 2 at a 100 ms round trip, but a large track's copy costs a
+  phone more than it can spare.
+- **Co-op physics**, with many crates to push: the default, or `"fast"`
+  to skip the 5 seconds of accurate contacts before it falls back. The
+  mispredictions are millimetres, smoothed to under a hundredth of a
+  body length, and accurate contacts cost about half as much physics
+  again while removing few of them.
+- **Platformers** with characters and kinematic platforms: leave the
+  default. A world with no `dynamic` bodies keeps no copy.
+- **Shooters** with characters and a few physics props: `"fast"`. A
+  character moves by its controller, not the contact solver, and the
+  scene above mispredicted 0 times either way.
+
+Some mispredictions remain with `"accurate"`. Contact with other dynamic
+bodies differs where the room's differ from what the client knows, such
+as a rival's steering. They're smoothed by `render()`; pass it a
+`snapDistance` of about 2 body lengths, past every misprediction a
+contact made above, so that a respawn snaps while contacts still glide.
 
 ## Riding moving platforms
 
@@ -422,6 +735,148 @@ stepper; see
 [Riding moving platforms](/docs/client/guides/prediction#riding-moving-platforms)
 in the prediction guide.
 
+## Holding and dragging
+
+Two ways to hold an object fit two kinds of game. Attachment parents a
+body to another, as an inventory item, a rider, a pet or a trailer is:
+it follows exactly and collides with nothing. Dragging keeps the dragged
+body dynamic, pulled by a spring in the holder's `control`, so it has
+weight, swings and hits walls and other bodies, as in R.E.P.O.
+
+### Attaching a body
+
+A `dynamic` body's `attach` names the entity it follows and its offset
+from that entity's position, read from the body's own fields each step:
+
+```ts nocheck
+const Lantern = entity("lantern", { x: "f32", y: "f32", z: "f32", q: "quat", vx: "f32", vy: "f32", vz: "f32", wornBy: "u32" });
+
+body(Lantern, {
+  type: "dynamic",
+  rotation: "q",
+  colliders: () => RAPIER.ColliderDesc.cuboid(0.1, 0.2, 0.1),
+  attach: (l) => (l.wornBy ? { to: l.wornBy, offset: [0.3, 0.9, 0] } : undefined),
+});
+```
+
+While attached, the body is kinematic with its colliders off, posed
+after each step from its parent: the offset turns with the parent's
+rotation, and the body takes that rotation. Its velocity fields are the
+parent's move. Set `wornBy` in the step, from the input, and the room
+and the prediction pick it up and drop it at the same tick. Set it to
+0 to let go: the body is dynamic again at the velocity it was carried
+at, so a running player drops a lantern that flies on. A parent that's
+deleted, or leaves the client's view, lets go too. Chains work, a
+lantern on a pet on a player, and an attached body sleeps with its
+parent.
+
+### Dragging with a spring
+
+A drag is a pull in the holder's `control`, toward a point the input
+aims at. The grab, what the holder drags, is game state in a field such
+as `dragging`, which `control` writes; the aim stays in the input. List
+the input fields the pull reads in the schema's
+`held`, so other players' clients run the
+holder's `control` with them and predict the pull too.
+
+`bodyOf()` gives the dragged item's body, and an impulse of a spring force
+times `dt` pulls it toward a point in front of the holder, damped by
+its velocity:
+
+```ts nocheck
+const Player = entity("player", { owner: "string", x: "f32", y: "f32", z: "f32", dragging: "u32" });
+const Hands = entity("hands", { moveX: "f32", moveZ: "f32", aimX: "f32", aimZ: "f32", hold: "bool", jump: "bool" });
+
+// jump is a one-shot, so it isn't held
+const schema = defineSchema({ entities: [Player, Crate], input: Hands, held: ["moveX", "moveZ", "aimX", "aimZ", "hold"] });
+
+body(Player, {
+  type: "dynamic",
+  colliders: () => RAPIER.ColliderDesc.ball(0.5),
+  player: (p) => p.owner,
+  control({ entity: p, body, bodyOf }, input, dt) {
+    if (!input) return;
+    body.applyImpulse({ x: input.moveX * 4 * dt, y: 0, z: input.moveZ * 4 * dt }, true);
+    if (!input.hold) p.dragging = 0;
+    // Picking an item up: see Making grabs robust
+    const item = p.dragging ? bodyOf(p.dragging) : undefined;
+    if (!item) return;
+    const hand = body.translation();
+    const at = item.translation();
+    const v = item.linvel();
+    const to = { x: hand.x + input.aimX * 1.6, y: hand.y + 0.6, z: hand.z + input.aimZ * 1.6 };
+    const pull = (d: number, speed: number) => (d * 60 - speed * 12) * item.mass() * dt;
+    item.applyImpulse({ x: pull(to.x - at.x, v.x), y: pull(to.y - at.y, v.y), z: pull(to.z - at.z, v.z) }, true);
+  },
+});
+```
+
+Read where the holder is from `body`, not from its `x` fields: on a
+client, another player's body is where the client steps it this tick,
+and its fields are where the room last sent it.
+
+The local player's pull is predicted like its own movement. The dragged
+item is in the [prediction bubble](/docs/client/guides/prediction#prediction-bubble)
+from the first tick of the drag, since the stepper counts a body a
+root's `control` pushes or pulls as touched. Draw the item's kind with
+`prediction.draw()`, so the item in hand is on the player's timeline
+and the rest are on the room's.
+
+Another player's pull is predicted too, held steady: each client runs
+that player's `control` with the held input it last received and the
+`dragging` field the room last sent. An aim that turns, a grab and a
+release reach the client a latency late, so an item two players drag
+is drawn a little off while the other player turns. Another player's
+pull doesn't count as touching, so an item only another player drags
+isn't in the bubble.
+
+In a room without `held`, other players' clients don't run this
+player's `control`, so they don't predict the pull, and an item two
+players drag is drawn far off. The stepper warns once in the console
+when a root's `control` pushes or pulls another body for 15 ticks
+running in such a room.
+
+Measured in a co-op scene with a 100 ms round trip and accurate
+contacts, a crate one player drags is drawn within 0.005 mm of the room
+at p95, against 1.3 to 2 m for an interpolated crate.
+
+Some rules for a pull:
+
+- **Hold only what lasts.** A spring, a tractor beam or a magnet pulls
+  every tick, from held fields. Leave a one-off push, such as a kick or
+  an explosion, to a field that isn't in `held`: held, it would be
+  applied again on every tick another client predicts.
+- **Wake what it pulls.** Pass `true` as the wake-up argument of
+  `applyImpulse()` or `addForce()`: an item asleep on the floor stays
+  asleep otherwise, on the room and on every client.
+- **A force lasts one step.** A force from `addForce()` acts in one
+  step, as an impulse does, so add it every tick.
+- **Out of view, nothing is pulled.** A holder or an item outside a
+  client's view has no body there, so `bodyOf()` returns `undefined`;
+  check it.
+
+`control` runs kind by kind in the order of `bodies`, and by entity ID
+within a kind, the same on the room and every client: with two players
+on one item, the second spring reads the velocity the first one's
+impulse left.
+
+### Making grabs robust
+
+A grab mispredicts when the room and the client decide it differently,
+so decide it in the step, from what both sides have:
+
+- Pick what to grab from the input and the world, such as the nearest
+  item along the aim the input carries, never from the client's camera
+  or cursor directly, which the room doesn't have.
+- Write the holder's `dragging` or the item's `wornBy` in `control` or
+  the step, so a replay grabs at the same tick as the room.
+- Break a drag in the step too, such as when the item is more than a
+  few metres from the hand, so a snagged item lets go on both sides.
+- Run [`checkDeterminism()`](/docs/tools/testing#determinism-check): it
+  compares every attached body, and every body only the roots pulled
+  that touched nothing else, with the room's exactly, so a grab rule
+  that reads something only the client has fails there.
+
 ## Ownership instead of inputs
 
 A kind can declare a [writable field](/docs/room/guides/ownership), such as
@@ -431,6 +886,208 @@ the stepper, but it isn't tied to ticks the way inputs are, so the client
 can't replay it exactly. Use inputs for movement, and writable fields for
 values the body only follows, such as where a turret points. Pose fields
 can't be writable; `physics` throws if one is.
+
+## Turns resolved by physics
+
+In pool, golf or artillery, a player takes their time over a shot, and
+then physics settles it in a few seconds with no one touching anything.
+A room with ticks and the `physics()` stepper can play the shot: it
+sends each moving body's pose in every tick's state update while the
+balls roll. But the shot and the table decide everything that happens,
+so the room can send the shot instead and have every client simulate it:
+
+1. The shot's call simulates the whole shot at once, in a Rapier world
+   of its own, to check it, count its steps and find where the balls
+   stop. It keeps that result in room state that clients aren't sent.
+2. It publishes the shot in room state as `{ ix, iy, at, steps }`: the
+   cue ball's impulse, when the shot starts by
+   [`room.now()`](/docs/room/room/now), and how many steps it rolls. It
+   leaves the balls where they are.
+3. Each client, a player who joins mid-shot included, replays the shot
+   from the balls' positions and the record, timed with
+   [`room.serverTime()`](/docs/client/room-client/servertime).
+4. An alarm when the shot ends moves the balls to the kept result.
+
+The room has no `tickRate`, so it runs nothing while a player aims, and
+a shot costs two state updates, the record and the result, rather than
+one for every tick it rolls. Without ticks, the `physics()` stepper,
+`interpolate()` and `serverTick()` aren't available; this design needs
+only Rapier itself. Use ticks instead when bodies move most of the time,
+or players steer them while they move.
+
+The table and the simulation are shared by the room and the client:
+
+```ts
+// table.ts
+import { call, defineCalls, defineSchema, entity, json } from "@irtio/room";
+import { RAPIER } from "@irtio/physics/rapier2d";
+
+export type Pose = { n: number; x: number; y: number };
+export type Shot = { ix: number; iy: number; at: number; steps: number };
+
+export const Ball = entity("ball", { n: "u8", x: "f32", y: "f32" });
+export const Table = entity("table", { shot: json<Shot>() });
+// Where the rolling shot's balls stop, kept in room state but sent to nobody
+export const Result = entity("result", { balls: json<Pose[]>([]) }, { hidden: true });
+export const schema = defineSchema({
+  state: Table,
+  entities: [Ball, Result],
+  calls: defineCalls({ shoot: call({ angle: "f64", power: "f64" }).returns<{ steps: number }>() }),
+});
+
+export const STEP_MS = 1000 / 60;
+const MAX_STEPS = 1200;
+const CUSHIONS: [number, number, number, number][] = [[0, 5.5, 10, 0.5], [0, -5.5, 10, 0.5], [10.5, 0, 0.5, 5], [-10.5, 0, 0.5, 5]];
+
+/**
+ * Plays a shot for `steps` steps, or until every ball stops, calling `frame` after each step;
+ * returns where the balls end and the steps it took.
+ */
+export function simulate(balls: Iterable<Pose>, impulse: { ix: number; iy: number }, steps?: number, frame?: (balls: Pose[]) => void) {
+  const world = new RAPIER.World({ x: 0, y: 0 });
+  world.timestep = STEP_MS / 1000;
+  for (const [x, y, hx, hy] of CUSHIONS) world.createCollider(RAPIER.ColliderDesc.cuboid(hx, hy).setTranslation(x, y).setRestitution(0.8));
+  // Made in the same order on every side, so every side steps the same world
+  const bodies = [...balls].sort((a, b) => a.n - b.n).map(({ n, x, y }) => {
+    const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y).setLinearDamping(1).setCcdEnabled(true));
+    world.createCollider(RAPIER.ColliderDesc.ball(0.5).setRestitution(0.95), body);
+    return { n, body };
+  });
+  bodies.find((b) => b.n === 0)?.body.applyImpulse({ x: impulse.ix, y: impulse.iy }, true);
+  const poses = () => bodies.map(({ n, body }) => ({ n, ...body.translation() }));
+  const moving = () => bodies.some(({ body }) => Math.hypot(body.linvel().x, body.linvel().y) > 0.2);
+  try {
+    let step = 0;
+    for (; step < (steps ?? MAX_STEPS) && (steps !== undefined || moving()); step++) {
+      world.step();
+      frame?.(poses());
+    }
+    return { balls: poses(), steps: step };
+  } finally {
+    // A world made outside the stepper is the game's to free
+    world.free();
+  }
+}
+```
+
+The room simulates the shot in the call, keeps where the balls stop, and
+commits it from an alarm named for the shot, which leaves the unnamed
+alarm, or others, for a turn clock. The call takes the player's aim and
+publishes the impulse it makes, so clients replay the room's numbers
+rather than working out `Math.cos()` and `Math.sin()` for themselves:
+
+```ts
+// pool.ts
+import { CallRejected, defineRoom } from "@irtio/room";
+import { Ball, Result, schema, simulate, STEP_MS } from "./table.js";
+
+// How far ahead a shot starts, so clients get the record before its first steps are due
+const LEAD_MS = 100;
+
+export default defineRoom({
+  schema,
+  onCreate({ room }) {
+    room.entities.create(Ball, { n: 0, x: -6, y: 0 });
+    room.entities.create(Ball, { n: 1, x: 5, y: 0 });
+    room.entities.create(Ball, { n: 2, x: 6, y: -0.6 });
+    room.entities.create(Ball, { n: 3, x: 6, y: 0.6 });
+  },
+  calls: {
+    shoot({ angle, power }, { room }) {
+      if (room.state.shot) throw new CallRejected("the balls are still rolling");
+      if (!(power > 0 && power <= 1)) throw new CallRejected("power is from 0 to 1");
+      const impulse = { ix: Math.cos(angle) * power * 15, iy: Math.sin(angle) * power * 15 };
+      const { balls, steps } = simulate(room.entities.all(Ball), impulse);
+      room.entities.create(Result, { balls });
+      const at = room.now() + LEAD_MS;
+      room.state.shot = { ...impulse, at, steps };
+      room.setAlarm(at + steps * STEP_MS, { name: "shot" });
+      return { steps };
+    },
+  },
+  onAlarm({ name }, { room }) {
+    if (name !== "shot") return;
+    for (const result of [...room.entities.all(Result)]) {
+      const stopped = new Map(result.balls.map((b) => [b.n, b]));
+      for (const ball of room.entities.all(Ball)) Object.assign(ball, stopped.get(ball.n));
+      room.entities.delete(result);
+    }
+    room.state.shot = null;
+  },
+});
+```
+
+The result is room state, so it survives the room hibernating or its
+room host restarting between the call and the alarm, and the alarm
+commits what the call worked out even if a deploy changes the
+simulation in between. Whose turn it is, pockets and the rules go in the
+call and in `onAlarm()`, as in any turn-based room.
+
+The client simulates each shot once, for exactly the record's `steps`,
+keeping every step, and draws the step the room's clock has reached:
+
+```ts
+// pool-client.ts
+import { connect } from "@irtio/client";
+import { Ball, type Pose, schema, simulate, STEP_MS } from "./table.js";
+
+const room = await connect("https://rooms.irt.io/my-game/table-1", { schema });
+let replay: { at: number; steps: Pose[][] } | undefined;
+
+function frame() {
+  const shot = room.state.shot;
+  if (shot && replay?.at !== shot.at) {
+    const steps: Pose[][] = [];
+    simulate(room.entities.all(Ball), shot, shot.steps, (balls) => steps.push(balls));
+    replay = { at: shot.at, steps };
+  }
+  // Until serverTime() is known, as right after joining, and until the shot starts, the balls are drawn where they stand
+  const now = room.serverTime();
+  const step = shot && replay && now !== undefined ? replay.steps[Math.min(Math.floor((now - shot.at) / STEP_MS), replay.steps.length - 1)] : undefined;
+  for (const ball of step ?? room.entities.all(Ball)) console.log(ball.n, ball.x, ball.y);
+  requestAnimationFrame(frame);
+}
+frame();
+```
+
+The replay starts from the room's numbers: Rapier holds positions as
+32-bit floats, so `f32` fields carry them exactly, and the record
+carries the impulse the room applied. Given the same world, Rapier
+normally steps it the same on the room and on every client, but
+`@dimforge/rapier2d-compat` guarantees that only on one machine, not
+across platforms. The room's commit is the result either way: a client
+whose replay came out differently sees the balls move to where the room
+left them when the alarm fires.
+
+The call simulates the whole shot before it replies, and rooms share
+their room host's CPU, so other rooms on the same room host wait while
+it runs. A full-power shot on this table stops in about 250 steps, which
+take 3 to 9 ms to simulate, but the first shot after a room host starts
+takes about 60 ms while Rapier warms up, and every room on that room
+host waits for it. Keep a shot's simulation short,
+and cap its steps, as `simulate()` does at 20 seconds. A test shoots,
+and checks the balls stay put until the alarm:
+
+```ts
+// pool.test.ts
+import { testRoom } from "@irtio/testing";
+import { expect, test } from "vitest";
+import pool from "./pool.js";
+import { Ball, STEP_MS } from "./table.js";
+
+test("a shot rolls on clients and the room commits it when it ends", async () => {
+  const t = testRoom(pool);
+  const alice = await t.connect({ player: "alice" });
+  const ball = (n: number) => [...t.live.entities.all(Ball)].find((b) => b.n === n)!;
+  const { steps } = await t.settle(alice.client.calls.shoot({ angle: 0, power: 1 }));
+  const shot = alice.client.state.shot!;
+  expect(shot.steps).toBe(steps);
+  expect(ball(1).x).toBe(5);
+  await t.host.advance(shot.at - t.host.clock.wall() + steps * STEP_MS);
+  expect(ball(1).x).toBeGreaterThan(5);
+  expect(t.live.state.shot).toBe(null);
+});
+```
 
 ## Saving across hibernation
 
@@ -470,17 +1127,15 @@ room host for that room host's lifetime.
 
 ## 3D
 
-The 3D entry is the same API with a third axis and quaternions:
+The 3D entry is the same API with a third axis, and a rotation in a
+`quat` field that `body()`'s `rotation` names:
 
 ```ts
 // arena.ts
 import { defineRoom, defineSchema, entity } from "@irtio/room";
 import { body, physics, RAPIER } from "@irtio/physics/rapier3d";
 
-export const Ball = entity("ball", {
-  x: "f32", y: "f32", z: "f32",
-  qx: "f32", qy: "f32", qz: "f32", qw: "f32",
-});
+export const Ball = entity("ball", { x: "f32", y: "f32", z: "f32", q: "quat" });
 export const Floor = entity("floor", { x: "f32", y: "f32", z: "f32" });
 export const Walker = entity("walker", { owner: "string", x: "f32", y: "f32", z: "f32", vy: "f32" });
 
@@ -494,6 +1149,7 @@ export const stepper = physics<{ dx: number; dz: number }>({
   bodies: [
     body(Ball, {
       type: "dynamic",
+      rotation: "q",
       colliders: () => RAPIER.ColliderDesc.ball(0.5).setRestitution(0.6),
       body: (desc) => desc.setLinearDamping(0.2),
     }),
@@ -503,9 +1159,8 @@ export const stepper = physics<{ dx: number; dz: number }>({
       colliders: () => RAPIER.ColliderDesc.capsule(0.5, 0.3),
       player: (w) => w.owner,
       control({ entity: w, move }, input, dt) {
-        if (!input) return;
         w.vy -= 9.81 * dt;
-        if (move(input.dx * 4 * dt, w.vy * dt, input.dz * 4 * dt) && w.vy < 0) w.vy = 0;
+        if (move((input?.dx ?? 0) * 4 * dt, w.vy * dt, (input?.dz ?? 0) * 4 * dt) && w.vy < 0) w.vy = 0;
       },
     }),
   ],
@@ -517,7 +1172,7 @@ export default defineRoom({
   stepper,
   onCreate({ room }) {
     room.entities.create(Floor, { y: -0.5 });
-    for (let i = 0; i < 10; i++) room.entities.create(Ball, { x: i - 5, y: 3 + i, qw: 1 });
+    for (let i = 0; i < 10; i++) room.entities.create(Ball, { x: i - 5, y: 3 + i });
   },
   onJoin(conn, { room }) {
     room.entities.create(Walker, { owner: conn.player, y: 1.5 });
@@ -535,8 +1190,240 @@ export default defineRoom({
 });
 ```
 
+## Levels from a glTF
+
+A 3D level built in an editor such as Blender becomes colliders without
+writing them by hand. `irt physics bake` turns the level's glTF into a
+compact collision file, room code imports the file, and
+[`trimesh()`](/docs/room/physics-sdk#trimesh) makes a collider of its
+mesh. The client loads the same file, so its prediction collides with
+the same level.
+
+### Baking the export
+
+Export the level as glTF Binary (`.glb`), in metres, then bake it:
+
+```sh
+npx irt physics bake assets/arena.glb
+```
+
+```text
+baked assets/arena.glb into assets/arena.bin: 1840 triangles from 5216, 1012 vertices, 3 points (spawn-red, spawn-blue, flag), 25.4 KB
+```
+
+The file holds one triangle mesh of every mesh in the scene, placed
+where the editor put it, and a **point** for each empty node with a
+name: no mesh, no children, not a camera or a light. Points mark
+places the game needs, such as spawns and flags, with their position
+and rotation. Normals, texture coordinates and materials are left out,
+since collisions don't use them. Bake again after each export; `irt
+build` bundles the `.bin` as it is.
+[`irt physics bake`](/docs/tools/cli#irt-physics-bake-fileglb---out-filebin---simplify-metres)
+lists what it refuses and why.
+
+### Loading it in the room and on the client
+
+The room and the client each load the file their own way, then make
+the same stepper from it, so the stepper is a function of the level.
+The level's `hash` is the body's `shapeKey`: a room that hibernated with
+an earlier bake of the level wakes with its saved world, and without
+the key it would keep that bake's mesh.
+
+```ts
+// level.ts
+import { body, type Level, physics, RAPIER } from "@irtio/physics/rapier3d";
+import { defineSchema, entity } from "@irtio/room";
+
+export const Arena = entity("arena", { x: "f32", y: "f32", z: "f32" });
+export const Runner = entity("runner", { owner: "string", x: "f32", y: "f32", z: "f32", vy: "f32" });
+export const schema = defineSchema({ entities: [Arena, Runner] });
+
+export function arenaPhysics(level: Level) {
+  return physics<{ dx: number; dz: number }>({
+    gravity: { x: 0, y: -9.81, z: 0 },
+    parseInput(raw) {
+      const { dx, dz } = raw as { dx: unknown; dz: unknown };
+      if (typeof dx !== "number" || typeof dz !== "number" || Math.hypot(dx, dz) > 1) throw new TypeError("input is { dx, dz }");
+      return { dx, dz };
+    },
+    bodies: [
+      body(Arena, { type: "fixed", colliders: () => level.collider(), shapeKey: () => level.hash }),
+      body(Runner, {
+        type: "character",
+        colliders: () => RAPIER.ColliderDesc.capsule(0.5, 0.3),
+        player: (r) => r.owner,
+        control({ entity: r, move }, input, dt) {
+          r.vy -= 9.81 * dt;
+          if (move((input?.dx ?? 0) * 4 * dt, r.vy * dt, (input?.dz ?? 0) * 4 * dt) && r.vy < 0) r.vy = 0;
+        },
+      }),
+    ],
+  });
+}
+```
+
+Room code can't read files, so it imports the `.bin`, which
+[`irt build`](/docs/hosting/builds#data-files-in-room-code) bundles as a
+`Uint8Array`. TypeScript needs a declaration for the import:
+
+```ts
+// bin.d.ts
+declare module "*.bin" {
+  const bytes: Uint8Array;
+  export default bytes;
+}
+```
+
+The room reads the level once, when its module loads, so every room in
+a room host shares the bytes. A missing point fails the build, which
+loads the module, rather than a room:
+
+```ts
+// level-room.ts
+import { trimesh } from "@irtio/physics/rapier3d";
+import { defineRoom } from "@irtio/room";
+import { Arena, arenaPhysics, Runner, schema } from "./level.js";
+import arenaBytes from "./assets/arena.bin";
+
+const level = trimesh(arenaBytes);
+const spawn = level.points.get("spawn-red");
+if (!spawn) throw new Error("arena.glb has no empty node named spawn-red");
+
+export default defineRoom({
+  schema,
+  tickRate: 30,
+  stepper: arenaPhysics(level),
+  onCreate({ room }) {
+    // At the origin, where the scene's coordinates put the mesh
+    room.entities.create(Arena, {});
+  },
+  onJoin(conn, { room }) {
+    room.entities.create(Runner, { owner: conn.player, x: spawn.x, y: spawn.y + 1, z: spawn.z });
+  },
+});
+```
+
+The client fetches the file rather than importing it, so it isn't
+inlined into the page's script. Vite copies a file named with
+`new URL(path, import.meta.url)` into the site and gives its address,
+so with Vite the room and the client read the same
+`assets/arena.bin`. A page with no build step fetches the file from the
+site's directory, at the path its script names, such as
+`web/assets/arena.bin` beside `web/level-client.js`, while room code
+imports its own copy; bake the export once for each with `--out`.
+
+```ts
+// level-client.ts
+import { connect } from "@irtio/client";
+import { trimesh } from "@irtio/physics/rapier3d";
+import { arenaPhysics, Runner, schema } from "./level.js";
+
+const response = await fetch(new URL("./assets/arena.bin", import.meta.url));
+if (!response.ok) throw new Error(`loading the arena failed with ${response.status}`);
+const stepper = arenaPhysics(trimesh(await response.arrayBuffer()));
+
+const room = await connect("https://rooms.irt.io/my-game/arena-1", { schema });
+const me = room.predict(stepper, {
+  find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
+  // Read the keys or a stick here
+  sample: () => ({ dx: 0, dz: 0 }),
+});
+```
+
+A client built from another export than the room's predicts against
+the wrong walls and is corrected every tick, so ship the `.bin` with
+the room code that uses it, as a [build](/docs/hosting/builds) does
+with its site.
+
+`collider()` sets Rapier's `FIX_INTERNAL_EDGES_TWO_SIDED`, so a body
+sliding or rolling across a floor of many triangles doesn't catch on
+the edges between them, from above or below.
+
+### Keeping its size down
+
+A baked level takes 12 bytes a vertex and 6 bytes a triangle, or 12
+for a mesh of over 65,536 vertices, plus each point's name and 30
+bytes. A level of 5000 triangles is about 60 KB. The mesh costs in four
+places:
+
+- **Room code.** The file is inlined into the room's module, a third
+  larger as text, which counts toward the 50 MB limit on a build's room
+  code. Each room host loads it once.
+- **Client.** The browser downloads the file as it is, apart from the
+  script, and caches it as the site's other files.
+- **Room state.** Each room's Rapier world holds its own copy of the
+  mesh, at about 140 bytes a triangle, over ten times the file. A
+  world with `dynamic` bodies is saved into room state at hibernate and
+  at checkpoints, mesh and all: 20,000 triangles add about 2.8 MB to
+  every save, toward the room state limit of 8 MB for a `standard` room
+  on [Limits](/docs/hosting/limits). A world with no `dynamic` bodies
+  saves nothing and makes the collider again on wake, about 20 ms for
+  20,000 triangles.
+- **Accurate contacts.** Each copy that `"accurate"` contacts keeps
+  holds the mesh too, so over about 7000 triangles a copy passes
+  1 MB, and `"auto"` uses `"fast"`; see
+  [Accurate contacts](#accurate-contacts).
+
+Where the level has `dynamic` bodies, keep its collision mesh to a few
+thousand triangles.
+
+### Simplifying
+
+Collisions need far fewer triangles than drawing does. Baking already
+merges the vertices an exporter splits for normals and texture seams,
+and removes triangles with no area. `--simplify` goes further: it
+merges the vertices in each cell of a grid sized so that no vertex
+moves more than the distance given, in metres, drops the triangles
+that close up, and says how many it removed:
+
+```sh
+npx irt physics bake assets/arena.glb --simplify 0.05
+```
+
+Dense meshes, such as rocks, statues and curved walls, lose most of
+their triangles, while flat floors and walls, which have few, lose
+none. Detail narrower than the distance can go entirely: a post or a
+railing thinner than it becomes a sheet or disappears, depending on
+where the grid's cells fall, so check thin parts after simplifying.
+When that isn't enough, model a low-detail copy of the level for
+collisions in the editor, with the same empty nodes, export it as its
+own `.glb` and bake that, keeping the detailed one for drawing.
+
+### Testing with Vitest
+
+Vitest doesn't load `.bin` imports the way `irt build` does. Give its
+config a plugin that does, so the room's tests import the same file:
+
+```ts
+// vitest.config.ts
+import { readFileSync } from "node:fs";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [
+    {
+      name: "bin-as-bytes",
+      enforce: "pre",
+      load(id) {
+        if (!id.endsWith(".bin")) return undefined;
+        return `export default Uint8Array.from(atob("${readFileSync(id).toString("base64")}"), (c) => c.charCodeAt(0));`;
+      },
+    },
+  ],
+});
+```
+
 ## Common mistakes
 
+- **Returning from `control` when `input` is undefined.** A tick with
+  no input, as from an idle player or a hidden tab, is a player
+  standing still, not a frozen one: a character whose `control`
+  returns stops falling and hangs in the air. Treat a missing input as
+  the idle one and apply gravity whatever the input.
+- **Game rules in `onTick()`.** A pickup or a hit applied there shows
+  a round trip late on the player's screen. Apply it in your own
+  `step()` after the physics step; see
+  [Game rules in the step](#game-rules-in-the-step).
 - **Writable pose fields.** The stepper writes them every tick, so the
   owner would be corrected every tick; `physics` throws.
 - **Spawning a character touching the ground.** Rapier's character
@@ -564,8 +1451,24 @@ export default defineRoom({
   controller's own carry never happens; carry riders in `control`.
 - **Moving the predicted body in `onTick()`.** It teleports the body and
   makes a correction every tick; move it in `control`.
-- **Expecting the client to simulate other characters.** Characters,
-  and kinematic bodies with a `player`, are proxies at their last
-  received pose; draw them with `room.interpolate()`. Dynamic bodies that move on their own,
-  such as thrown or falling ones, can be drawn with
+- **Holding by writing an item's pose in the step.** The client takes
+  the written pose for the room's state and draws the item ahead of the
+  hand. Attach it, or drag it with a force.
+- **Pulling a dragged item without holding the aim.** Other players'
+  clients run this player's `control` only with a held input, so in a
+  room without `held` they don't predict the pull, and an item two
+  players drag is a metre off. List the input fields the pull reads in
+  the schema's `held`. The stepper warns once when a root's `control`
+  pushes or pulls another body for half a second running in a room
+  without `held`.
+- **Pulling a dragged item in `onTick()`.** A push made through
+  `rapierWorld()` there isn't predicted; pull in the holder's `control`.
+- **Holding a one-off input.** A kick or a jump in `held` is applied
+  again on every tick another client predicts; leave it out.
+- **Expecting the client to simulate other characters without `held`.**
+  Without held inputs, characters, and kinematic bodies with a
+  `player`, are proxies at their last received pose; draw them with
+  `room.interpolate()`. With `held`, they're moved by their `control`,
+  and `prediction.reckon()` draws them. Dynamic bodies that move on
+  their own, such as thrown or falling ones, can be drawn with
   `prediction.reckon()`.

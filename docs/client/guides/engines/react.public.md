@@ -1,6 +1,6 @@
 ---
 title: React
-description: Use @irtio/client from React with three small hooks, written on this page, for the connection, entity lists and per-tick values, plus a canvas for the game itself.
+description: Use @irtio/client from React with four small hooks, written on this page, for the connection, entity lists, presence and per-tick values, plus a canvas for the game itself.
 section: Client API
 order: 11
 ---
@@ -13,8 +13,8 @@ imports `shared.ts` from that page; read its
 
 IRT has no React package. The hooks on this page are short enough to copy into
 a project, and they're all a React app needs: one that owns the
-connection, and two built on `useSyncExternalStore()` that re-render a
-component when the room's state changes.
+connection, and three built on `useSyncExternalStore()` that re-render a
+component when the room's state or its presence changes.
 
 React is for the UI around the game: the connection's ready state, lists of
 players, a wallet, buttons. The game world changes dozens of times a
@@ -25,45 +25,71 @@ an engine, from an effect; don't put positions in React state.
 
 ```ts
 // hooks.ts
-import { type Calls, type ClientEntity, type ConnectInit, type IrtError, type Kind, type ReadyRoomClient, type ReadyState, RoomClient, type ValuesOf } from "@irtio/client";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { type Calls, type ClientEntity, type ConnectInit, IrtError, type Kind, type PresenceEntry, type ReadyRoomClient, type ReadyState, RoomClient, type ValuesOf } from "@irtio/client";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+
+/** A room URL, or a function that finds one, such as `() => quickJoin(project)`. */
+export type RoomTarget = string | (() => Promise<string | { url: string }>);
 
 /**
- * Connects to the room at `url` while the component is mounted. `room` is set once the client
- * holds the room's full state, so `calls`, `send`, `state` and `private` are safe to use from
- * then on.
+ * Connects to the room at `target` while the component is mounted. A function is called each
+ * time the connecting effect runs, not on each render, so it needn't be the same function each
+ * time. `room` is set once the client holds the room's full state, so `calls`, `send`, `state`
+ * and `private` are safe to use from then on.
  */
-export function useRoom<S extends Kind<any>, P extends Kind<any>, C extends Calls<any>>(url: string, init: Pick<ConnectInit<S, P, C>, "token" | "schema">) {
+export function useRoom<S extends Kind<any>, P extends Kind<any>, C extends Calls<any>>(target: RoomTarget, init: Pick<ConnectInit<S, P, C>, "token" | "schema">) {
   const { token, schema } = init;
   const [room, setRoom] = useState<ReadyRoomClient<S, P, C>>();
   const [readyState, setReadyState] = useState<ReadyState>("connecting");
   const [error, setError] = useState<IrtError>();
+  const find = useRef(target);
+  useEffect(() => {
+    find.current = target;
+  });
+  const url = typeof target === "string" ? target : undefined;
 
   useEffect(() => {
-    const client = new RoomClient<S, P, C>(url, { token, schema });
     setRoom(undefined);
     setReadyState("connecting");
     setError(undefined);
     const listening = new AbortController();
     const signal = listening.signal;
-    const update = () => setReadyState(client.readyState);
-    for (const type of ["waking", "reconnecting", "open"] as const) client.addEventListener(type, update, { signal });
-    client.addEventListener(
-      "close",
-      (e) => {
-        update();
-        setError(e.error);
-      },
-      { signal },
-    );
-    client.ready.then(
-      (room) => setRoom(room),
-      // The close listener has set the error
-      () => {},
-    );
+    let client: RoomClient<S, P, C> | undefined;
+
+    const open = (url: string) => {
+      const c = new RoomClient<S, P, C>(url, { token, schema });
+      client = c;
+      const update = () => setReadyState(c.readyState);
+      for (const type of ["waking", "reconnecting", "open"] as const) c.addEventListener(type, update, { signal });
+      c.addEventListener(
+        "close",
+        (e) => {
+          update();
+          setError(e.error);
+        },
+        { signal },
+      );
+      c.ready.then(
+        (room) => setRoom(room),
+        // The close listener has set the error
+        () => {},
+      );
+    };
+
+    const found = find.current;
+    void (async () => {
+      try {
+        const r = typeof found === "string" ? found : await found();
+        if (!signal.aborted) open(typeof r === "string" ? r : r.url);
+      } catch (e) {
+        if (signal.aborted) return;
+        setReadyState("closed");
+        setError(e instanceof IrtError ? e : new IrtError(0, String(e), "", "OperationError", { cause: e }));
+      }
+    })();
     return () => {
       listening.abort();
-      client.close();
+      client?.close();
     };
   }, [url, token, schema]);
 
@@ -117,8 +143,35 @@ export function useEntities<K extends Kind<any>>(
 }
 
 /**
+ * The players in the room, from its presence list. Re-renders when a player joins, leaves or
+ * changes their presence, and when a lobby's leader changes.
+ */
+export function usePresence(room: RoomClient<any, any, any> | undefined): readonly PresenceEntry[] {
+  const store = useMemo(() => {
+    let snapshot: readonly PresenceEntry[] = room ? [...room.presence] : [];
+    return {
+      subscribe(notify: () => void) {
+        if (!room) return () => {};
+        const listening = new AbortController();
+        const changed = () => {
+          snapshot = [...room.presence];
+          notify();
+        };
+        for (const type of ["join", "change", "leave", "leader"] as const) room.presence.addEventListener(type, changed, { signal: listening.signal });
+        // Catches up with joins between the first render and this subscription
+        snapshot = [...room.presence];
+        return () => listening.abort();
+      },
+      snapshot: () => snapshot,
+    };
+  }, [room]);
+  return useSyncExternalStore(store.subscribe, store.snapshot);
+}
+
+/**
  * A value read from the room after each state update, such as `(r) => r.private.coins`.
- * `read` must return a primitive or an object that only changes when the value does.
+ * `read` must return a primitive or an object that only changes when the value does, such as a
+ * json field's value, which keeps its object across a reconnect while it's equal.
  */
 export function useRoomValue<R extends RoomClient<any, any, any>, T>(room: R | undefined, read: (room: R) => T): T | undefined {
   const subscribe = useCallback(
@@ -136,7 +189,13 @@ How the hooks work:
 
 - **`useRoom()`** owns the client: it connects in an effect and closes it
   in its cleanup, so unmounting the component, or changing the room
-  URL, leaves the room. Its listeners share one `AbortController`,
+  URL, leaves the room. Given a function, such as `() => quickJoin(project)`
+  or `() => joinByCode(project, code)`, it calls it when it connects, and
+  connects to the room it finds; give the component a new React `key`
+  to find another. A rejection, or a URL the client can't connect to,
+  is its `error`. `StrictMode` runs effects twice outside production
+  builds, so the function runs twice there and the first room it finds
+  is dropped; `quickJoin()` holds a place in that room for 10 seconds. Its listeners share one `AbortController`,
   aborted in the cleanup. It returns `room` only after `ready`, so
   children never see a client that throws on a call, and the client's
   `readyState` for the rest, which `waking` shows while the room starts.
@@ -146,8 +205,16 @@ How the hooks work:
   fresh on each render; a component wrapped in `memo()` that gets an
   entity as a prop doesn't re-render when its fields change, so pass it
   the fields instead.
+- **`usePresence()`** keeps one array of the room's presence entries,
+  new after each join, leave, change of leader or change to an entry's
+  name, status or connection, so a list of players doesn't re-render
+  as the game state changes.
 - **`useRoomValue()`** re-reads after every state update and re-renders
-  only when the value differs.
+  only when the value differs. A json field's value keeps its object
+  until it changes, through reconnects too, so
+  `useRoomValue(room, (r) => r.state.layout)` can feed a `useMemo()`.
+  An entity, `room.state` included, can be a new object after a
+  reconnect, so read its fields rather than return it.
 
 In React's development mode, `StrictMode` runs each effect twice: `useRoom()` connects,
 closes and connects again. The first client closes before its
@@ -161,7 +228,7 @@ player and closes neither with 4012.
 import { IrtError, type ReadyRoomClient, reloadForNewBuild } from "@irtio/client";
 import { joinVoice, type Voice } from "@irtio/client/voice";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { useEntities, useRoom, useRoomValue } from "./hooks.js";
+import { type RoomTarget, usePresence, useRoom, useRoomValue } from "./hooks.js";
 import { type Input, type Match, Runner, schema, stepper, type Wallet } from "./shared.js";
 
 type ArenaRoom = ReadyRoomClient<typeof Match, typeof Wallet, typeof schema.calls>;
@@ -169,9 +236,8 @@ type ArenaRoom = ReadyRoomClient<typeof Match, typeof Wallet, typeof schema.call
 // Pixels per world unit
 const PX = 32;
 
-export function App({ roomId }: { roomId: string }) {
-  // Relative to the page's irt-project meta tag, such as https://rooms.irt.io/my-game/<roomId>
-  const { room, readyState, error } = useRoom(roomId, { schema });
+export function App({ target }: { target: RoomTarget }) {
+  const { room, readyState, error } = useRoom(target, { schema });
 
   useEffect(() => {
     if (error?.name === "VersionError") reloadForNewBuild();
@@ -197,17 +263,27 @@ function Arena({ room }: { room: ArenaRoom }) {
     const el = canvas.current!;
     const ctx = el.getContext("2d")!;
     const keys = new Set<string>();
-    const down = (e: KeyboardEvent) => keys.add(e.key);
+    // A tap released between two samples is never held at one, so presses wait for the next sample.
+    const pressed = new Set<string>();
+    const down = (e: KeyboardEvent) => {
+      keys.add(e.key);
+      pressed.add(e.key);
+    };
     const up = (e: KeyboardEvent) => keys.delete(e.key);
+    const held = (key: string) => keys.has(key) || pressed.has(key);
     addEventListener("keydown", down);
     addEventListener("keyup", up);
 
     const me = room.predict(stepper, {
       find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
-      sample: (): Input => ({
-        dx: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
-        dy: (keys.has("ArrowDown") ? 1 : 0) - (keys.has("ArrowUp") ? 1 : 0),
-      }),
+      sample: (): Input => {
+        const input: Input = {
+          dx: (held("ArrowRight") ? 1 : 0) - (held("ArrowLeft") ? 1 : 0),
+          dy: (held("ArrowDown") ? 1 : 0) - (held("ArrowUp") ? 1 : 0),
+        };
+        pressed.clear();
+        return input;
+      },
     });
     const others = room.interpolate(Runner, ["x", "y"]);
 
@@ -278,11 +354,15 @@ function Coins({ room }: { room: ArenaRoom }) {
 }
 
 function Players({ room }: { room: ArenaRoom }) {
-  const runners = useEntities(room, Runner, ["owner"]);
+  const players = usePresence(room);
   return (
     <ul>
-      {runners.map((r) => (
-        <li key={r.id}>{r.owner === room.player ? `${r.owner} (you)` : r.owner}</li>
+      {players.map((p) => (
+        <li key={p.player}>
+          {p.name || p.player}
+          {p.player === room.player && " (you)"}
+          {!p.connected && " (reconnecting)"}
+        </li>
       ))}
     </ul>
   );
@@ -321,13 +401,21 @@ function Talk({ room }: { room: ArenaRoom }) {
 
 ```tsx
 // main.tsx
+import { quickJoin } from "@irtio/client";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./app.js";
 
+const PROJECT = "https://rooms.irt.io/my-game/";
+
+// A ?room= link joins that room, as a room URL under the project URL;
+// without one, quick join finds a room with space, with
+// players.quickJoin on in irt.config.ts
+const room = new URLSearchParams(location.search).get("room");
+
 createRoot(document.querySelector("#root")!).render(
   <StrictMode>
-    <App roomId={new URLSearchParams(location.search).get("room") ?? "arena"} />
+    <App target={room ? new URL(room, PROJECT).href : () => quickJoin(PROJECT)} />
   </StrictMode>,
 );
 ```
@@ -350,8 +438,10 @@ How it fits together:
   `room.private.coins` after each state update; the buy call's reply
   isn't needed for the label, since the room's change to the wallet
   arrives with the next state update.
-- **`Players` ignores movement.** With `["owner"]`, it re-renders when a
-  runner enters or leaves, not 30 times a second as runners move.
+- **`Players` ignores movement.** `usePresence()` re-renders it when a
+  player joins, leaves or reconnects, not 30 times a second as runners
+  move. `useEntities(room, Runner, ["owner"])` would do the same for a
+  list of runners.
 - **`Talk` owns the voice.** It joins in an effect and disconnects in
   the cleanup, and `room.peers.speakers` is a new array only when the
   room changes who this player hears, so it works as a snapshot as is.

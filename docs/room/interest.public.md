@@ -21,7 +21,7 @@ Every function takes what it's asked about first and a [`HookContext`](/docs/roo
 ## Instance methods
 
 `Interest.keysOf(entity, context)`
-: Returns the keys, strings or numbers, of an entity. The room calls it at the end of each tick for entities that changed.
+: Returns the keys, strings or numbers, of an entity. The room calls it at the end of each tick for entities that changed. In place of one function, `keysOf` can be an object of functions by entity kind name, each given entities of its kind with their fields typed and called with `this` undefined. An entity of a kind it leaves out has no keys, so only its owner's connections see it, and one with no owner is seen by no connection. [`combine()`](/docs/room/combine) takes parts with one function.
 
 `Interest.subscriptionsOf(connection, context)`
 : Returns the keys a connection subscribes to. The room calls it for every connection each tick.
@@ -32,6 +32,8 @@ Every function takes what it's asked about first and a [`HookContext`](/docs/roo
 ## Description
 
 An entity that newly shares a key with a connection enters its view with all its fields; one that no longer shares any leaves it. A connection subscribes to at most `MAX_KEYS` (4096) keys and sees at most `MAX_VISIBLE` (16,384) entities; past either, the room logs an error and leaves the rest out. An error thrown in an interest function stops the room.
+
+Room code reads the views an interest gives with [`room.sees()`](/docs/room/room/sees), and sends a message only to the connections that see an entity with [`room.broadcast()`](/docs/room/room/broadcast)'s `seeing` option. `room.sees()` is the result of the view, after `Interest.sees()`, `limit` and the cap; `Interest.sees()` is the filter the room calls while it works the view out.
 
 ## Examples
 
@@ -63,4 +65,5 @@ export default defineRoom({
 
 - [`grid()`](/docs/room/grid)
 - [`combine()`](/docs/room/combine)
+- [`Room.sees()`](/docs/room/room/sees), for what a connection was shown
 - [Interest](/docs/room/guides/state-sync#interest), in the state sync guide

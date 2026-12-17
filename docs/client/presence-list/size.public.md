@@ -33,7 +33,7 @@ A card table seats four. The client shows how many seats are left until four pla
 // seats.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("table-3");
+const room = await connect("https://rooms.irt.io/my-game/table-3");
 
 function seats(): void {
   const left = 4 - room.presence.size;

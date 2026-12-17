@@ -60,7 +60,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Hero = entity("hero", { player: "string", hp: "u16", gold: "u32" }, { key: "player" });
 const schema = defineSchema({ entities: [Hero] });
 
-const room = await connect("dungeon-3", { schema });
+const room = await connect("https://rooms.irt.io/my-game/dungeon-3", { schema });
 
 room.addEventListener("update", () => {
   const hero = room.entities.get(Hero, room.player);
@@ -79,7 +79,7 @@ import { type ClientEntity, connect, defineSchema, entity } from "@irtio/client"
 const Ball = entity("ball", { x: "f32", y: "f32" });
 const schema = defineSchema({ entities: [Ball] });
 
-const room = await connect("pitch-9", { schema });
+const room = await connect("https://rooms.irt.io/my-game/pitch-9", { schema });
 
 room.addEventListener("message", ({ data }) => {
   const id = (data as { ball?: unknown } | null)?.ball;

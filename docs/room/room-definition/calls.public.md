@@ -57,7 +57,7 @@ Args that fail the call's fields or `parse` reject the call with `the args of <n
 
 TypeScript reports a declared call with no handler. For handlers kept in their own files, [`implement(schema, handlers)`](/docs/room/implement) types them against the schema, to spread into `calls` with the rest; see [Handlers in their own files](/docs/room/guides/calls#handlers-in-their-own-files).
 
-A handler runs as the call arrives, between ticks, like [`onMessage()`](/docs/room/room-definition/onmessage), after the caller's owner writes from before the call are applied. When the handler changed room state, the reply goes out after the state update that carries the change has saved it: at the next tick, or in a room without ticks as soon as the handler returns. So a reply means the change is saved. A reply with no change, and an error, go out at once.
+A handler runs as the call arrives, between ticks, like [`onMessage()`](/docs/room/room-definition/onmessage), after the caller's owner writes from before the call are applied. When the handler changed room state, the reply goes out after the state update that carries the change has saved it: at the next tick, or in a room without ticks as soon as the handler returns, or within 16 milliseconds when the room flushed less than 16 milliseconds before. So a reply means the change is saved. A reply with no change, and an error, go out at once.
 
 A call in flight when the connection drops or the room restarts fails on the client and isn't retried. The handler may or may not have run. A call made while the room sleeps is answered after it wakes.
 
@@ -65,13 +65,13 @@ A call in flight when the connection drops or the room restarts fails on the cli
 
 ### Voting to skip a map
 
-Each player can vote once to skip the map, and the reply tells them how many skips there are and how many are needed.
+Each player can vote once to skip the map, and the reply tells them how many skips there are and how many are needed. The votes are kept in room state rather than [`room.data`](/docs/room/room/data), so they survive the room hibernating or its room host restarting, and every client sees who voted.
 
 ```ts
 // vote.ts
-import { call, CallRejected, defineCalls, defineRoom, defineSchema, entity } from "@irtio/room";
+import { call, CallRejected, defineCalls, defineRoom, defineSchema, entity, json } from "@irtio/room";
 
-const Vote = entity("vote", { skips: "u8" });
+const Vote = entity("vote", { voters: json<string[]>([]) });
 
 const schema = defineSchema({
   state: Vote,
@@ -80,13 +80,11 @@ const schema = defineSchema({
 
 export default defineRoom({
   schema,
-  data: () => ({ voted: new Set<string>() }),
   calls: {
     skip(_args, { room, connection }) {
-      if (room.data.voted.has(connection.player)) throw new CallRejected("you already voted");
-      room.data.voted.add(connection.player);
-      room.state.skips = room.data.voted.size;
-      return { skips: room.state.skips, needed: Math.ceil(room.connections.size / 2) };
+      if (room.state.voters.includes(connection.player)) throw new CallRejected("you already voted");
+      room.state.voters = [...room.state.voters, connection.player];
+      return { skips: room.state.voters.length, needed: Math.ceil(room.connections.size / 2) };
     },
   },
 });

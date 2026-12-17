@@ -41,9 +41,11 @@ export const findActions = `
 <p part="error" role="alert"></p>
 `;
 
-/** The host's `project` attribute, a project URL; without it, the page's `irt-project` meta tag. */
-export function target(host: Element): { project?: string } {
-  return { project: host.getAttribute("project") ?? undefined };
+/** The host's `project` attribute, its project URL. Throws a TypeError without one. */
+export function target(host: Element): string {
+  const project = host.getAttribute("project");
+  if (!project) throw new TypeError(`<${host.localName}> needs a project attribute, the project URL, such as https://rooms.irt.io/my-game/`);
+  return project;
 }
 
 /** The router's message for a failed request, without the request the HTTP helpers prefix it with. */
@@ -52,7 +54,7 @@ export function failure(e: unknown): string {
 }
 
 export async function findByCode(host: Element, code: string): Promise<RoomJoinDetail> {
-  const url = await joinByCode(code, target(host));
+  const url = await joinByCode(target(host), code);
   return { room: decodeURIComponent(new URL(url).pathname.split("/").pop()!), url, joinCode: code.trim().toUpperCase() };
 }
 
@@ -74,13 +76,13 @@ export class RoomFinder {
   ) {
     const el = (part: string) => root.querySelector(`[part~="${part}"]`)!;
     el("create").addEventListener("click", () =>
-      void this.find(() => createRoom({ ...target(host), type: this.#type(), public: publicRooms || undefined, joinCode: true }).then(detail)),
+      void this.find(() => createRoom(target(host), { type: this.#type(), public: publicRooms || undefined, joinCode: true }).then(detail)),
     );
     el("join-form").addEventListener("submit", (e) => {
       e.preventDefault();
       void this.find(() => findByCode(host, (el("join-code") as HTMLInputElement).value));
     });
-    el("quick-join").addEventListener("click", () => void this.find(() => quickJoin({ ...target(host), type: this.#type() }).then(detail)));
+    el("quick-join").addEventListener("click", () => void this.find(() => quickJoin(target(host), { type: this.#type() }).then(detail)));
   }
 
   /** Runs one request at a time, showing its failure, and fires `room-join` with what it finds. */

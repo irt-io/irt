@@ -63,7 +63,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Bullet = entity("bullet", { x: "f32", y: "f32" });
 const schema = defineSchema({ entities: [Bullet] });
 
-const room = await connect("arena-3", { schema });
+const room = await connect("https://rooms.irt.io/my-game/arena-3", { schema });
 const sprites = new Map<number, string>();
 
 room.entities.onEnter(Bullet, (bullet) => sprites.set(bullet.id, `bullet-${bullet.id}`));

@@ -1,11 +1,8 @@
-/** The meta tag a page declares its project URL in, as a page declares its base URL. */
-const META = 'meta[name="irt-project"]';
-
 /** A room URL taken apart: where its router's HTTP endpoints are, and its project and room ID. */
 export interface RoomAddress {
   /** The room URL, normalised to http: or https:. */
   url: string;
-  /** The project URL the room URL resolves against, ending in a slash. */
+  /** The room's project URL, ending in a slash. */
   project: string;
   /** The router's base URL over HTTP(S), with no trailing slash; its client endpoints are under `/v1/`. */
   base: string;
@@ -13,33 +10,25 @@ export interface RoomAddress {
   room: string;
 }
 
-/** The page's project URL from its `irt-project` meta tag, or undefined without one or a document. */
-export function pageProject(): string | undefined {
-  if (typeof document === "undefined") return undefined;
-  return document.querySelector(META)?.getAttribute("content") ?? undefined;
-}
-
-/** The project URL to use: `project` when given, else the page's, ending in a slash. */
-export function projectUrl(project?: string | URL): URL {
-  const given = project ?? pageProject();
-  if (given === undefined) {
-    throw new TypeError(
-      "no project URL: pass `project`, such as https://rooms.irt.io/my-game/, or declare it in the page with <meta name=\"irt-project\" content=\"...\">",
-    );
+/** The project URL, ending in a slash. Throws a TypeError for one that isn't an absolute URL. */
+export function projectUrl(project: string | URL): URL {
+  if (!(project instanceof URL) && !URL.canParse(project)) {
+    throw new TypeError(`${String(project)} isn't a project URL: pass the whole URL, such as https://rooms.irt.io/my-game/`);
   }
-  const url = new URL(given);
+  const url = new URL(project);
   if (!url.pathname.endsWith("/")) url.pathname += "/";
   return httpUrl(url);
 }
 
 /**
- * Resolves a room URL, absolute or relative to the project URL, as `new URL(input, base)` does,
- * and takes it apart. Throws a TypeError for a relative URL with no project URL to resolve it
- * against, and for a URL whose path doesn't end in a project slug and a room ID.
+ * Takes a room URL apart. Throws a TypeError for one that isn't an absolute URL and for one
+ * whose path doesn't end in a project slug and a room ID.
  */
-export function resolveRoom(input: string | URL, project?: string | URL): RoomAddress {
-  const absolute = input instanceof URL || URL.canParse(input);
-  const url = httpUrl(absolute ? new URL(input) : new URL(input, projectUrl(project)));
+export function resolveRoom(input: string | URL): RoomAddress {
+  if (!(input instanceof URL) && !URL.canParse(input)) {
+    throw new TypeError(`${String(input)} isn't a room URL: pass the whole URL, such as https://rooms.irt.io/my-game/forest-7`);
+  }
+  const url = httpUrl(new URL(input));
   const parts = url.pathname.split("/");
   const room = decodeURIComponent(parts.pop() ?? "");
   const slug = decodeURIComponent(parts.pop() ?? "");
@@ -55,7 +44,7 @@ export function resolveRoom(input: string | URL, project?: string | URL): RoomAd
 }
 
 /** The slug of a project URL and its router's base URL, as `resolveRoom` gives them. */
-export function resolveProject(project?: string | URL): { project: string; base: string; slug: string } {
+export function resolveProject(project: string | URL): { project: string; base: string; slug: string } {
   const url = projectUrl(project);
   const parts = url.pathname.split("/");
   parts.pop();
@@ -121,4 +110,19 @@ export async function resolveConnect(roomUrl: string, fetchFn: typeof fetch = (.
   } catch {
     return roomUrl;
   }
+}
+
+/**
+ * Whether a URL is on a development host: loopback, or a name under .localhost or .test, as
+ * `irt dev` and @irtio/testing's rooms are. Checks only for development run there.
+ * @internal
+ */
+export function developmentHost(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return false;
+  }
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host.endsWith(".localhost") || host.endsWith(".test");
 }

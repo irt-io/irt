@@ -141,6 +141,7 @@ export class Replay extends TypedEventTarget<ReplayEventMap> {
     this.apply(this.chunks[start]!, "full");
     let i = start + 1;
     for (; i < this.chunks.length && this.chunks[i]!.tick <= target; i++) this.apply(this.chunks[i]!, "silent");
+    this.entities.forgetCleared();
     const enters: EntityEvent[] = [];
     for (const kind of this.schema.kinds) for (const entity of this.entities.all(kind)) enters.push({ type: "enter", entity });
     this.entities.emit(enters);
@@ -256,10 +257,8 @@ export function loadReplay(bytes: Uint8Array, opts?: ReplayOptions): Replay {
 
 /** A clip a room shared, as `loadClip` downloads it. */
 export interface ClipSource {
-  /** The URL of the room that made the clip, or one relative to the project URL. */
+  /** The URL of the room that made the clip, such as `https://rooms.irt.io/my-game/forest-7`. */
   room: string | URL;
-  /** The project URL a relative room URL resolves against; the page's `irt-project` meta tag when left out. */
-  project?: string | URL;
   /** The clip's ID, as `room.clip` returned it. */
   clip: string;
   /** A player token. Guests leave it out, which needs the project's guests setting. */
@@ -284,12 +283,13 @@ const CLIP_RETRIES = [250, 500, 1000, 2000];
  * Downloads a clip its room made with `share: true`, through the router's client HTTP API, and
  * loads it as loadReplay does, at its first tick. A 404 is tried again after 0.25, 0.5, 1 and
  * 2 seconds, since the clip may not be written yet. Rejects with an IrtError: with the HTTP
- * status, 404 for a clip that doesn't exist or isn't shared and 429 past the router's rate
+ * status, 404 for a clip that doesn't exist or its room didn't ask to share, 403 with the reason
+ * for one it asked to share that was kept unshared, and 429 past the router's rate
  * limit; or with code 0, a NetworkError when the router can't be reached and an AbortError or
  * TimeoutError when `signal` aborts.
  */
 export async function loadClip(source: ClipSource, opts?: ReplayOptions): Promise<Replay> {
-  const { base, slug, room } = resolveRoom(source.room, source.project);
+  const { base, slug, room } = resolveRoom(source.room);
   const path = `/v1/clips/${encodeURIComponent(slug)}/${encodeURIComponent(room)}/${encodeURIComponent(source.clip)}`;
   const headers: Record<string, string> = {};
   if (source.token) headers.authorization = `Bearer ${source.token}`;

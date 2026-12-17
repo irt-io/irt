@@ -22,7 +22,7 @@ A positive number of milliseconds, or `"forever"` to keep private state as long 
 
 ## Description
 
-Private state is kept by player ID, so a player who reconnects or rejoins within the retention gets theirs back. Once a player has been away for `privateRetention` of wall-clock time, hibernated time included, the room drops their private state. The room checks on wake and every 30 seconds.
+Private state is kept by player ID, so a player who reconnects or rejoins within the retention gets theirs back. Once a player has been away for `privateRetention` of wall-clock time, hibernated time included, the room drops their private state. The room checks on wake and every 30 seconds. A connection the router holds while the room [sleeps](/docs/room/guides/hibernation#sleeping-rooms) counts as connected, so a sleeping room keeps the private state of the players connected when it slept, however long it sleeps. A player who left before the sleep still has theirs dropped once their retention passes.
 
 Private state that [`room.private(player, { create: true })`](/docs/room/room/private) made for a player who hasn't connected counts its retention from when it was made. With `"forever"`, private state made for an ID that never joins is never dropped, so create it only for IDs you trust.
 

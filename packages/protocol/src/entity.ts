@@ -100,8 +100,11 @@ export interface Field {
   type: FieldType;
   /** Whether the entity's owner may write the field from the client. */
   writable: boolean;
-  /** Whether only the connections of the entity's owner are sent the field; the rest hold its default. */
-  ownerOnly: boolean;
+  /**
+   * Whether only the connections with access to the entity are sent the field, its owner's and
+   * those sharing an audience key with it; the rest hold its default.
+   */
+  restricted: boolean;
   /** A json field's initial value as JSON text, when it has one other than null. */
   initial?: string;
   /** A string field's most characters, from string(max), when it has a bound. */
@@ -112,8 +115,8 @@ export interface Kind<F extends Fields = Fields, W extends keyof F & string = an
   readonly name: string;
   readonly fields: readonly Field[];
   readonly fieldIndex: ReadonlyMap<string, number>;
-  /** Whether the kind has owner-only fields. */
-  readonly ownerOnly: boolean;
+  /** Whether the kind has restricted fields. */
+  readonly restricted: boolean;
   /** Whether the kind's entities are room state that no connection is ever sent, and that no player can own. */
   readonly hidden: boolean;
   /** The rules a native room enforces on the kind's entities, as declared, when it declares any. */
@@ -183,9 +186,10 @@ const ON_OWNER_LEAVE: readonly OnOwnerLeave[] = ["room", "leader", "delete"];
 
 /**
  * Declares an entity kind; the same declaration is imported by the room and its clients.
- * `writable` lists the fields an entity's owner may write from the client. `ownerOnly` lists
- * fields only the connections of the entity's owner are sent; every other connection holds
- * their defaults. They save bandwidth, and hide only values a player never owned. With
+ * `writable` lists the fields an entity's owner may write from the client. `restricted` lists
+ * fields only the connections with access to the entity are sent: its owner's, and those that
+ * share an audience key with it (`audiences` on defineRoom). Every other connection holds their
+ * defaults, and one that loses access is sent them. With
  * `hidden`, the kind's entities are saved and restored with room state like any other, but the
  * room never sends them to a connection, whatever its interest says, and no player can own one.
  * The rules, `spawn`, `max`, `ownership`, `position` and `limits`, are for native rooms,
@@ -198,22 +202,34 @@ const ON_OWNER_LEAVE: readonly OnOwnerLeave[] = ["room", "leader", "delete"];
 export function entity<F extends Fields, W extends keyof F & string = never, const N extends string = string>(
   name: N,
   fields: Unreserved<F>,
-  opts?: { writable?: readonly W[]; ownerOnly?: readonly (keyof F & string)[]; hidden?: boolean; key?: StringField<F>; onOwnerLeave?: OnOwnerLeave } & RuleOptions<F>,
+  opts?: {
+    writable?: readonly W[];
+    restricted?: readonly (keyof F & string)[];
+    /** @deprecated `restricted`'s old name, which means the same. */
+    ownerOnly?: readonly (keyof F & string)[];
+    hidden?: boolean;
+    key?: StringField<F>;
+    onOwnerLeave?: OnOwnerLeave;
+  } & RuleOptions<F>,
 ): Kind<F, W, N> {
   if (!NAME.test(name)) throw new Error(`invalid entity kind name ${JSON.stringify(name)}`);
   if (name.startsWith("irt_")) throw new Error(`${name}: kind names starting with irt_ are reserved for the IRT SDK's own kinds`);
-  const hidden = opts?.hidden ?? false;
-  if (hidden && (opts?.writable?.length ?? 0) + (opts?.ownerOnly?.length ?? 0) > 0) {
-    throw new Error(`${name} is hidden, so it can't have writable or owner-only fields: no player sees its entities, so none can own one`);
+  if (opts?.ownerOnly !== undefined && opts.restricted !== undefined) {
+    throw new Error(`${name} gives both restricted and ownerOnly, its old name; give only restricted`);
   }
-  let kind: Kind<F, W, N> = declare(name, fields as F, opts?.writable ?? [], opts?.ownerOnly ?? [], hidden);
+  const restricted = opts?.restricted ?? opts?.ownerOnly ?? [];
+  const hidden = opts?.hidden ?? false;
+  if (hidden && (opts?.writable?.length ?? 0) + restricted.length > 0) {
+    throw new Error(`${name} is hidden, so it can't have writable or restricted fields: no connection is sent its entities, so none can own one or have access to one`);
+  }
+  let kind: Kind<F, W, N> = declare(name, fields as F, opts?.writable ?? [], restricted, hidden);
   const key = opts?.key;
   if (key !== undefined) {
     const f = kind.fields.find((f) => f.name === key);
     if (!f) throw new Error(`${name}'s key is ${JSON.stringify(key)}, but it has no such field`);
     if (f.type !== "string") throw new Error(`${name}.${key} is its key, so it must be a string field, not ${f.type}`);
-    if (f.writable || f.ownerOnly) {
-      throw new Error(`${name}.${key} is its key, which only the room sets and every connection that sees the entity holds, so it can't be ${f.writable ? "writable" : "owner-only"}`);
+    if (f.writable || f.restricted) {
+      throw new Error(`${name}.${key} is its key, which only the room sets and every connection that sees the entity holds, so it can't be ${f.writable ? "writable" : "restricted"}`);
     }
     kind = { ...kind, key };
   }
@@ -236,16 +252,16 @@ function declare<F extends Fields, W extends keyof F & string, N extends string>
   name: N,
   fields: F,
   writableFields: readonly W[],
-  ownerOnlyFields: readonly string[],
+  restrictedFields: readonly string[],
   hidden: boolean,
 ): Kind<F, W, N> {
   const writable = new Set<string>(writableFields);
-  const ownerOnly = new Set<string>(ownerOnlyFields);
+  const restricted = new Set<string>(restrictedFields);
   const list: Field[] = [];
   for (const [field, decl] of Object.entries(fields)) {
     if (!NAME.test(field)) throw new Error(`invalid field name ${JSON.stringify(field)} in ${name}`);
     if (RESERVED.has(field)) throw new Error(`${name}.${field}: ${RESERVED_NAMES} are reserved field names`);
-    const f: Field = { name: field, type: decl as FieldType, writable: writable.delete(field), ownerOnly: ownerOnly.delete(field) };
+    const f: Field = { name: field, type: decl as FieldType, writable: writable.delete(field), restricted: restricted.delete(field) };
     if (typeof decl === "object" && decl !== null && (decl as JsonWithInitial).type === "json") {
       f.type = "json";
       const raw = (decl as JsonWithInitial).initial;
@@ -261,12 +277,12 @@ function declare<F extends Fields, W extends keyof F & string, N extends string>
   }
   if (list.length > 255) throw new Error(`${name} has more than 255 fields`);
   if (writable.size > 0) throw new Error(`${name} lists ${[...writable].join(", ")} as writable but has no such field`);
-  if (ownerOnly.size > 0) throw new Error(`${name} lists ${[...ownerOnly].join(", ")} as owner-only but has no such field`);
+  if (restricted.size > 0) throw new Error(`${name} lists ${[...restricted].join(", ")} as restricted but has no such field`);
   if (list.some((f) => f.initial !== undefined)) {
     const n = encodedSize({ fields: list }, list.map(defaultValue));
     if (n > MAX_ENTITY) throw new RangeError(`${name} is ${n} bytes with every field at its initial value; an entity is at most ${MAX_ENTITY}`);
   }
-  return { name, fields: list, fieldIndex: new Map(list.map((f, i) => [f.name, i])), ownerOnly: list.some((f) => f.ownerOnly), hidden };
+  return { name, fields: list, fieldIndex: new Map(list.map((f, i) => [f.name, i])), restricted: list.some((f) => f.restricted), hidden };
 }
 
 /**
@@ -323,6 +339,26 @@ export function defaultValue(field: Field): unknown {
 
 const IDENTITY: Quat = Object.freeze({ x: 0, y: 0, z: 0, w: 1 });
 
+/** When each kind's fields last logged a refused write, so a bad value written every tick logs once a minute. */
+const refusedAt = new WeakMap<Kind, Map<number, number>>();
+
+/**
+ * Logs a value room or stepper code wrote that its field can't hold, such as a fraction in a u16
+ * or NaN in an f32, which `coerce()` threw `e` for. The caller refuses the write rather than
+ * throwing, so one bad value doesn't stop the room for everyone, or a client's prediction; the
+ * stack points at the code that wrote it.
+ */
+export function refuseWrite(kind: Kind, field: number, e: unknown, outcome: string): void {
+  let at = refusedAt.get(kind);
+  if (!at) refusedAt.set(kind, (at = new Map()));
+  const now = Date.now();
+  if ((at.get(field) ?? -Infinity) > now - 60_000) return;
+  at.set(field, now);
+  const err = e as Error;
+  console.error(`${err.message}; the write was refused and ${outcome}. Writes of this field that fail again in the next minute aren't logged.
+${err.stack ?? ""}`);
+}
+
 /**
  * Normalises a value the way the encoder will, so both sides hold the same number. `max` is a
  * string field's bound from string(max).
@@ -358,15 +394,16 @@ export function coerce(type: FieldType, v: unknown, where: string, max?: number)
     }
     case "f32":
     case "angle":
+    case "f64": {
       if (typeof v !== "number") throw new TypeError(`${where} must be a number`);
-      return Math.fround(v);
-    case "f64":
-      if (typeof v !== "number") throw new TypeError(`${where} must be a number`);
-      return v;
+      const n = type === "f64" ? v : Math.fround(v);
+      if (!Number.isFinite(n)) throw new RangeError(`${where} must be a finite number, not ${v}${Object.is(n, v) ? "" : ` (${n} as an f32)`}`);
+      return n;
+    }
     case "quat":
       return quat(v, where);
     default: {
-      if (typeof v !== "number" || !Number.isInteger(v)) throw new TypeError(`${where} must be an integer`);
+      if (typeof v !== "number" || !Number.isInteger(v)) throw new TypeError(`${where} must be an integer, not ${typeof v === "number" ? v : JSON.stringify(v) ?? typeof v}`);
       const [min, max] = INT_RANGE[type]!;
       if (v < min || v > max) throw new RangeError(`${where} is ${v}; ${type} holds ${min} to ${max}`);
       return v;
@@ -514,12 +551,14 @@ export function readValue(r: Reader, type: FieldType): unknown {
   }
 }
 
+const SDK_VERSION = "5.6.0";
+
 /**
  * The kinds a room declares, in order: index 0 is the room's shared state, 1 its private state,
  * then its entity kinds, then PRESENCE. The room and its clients must build it from the same
  * declarations.
  */
-export class Schema<S extends Kind<any> = Kind, P extends Kind<any> = Kind, C extends Calls<any> = Calls, E extends Kind<any> = Kind> {
+export class Schema<S extends Kind<any> = Kind, P extends Kind<any> = Kind, C extends Calls<any> = Calls, E extends Kind<any> = Kind, V extends Kind<any> = Kind<any>> {
   readonly kinds: readonly Kind[];
   readonly hash: bigint;
   readonly state: S;
@@ -527,32 +566,46 @@ export class Schema<S extends Kind<any> = Kind, P extends Kind<any> = Kind, C ex
   readonly entities: readonly E[];
   /** PRESENCE as this copy of the SDK declares it, since a bundle can hold more than one. */
   readonly presence: typeof PRESENCE = PRESENCE;
+  /**
+   * The version of the SDK that made the schema, which a schema hash mismatch names. Schemas
+   * from 5.5.1 and earlier have none.
+   */
+  readonly sdk: string | undefined = SDK_VERSION;
   readonly calls: C;
   /** The kind a stepper's inputs are encoded with, when the schema declares one; inputs are JSON otherwise. */
   readonly input: Kind | undefined;
   /** The kinds a stepper emits as events, indexed by their place here. */
-  readonly events: readonly Kind[];
+  readonly events: readonly V[];
+  /** The indices of the input kind's fields other clients assume a player holds; empty when inputs aren't held. */
+  readonly held: readonly number[];
 
-  constructor(shared: S, priv: P, kinds: readonly E[], calls: C = new Calls({}) as C, input?: Kind<any>, events: readonly Kind<any>[] = []) {
+  constructor(shared: S, priv: P, kinds: readonly E[], calls: C = new Calls({}) as C, input?: Kind<any>, events: readonly V[] = [], held: readonly string[] = []) {
     this.state = shared;
     this.private = priv;
     this.entities = kinds;
     this.calls = calls;
     this.input = input;
     this.events = events;
+    if (held.length > 0 && !input) throw new Error("defineSchema's held names fields of the input kind, so the schema needs an input kind");
+    this.held = held.map((name) => {
+      const i = input!.fieldIndex.get(name);
+      if (i === undefined) throw new Error(`${name} isn't a field of ${input!.name}, the schema's input kind, so it can't be held`);
+      return i;
+    });
+    if (new Set(held).size < held.length) throw new Error("defineSchema's held names a field twice");
     this.kinds = [shared, priv, ...kinds, PRESENCE];
     const names = new Set<string>();
     this.kinds.forEach((k, i) => {
       if (i >= 2 && names.has(k.name)) throw new Error(`entity kind ${k.name} is declared twice`);
       names.add(k.name);
     });
-    if (shared.fields.some((f) => f.writable) || shared.ownerOnly) {
-      throw new Error(`${shared.name} is the room's shared state, which the room always owns; it can't have writable or owner-only fields`);
+    if (shared.fields.some((f) => f.writable) || shared.restricted) {
+      throw new Error(`${shared.name} is the room's shared state, which the room always owns; it can't have writable or restricted fields`);
     }
-    if (priv.ownerOnly) throw new Error(`${priv.name} is the room's private state, which only its player is sent; it can't have owner-only fields`);
+    if (priv.restricted) throw new Error(`${priv.name} is the room's private state, which only its player is sent; it can't have restricted fields`);
     if (shared.hidden || priv.hidden) throw new Error(`${shared.hidden ? shared.name : priv.name} is the room's shared or private state, which is sent to connections; it can't be hidden`);
-    if (input && (input.fields.some((f) => f.writable) || input.ownerOnly)) {
-      throw new Error(`${input.name} is the schema's input kind, which has no owner; it can't have writable or owner-only fields`);
+    if (input && (input.fields.some((f) => f.writable) || input.restricted)) {
+      throw new Error(`${input.name} is the schema's input kind, which has no owner; it can't have writable or restricted fields`);
     }
     const keyed = ([[shared, "the room's shared state"], [priv, "the room's private state"], [input, "the schema's input kind"]] as const).find(([k]) => k?.key !== undefined);
     if (keyed) throw new Error(`${keyed[0]!.name} is ${keyed[1]}, which isn't an entity kind; it can't declare a key`);
@@ -563,22 +616,26 @@ export class Schema<S extends Kind<any> = Kind, P extends Kind<any> = Kind, C ex
     for (const e of events) {
       if (eventNames.has(e.name)) throw new Error(`event kind ${e.name} is declared twice`);
       eventNames.add(e.name);
-      if (e.fields.some((f) => f.writable) || e.ownerOnly || e.key !== undefined || e.fields.some((f) => f.initial !== undefined)) {
-        throw new Error(`${e.name} is an event kind, which is never an entity; it can't have writable, owner-only or key fields, or json fields with initial values`);
+      if (e.fields.some((f) => f.writable) || e.restricted || e.key !== undefined || e.fields.some((f) => f.initial !== undefined)) {
+        throw new Error(`${e.name} is an event kind, which is never an entity; it can't have writable, restricted or key fields, or json fields with initial values`);
       }
     }
-    // Owner-only fields and bounded strings are marked, so only kinds that use them change hash.
+    // Restricted fields and bounded strings are marked, so only kinds that use them change hash.
+    // Live builds' hashes already carry `^`, so changing the mark changes theirs.
     // An initial value is described last, as it can hold any character.
     const describe = (k: Kind) =>
-      `${k.name}${k.hidden ? "?" : ""}{${k.fields.map((f) => `${f.name}:${f.type}${f.max === undefined ? "" : `(${f.max})`}${f.writable ? "!" : ""}${f.ownerOnly ? "^" : ""}${f.initial === undefined ? "" : `=${f.initial}`}`).join(",")}}`;
+      `${k.name}${k.hidden ? "?" : ""}{${k.fields.map((f) => `${f.name}:${f.type}${f.max === undefined ? "" : `(${f.max})`}${f.writable ? "!" : ""}${f.restricted ? "^" : ""}${f.initial === undefined ? "" : `=${f.initial}`}`).join(",")}}`;
     // Without an input kind the hash is what it was before schemas could declare one.
     this.hash = fnv1a64(
-      this.kinds.map(describe).join(";") + (input ? `;input:${describe(input)}` : "") + (events.length > 0 ? `;events:${events.map(describe).join(";")}` : ""),
+      this.kinds.map(describe).join(";") +
+        (input ? `;input:${describe(input)}` : "") +
+        (held.length > 0 ? `;held:${held.join(",")}` : "") +
+        (events.length > 0 ? `;events:${events.map(describe).join(";")}` : ""),
     );
   }
 
   eventIndex(event: Kind<any>): number {
-    const i = this.events.indexOf(event);
+    const i = (this.events as readonly Kind<any>[]).indexOf(event);
     if (i < 0) throw new Error(`${event.name} isn't one of this room's schema's events; list it in defineSchema's events`);
     return i;
   }
@@ -602,11 +659,13 @@ export class Schema<S extends Kind<any> = Kind, P extends Kind<any> = Kind, C ex
   }
 }
 
+const SCHEMA_OPTIONS = ["state", "private", "entities", "calls", "input", "events", "held"];
+
 /**
  * Declares a room's schema once, in a module the room and its clients both import. Without
  * `state` or `private`, the room has an empty one; without `calls`, it has none.
  */
-export function defineSchema<S extends Kind<any> = Kind<{}>, P extends Kind<any> = Kind<{}>, C extends Calls<any> = Calls, E extends Kind<any> = never>(decl: {
+export function defineSchema<S extends Kind<any> = Kind<{}>, P extends Kind<any> = Kind<{}>, C extends Calls<any> = Calls, E extends Kind<any> = never, V extends Kind<any> = Kind<any>>(decl: {
   state?: S;
   private?: P;
   entities?: readonly E[];
@@ -620,9 +679,21 @@ export function defineSchema<S extends Kind<any> = Kind<{}>, P extends Kind<any>
    * Kinds a stepper emits as events with `world.emit`, each field of the event's payload. They're
    * never created as entities.
    */
-  events?: readonly Kind<any>[];
-}): Schema<S, P, C, E> {
-  return new Schema((decl.state ?? entity("state", {})) as S, (decl.private ?? entity("private", {})) as P, decl.entities ?? [], decl.calls, decl.input, decl.events);
+  events?: readonly V[];
+  /**
+   * Fields of the input kind the room sends other clients after each input, so their predictions
+   * step this player as if still holding them until the next. Leave out one-shots such as a jump
+   * or a shot, which would repeat every predicted tick, and anything other players mustn't see;
+   * a held input has those at their zero value.
+   */
+  held?: readonly string[];
+}): Schema<S, P, C, E, V> {
+  // TypeScript catches an unknown option only in an object literal, and plain JavaScript never.
+  const unknown = Object.keys(decl).filter((k) => !SCHEMA_OPTIONS.includes(k));
+  if (unknown.length > 0) {
+    throw new Error(`defineSchema has no option ${unknown.join(" or ")}; its options are ${SCHEMA_OPTIONS.slice(0, -1).join(", ")} and ${SCHEMA_OPTIONS.at(-1)}`);
+  }
+  return new Schema((decl.state ?? entity("state", {})) as S, (decl.private ?? entity("private", {})) as P, decl.entities ?? [], decl.calls, decl.input, decl.events, decl.held);
 }
 
 /** FNV-1a 64 of a schema's description, which tests/vectors/schema-hash.json checks. */
@@ -639,7 +710,15 @@ export function hashHex(hash: bigint): string {
   return `0x${hash.toString(16).padStart(16, "0")}`;
 }
 
-/** Entity IDs 0 and 1 are the shared and private state; rooms assign IDs from 2. */
+/** The shared state's entity ID, which a stepper reads it by: `world.get(SHARED_ID)`. */
 export const SHARED_ID = 0;
+/** Entity ID 1 is the private state; rooms assign IDs from 2. */
 export const PRIVATE_ID = 1;
 export const FIRST_ENTITY_ID = 2;
+/**
+ * The first of the entity IDs kept for a client's predicted spawns, up to the top of the u32s. A
+ * room's automatic IDs stop below it, and it refuses explicit IDs in it.
+ */
+export const FIRST_PROVISIONAL_ID = 0xfff0_0000;
+/** The most creations one input's step may make, of all kinds together, on the room and in a prediction. */
+export const MAX_SPAWNS = 64;

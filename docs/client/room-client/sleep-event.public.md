@@ -29,9 +29,10 @@ While the room sleeps:
 
 - Messages, calls and writes the client sends wake the room and reach it once it has woken. Calls made meanwhile are answered, not failed.
 - Unreliable messages and inputs are dropped.
-- The client pings every 15 seconds instead of every 2. The router answers without the room's tick, so the answers don't change [`serverTick()`](/docs/client/room-client/servertick) or [`rtt`](/docs/client/room-client/rtt).
+- The client pings every 15 seconds instead of every 2. The router answers without the room's tick, so the answers don't change [`rtt`](/docs/client/room-client/rtt).
+- [`serverTick()`](/docs/client/room-client/servertick) holds still, as the room's ticks do, until the client holds the woken room's state.
 
-The room wakes when anything wakes it, such as another player's move or its alarm, and the client fires a [`wake` event](/docs/client/room-client/wake-event). If the connection drops while the room sleeps, `asleep` is `false` again and the client reconnects as after any drop.
+The room wakes when anything wakes it, such as another player's move or one of its alarms, and the client fires a [`wake` event](/docs/client/room-client/wake-event). If the connection drops while the room sleeps, `asleep` is `false` again and the client reconnects as after any drop.
 
 ## Examples
 

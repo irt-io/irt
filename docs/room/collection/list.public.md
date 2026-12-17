@@ -40,7 +40,7 @@ list(options)
 
 ### Return value
 
-A `Promise` that resolves with `{ entries, next }`. Each entry has the properties [`get()`](/docs/room/collection/get) gives but `value`. `next` is `null` on the last page.
+A `Promise` that resolves with `{ entries, next }`. Each entry has the properties [`get()`](/docs/room/collection/get) gives but `value`, its `files` included. `next` is `null` on the last page.
 
 ### Exceptions
 

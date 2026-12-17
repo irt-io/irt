@@ -29,7 +29,7 @@ The room sets each player's name. The client shows its own, or its player ID unt
 // me.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 room.presence.addEventListener("change", ({ entry, changed }) => {
   if (entry === room.presence.me && changed.includes("name")) console.log(`playing as ${entry.name}`);

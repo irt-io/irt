@@ -17,6 +17,7 @@ import {
   decodePart,
   decodeServer,
   encodeChange,
+  FLAG_ENTITY,
   FLAG_FROM,
   FLAG_JSON,
   FLAG_TO,
@@ -26,6 +27,7 @@ import {
   encodeCorrect,
   encodeEnter,
   encodeEvent,
+  encodeHeld,
   encodeLeave,
   encodeOwner,
   encodeServer,
@@ -87,10 +89,9 @@ describe("schema hashes", () => {
     expect(hashHex(defineSchema({ entities: [ship] }).hash)).toBe(vectors.vectors[1]!.hash);
   });
 
-  it("go in hello as 64 bits from protocol 7 and as the low 32 before", () => {
-    const hello = { type: "hello", project: "p", room: "r1", token: "", schemaHash: 0x0123456789abcdefn } as const;
-    expect(decodeClient(encodeClient({ ...hello, version: 7 }))).toEqual({ ...hello, version: 7 });
-    expect(decodeClient(encodeClient({ ...hello, version: 6 }))).toEqual({ ...hello, version: 6, schemaHash: 0x89abcdefn });
+  it("go in hello as 64 bits", () => {
+    const hello = { type: "hello", version: 10, project: "p", room: "r1", token: "", schemaHash: 0x0123456789abcdefn } as const;
+    expect(decodeClient(encodeClient(hello))).toEqual(hello);
   });
 });
 
@@ -177,7 +178,7 @@ describe("client messages", () => {
     // The hash this schema had before schemas could declare an input kind, so builds keep theirs.
     expect(defineSchema({ entities: [Runner] }).hash).toBe(0xe37e04458969aaa4n);
     expect(defineSchema({ entities: [Runner], input: ShooterInput }).hash).not.toBe(defineSchema({ entities: [Runner] }).hash);
-    expect(() => defineSchema({ input: entity("input", { x: "f32" }, { writable: ["x"] }) })).toThrow(/can't have writable or owner-only fields/);
+    expect(() => defineSchema({ input: entity("input", { x: "f32" }, { writable: ["x"] }) })).toThrow(/can't have writable or restricted fields/);
   });
 
   it("round-trip welcome and ack", () => {
@@ -186,10 +187,43 @@ describe("client messages", () => {
     expect(decodeServer(encodeServer({ type: "ack", tick: 4, seq: 2 }))).toEqual({ type: "ack", tick: 4, seq: 2 });
   });
 
+  it("ends a welcome with the server time only when it has one", () => {
+    const old = { type: "welcome", connection: 3, player: "p", guestToken: "", generation: 7, tickRate: 30, tick: 0, version: 10 } as const;
+    const timed = { ...old, version: 11, serverTime: 1_765_000_000_123.5 };
+    expect(encodeServer(timed).length).toBe(encodeServer(old).length + 8);
+    expect(decodeServer(encodeServer(timed))).toEqual(timed);
+    expect(decodeServer(encodeServer(old))).not.toHaveProperty("serverTime");
+  });
+
   it("rejects unknown types and trailing bytes", () => {
     expect(() => decodeClient(new Uint8Array([99]))).toThrow(ProtocolError);
     const ping = encodeClient({ type: "ping", clientTime: 1, rtt: 0 });
     expect(() => decodeClient(new Uint8Array([...ping, 0]))).toThrow(ProtocolError);
+  });
+});
+
+describe("client protocol 10", () => {
+  const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+
+  it("names an entity on a message after the view tick, as the native room core reads it", () => {
+    const m = { type: "message", flags: FLAG_JSON, view: 150.5, entity: 42, payload: new TextEncoder().encode("{}") } as const;
+    expect(hex(encodeClient(m))).toBe("020d9601802a7b7d");
+    expect(decodeClient(encodeClient(m))).toEqual(m);
+    expect(() => encodeClient({ type: "message", flags: 0, to: ["a"], entity: 1, payload: new Uint8Array() })).toThrow(/not both/);
+    expect(() => decodeClient(Uint8Array.from([2, FLAG_ENTITY | FLAG_TO, 42, 1, 1, 97]))).toThrow(ProtocolError);
+  });
+
+  it("names an entity message's sender and entity on the room's message", () => {
+    const m = { type: "unreliable", flags: 0, from: "bob", entity: 300, payload: Uint8Array.from([1]) } as const;
+    expect(hex(encodeServer(m))).toBe("030a03626f62ac0201");
+    expect(decodeServer(encodeServer(m))).toEqual(m);
+  });
+
+  it("ends a write with its sequence and update numbers, each read only when bytes remain", () => {
+    const writes = [{ id: 2, changes: Uint8Array.from([0]) }];
+    expect(decodeClient(encodeClient({ type: "write", writes, seq: 7, update: 42 }))).toEqual({ type: "write", writes, seq: 7, update: 42 });
+    expect(decodeClient(encodeClient({ type: "write", writes, seq: 7 }))).toEqual({ type: "write", writes, seq: 7 });
+    expect(hex(encodeClient({ type: "write", writes, seq: 7, update: 42 }))).toBe("060102010007" + "2a");
   });
 });
 
@@ -210,6 +244,39 @@ describe("state updates", () => {
     expect(defineSchema({ entities: [Runner], events: [Shot] }).hash).not.toBe(defineSchema({ entities: [Runner] }).hash);
     expect(() => defineSchema({ events: [entity("shot", { x: "f32" }, { writable: ["x"] })] })).toThrow(/event kind, which is never an entity/);
     expect(() => defineSchema({ events: [Shot, entity("shot", { y: "f32" })] })).toThrow(/declared twice/);
+  });
+
+  it("round-trip a player's held input fields, and a player who holds none", () => {
+    const Move = entity("move", { dx: "f32", jump: "bool", aim: "angle" });
+    const holding = defineSchema({ entities: [Player], input: Move, held: ["aim", "dx"] });
+    const [part] = packParts(4, 4, 1, false, [encodeHeld(holding, "bob", [1.5, -0.5]), encodeHeld(holding, "ana", undefined)]);
+    expect(decodePart(part!, holding, () => undefined).ops).toEqual([
+      { op: "held", player: "bob", values: [1.5, -0.5] },
+      { op: "held", player: "ana", values: undefined },
+    ]);
+    expect(holding.held).toEqual([2, 0]);
+  });
+
+  it("hash a schema's held fields, and refuse ones its input kind doesn't have", () => {
+    const Move = entity("move", { dx: "f32", jump: "bool" });
+    const plain = defineSchema({ entities: [Player], input: Move });
+    expect(defineSchema({ entities: [Player], input: Move, held: [] }).hash).toBe(plain.hash);
+    expect(defineSchema({ entities: [Player], input: Move, held: ["dx"] }).hash).not.toBe(plain.hash);
+    expect(defineSchema({ entities: [Player], input: Move, held: ["dx"] }).hash).not.toBe(defineSchema({ entities: [Player], input: Move, held: ["jump"] }).hash);
+    expect(() => defineSchema({ entities: [Player], held: ["dx"] })).toThrow(/needs an input kind/);
+    expect(() => defineSchema({ entities: [Player], input: Move, held: ["dy"] })).toThrow(/dy isn't a field of move/);
+    expect(() => defineSchema({ entities: [Player], input: Move, held: ["dx", "dx"] })).toThrow(/names a field twice/);
+  });
+
+  it("refuses an option it doesn't know, naming the ones it does", () => {
+    // A JavaScript schema module, which no type check sees
+    const misspelt: Parameters<typeof defineSchema>[0] = JSON.parse('{ "entites": [] }');
+    expect(() => defineSchema(misspelt)).toThrow("defineSchema has no option entites; its options are state, private, entities, calls, input, events and held");
+  });
+
+  it("names the SDK version that made a schema", () => {
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    expect(defineSchema({ entities: [Player] }).sdk).toBe(version);
   });
 
   it("decodes enter, change and leave in one part", () => {
@@ -389,19 +456,28 @@ describe("state updates", () => {
   it("gives a typed json field the same schema hash as a plain one", () => {
     const typed = new Schema(Shared, entity("private", { hand: json<string[]>() }), [Player, Chunk]);
     expect(typed.hash).toBe(schema.hash);
-    expect(typed.private.fields).toEqual([{ name: "hand", type: "json", writable: false, ownerOnly: false }]);
+    expect(typed.private.fields).toEqual([{ name: "hand", type: "json", writable: false, restricted: false }]);
   });
 
   it("puts a json field's initial value in the schema hash, and none for null", () => {
     const Pile = entity("pile", { cards: json<string[]>(["ace"]), n: "u8" }, { writable: ["n"] });
     // crates/native and crates/control check this same hash.
     expect(defineSchema({ entities: [Pile] }).hash).toBe(0x776295776658beaen);
-    expect(Pile.fields[0]).toEqual({ name: "cards", type: "json", writable: false, ownerOnly: false, initial: '["ace"]' });
+    expect(Pile.fields[0]).toEqual({ name: "cards", type: "json", writable: false, restricted: false, initial: '["ace"]' });
     const unset = entity("pile", { cards: json<string[] | null>(null), n: "u8" }, { writable: ["n"] });
     expect(defineSchema({ entities: [unset] }).hash).toBe(defineSchema({ entities: [entity("pile", { cards: "json", n: "u8" }, { writable: ["n"] })] }).hash);
     expect(defineSchema({ entities: [entity("pile", { cards: json<string[]>([]), n: "u8" }, { writable: ["n"] })] }).hash).not.toBe(0x776295776658beaen);
     expect(manifestKinds(defineSchema({ entities: [Pile] }))[2]!.fields[0]).toEqual({ name: "cards", type: "json", writable: false, ownerOnly: false, initial: '["ace"]' });
     expect(nativeSchema(manifestKinds(defineSchema({ entities: [Pile] }))).hash).toBe(0x776295776658beaen);
+  });
+
+  it("mark a restricted field ownerOnly in a manifest, the name the manifest kept, and read it back", () => {
+    const schema = defineSchema({ entities: [entity("car", { x: "f32", vx: "f32" }, { restricted: ["vx"] })] });
+    const kinds = manifestKinds(schema);
+    expect(kinds[2]!.fields.map((f) => f.ownerOnly)).toEqual([false, true]);
+    const again = nativeSchema(kinds);
+    expect(again.hash).toBe(schema.hash);
+    expect(again.entities[0]!.fields.map((f) => f.restricted)).toEqual([false, true]);
   });
 
   it("types a json field T with an initial value and T | null without one", () => {
@@ -472,8 +548,8 @@ describe("field limits", () => {
 
   it("bound a string by its length in UTF-16 code units, under the 16 KB of UTF-8", () => {
     const Tag = entity("tag", { label: string(4), plain: "string" }, { key: "label" });
-    expect(Tag.fields[0]).toEqual({ name: "label", type: "string", writable: false, ownerOnly: false, max: 4 });
-    expect(Tag.fields[1]).toEqual({ name: "plain", type: "string", writable: false, ownerOnly: false });
+    expect(Tag.fields[0]).toEqual({ name: "label", type: "string", writable: false, restricted: false, max: 4 });
+    expect(Tag.fields[1]).toEqual({ name: "plain", type: "string", writable: false, restricted: false });
     expectTypeOf<ValuesOf<typeof Tag>>().toEqualTypeOf<{ label: string; plain: string }>();
     expect(coerce("string", "abcd", "tag.label", 4)).toBe("abcd");
     expect(coerce("string", "😀😀", "tag.label", 4)).toBe("😀😀");
@@ -510,6 +586,11 @@ describe("field limits", () => {
   it("tell a client of the wrong room type not to reconnect", () => {
     expect(CloseCode.RoomTypeMismatch).toBe(4015);
     expect(reconnectAfter(4015)).toBe("never");
+  });
+
+  it("tell a client stopped by its project's free usage not to reconnect", () => {
+    expect(CloseCode.FreeUsage).toBe(4016);
+    expect(reconnectAfter(4016)).toBe("never");
   });
 
   it("give the room and its clients the same schema from the same declarations", () => {
@@ -617,7 +698,7 @@ describe("entity keys", () => {
     [{ key: "nope" }, 'thing\'s key is "nope", but it has no such field'],
     [{ key: "x" }, "thing.x is its key, so it must be a string field, not f32"],
     [{ key: "label", writable: ["label"] }, "so it can't be writable"],
-    [{ key: "label", ownerOnly: ["label"] }, "so it can't be owner-only"],
+    [{ key: "label", restricted: ["label"] }, "so it can't be restricted"],
   ])("refuse %j", (opts, message) => {
     expect(() => entity("thing", fields, opts as never)).toThrow(message);
   });

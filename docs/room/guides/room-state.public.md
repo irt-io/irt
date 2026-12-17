@@ -36,8 +36,11 @@ wall-clock time after the player was last connected, hibernated time
 included: 24 hours by default (`PRIVATE_RETENTION` in `@irtio/room`). It's
 checked when the room wakes and every 30 seconds, and a player who comes
 back within it gets theirs back. Room state as a whole is kept until the
-room is deleted: after `rooms.retention` passes with the room
-hibernated, 7 days by default, or through the API.
+room is deleted: after its retention passes with the room hibernated,
+7 days by default, or through the API. A game whose players come back
+to a room after longer than that, such as a farm or a persistent world,
+sets `retention: "forever"` or a long period on that room type; see
+[Persistent rooms](/docs/room/guides/hibernation#persistent-rooms).
 
 So by default a player's private state can expire long before the room
 does. A room players come back to over days, such as a saved dungeon run
@@ -79,13 +82,36 @@ room code that crashes, hangs or runs out of memory can't lose it:
 
 | What fails | What the room loses |
 |---|---|
-| Room code throws where that stops the room | Nothing before the tick that threw. Clients close with 4007, and the next connection wakes the room from its room state |
+| Room code throws where that stops the room | Nothing before the tick that threw. Clients reconnect with 4008 and wake the room from its room state; a room that stops 3 times in a row closes them with 4007 instead. See [Hook errors](/docs/room/room-definition#hook-errors) |
 | The room host crashes, or the watchdog kills it after 5 seconds of blocked event loop | Nothing already sent: at most the tick in progress. Its rooms restart in a new room host and clients reconnect with 4008 |
 | The host machine, or IRT's host daemon on it, fails | Up to the last 30 seconds, since the last write to object storage, and more while object storage can't be reached. Player and project data writes are kept, so see [Writes that may or may not have happened](/docs/room/guides/player-data#writes-that-may-or-may-not-have-happened) |
 
 After any restart, the room starts from room state with `onWake()`, not
 `onCreate()`, and `onLeave()` doesn't run for the connections that were
 open. See [Hooks](/docs/room/one-page#hooks).
+
+## What writes cost
+
+Since every write is saved, each entity that changed costs the room
+time whether or not any client is sent it. Once a tick, or in a room
+without ticks after the code that made the changes, the room **flushes**
+them: it first encodes the entities that changed, hidden kinds
+included, and sends the changes to the host daemon, which appends them
+to the log. Then it works out, packs and sends each connection's state
+update. A hidden kind skips only that second part, so in a room that
+sends every client the same update, writing 1000 hidden entities costs
+about as much as writing 1000 visible ones. The
+[tick profiler](/docs/tools/dev-tools#tick-profiler) shows the first
+part as `store` and the second as `assemble`, `pack` and `send`.
+
+So keep in entities what clients see and what the room needs back after
+a wake. Values that last only for a tick, or that the room can work out
+again, such as a path a creep follows, a cooldown it counts down each
+tick or the targets a tower considers, belong in local variables or in
+`room.data`, which aren't saved and cost nothing at the flush. `data()`
+builds `room.data` again on each start and wake. An entity that moves
+along a path can store the path and when it started, written once a
+path, rather than its position, written every tick.
 
 ## Steppers
 
@@ -168,7 +194,11 @@ across steps there too; see
   through its `fetch()`; see the [HTTP API](/docs/http#rooms). Both wake
   a hibernated room.
 - Under `irt dev`, room state is in `.irt/data`, so it survives restarts
-  of `irt dev`. Delete the directory to start every room fresh.
+  of `irt dev`. To start a room fresh, delete it in the
+  [inspector](/docs/tools/dev-tools#inspector); to start every room
+  fresh, run [`irt dev --reset`](/docs/tools/cli#irt-dev---port-7350---no-watch---reset).
+  Both delete the rooms' room-scoped collection entries too, and keep
+  player data, global and player collections, replays and clips.
 
 ## Changing its shape
 
@@ -178,19 +208,62 @@ migration. See [Room state versions](/docs/hosting/builds#room-state-versions).
 
 ## Limits
 
-Room state is at most 32 MB, the base plus its log. A room that grows
-past it stops with `room state is 33.0 MB; the limit is 32 MB` and its
-clients close with 4007. Past 24 MB, the project's logs say so once, as
-`room <id>: room state is 24.1 MB; the room stops at 32 MB`, and
-`irt rooms show <id>` prints a room's size as last saved. In tests,
-`t.stored()` has the room state itself. Each entity must fit in 61,376 bytes, and
+Room state is at most 8 MB in a `standard` room, 16 MB in a `large`
+one and 32 MB in an `extra-large` one, so the room state and the copy a
+save encodes fit the memory its size reserves. The limit counts the
+base, the whole room state as a save encodes it, which is what
+`irt simulate` measures; the log of changes since doesn't count, and a
+room that changes a lot is saved sooner.
+[`room.stateSize`](/docs/room/room/statesize) is its size and
+[`room.stateLimit`](/docs/room/room/statelimit) the limit. A write that
+would grow room state past the limit throws a `RangeError` and changes
+nothing: creating an entity, setting a `bytes`, `string` or `json`
+field, or a `patch()` that lengthens a `bytes` field. Catch it to refuse
+the edit; writes that shrink room state always work. An owner's write
+that doesn't fit is rejected whole, none of its fields applied, and
+logged.
+
+Like any throw, one left uncaught in `onMessage()` or a call drops that
+message or call, but one in `onTick()`, a stepper's step, `onCreate()`
+or `onWake()` stops the room. Writes there that may grow room state,
+such as a stepper placing blocks, need their own check of
+`room.stateSize` or a `try`.
+
+Some growth isn't checked as it happens, and the next save measures it:
+a player's first private state, `json` values changed in place, bans,
+voice mutes and bots, what the stepper's `save()` returns, and a
+migration. A room it takes over the limit keeps running, refusing
+writes that grow room state. One more than an eighth over stops with
+`room state is 9.1 MB, more than an eighth past the limit of 8 MB`,
+and its clients close with 4007. It stops the same way at every wake,
+so a migration that takes room state that far over needs a build with
+a smaller one. Between saves, room state and the changes since can
+reach twice the limit, or 38 MB in an `extra-large` room, before the
+room stops, with the reason in the project's logs. It wakes when
+someone connects, from its last save within the limit, or within an
+eighth past it for a room already over. Past three quarters of the
+limit, the project's logs say so once, as
+`room <id>: room state is 6.1 MB of its 8 MB limit`, and
+`irt rooms show <id>` prints a room's size as last saved, with the
+changes since apart. In tests,
+`t.stored()` has the room state itself, and
+[`irt simulate`](/docs/tools/simulate) checks a run against the
+`standard` limit. Sizes are the room state's encoded bytes, before any
+compression: a `bytes` field counts its length, and the DEFLATE that
+shrinks large state updates on the wire doesn't apply. Each entity must fit in 61,376 bytes, and
 fields have their own caps; see [Limits](/docs/hosting/limits#state-sync).
 
 Big rooms are usually big because of a few kinds of data:
 
 - **Worlds.** Split them into chunk entities with `bytes` fields, start
   empty chunks as empty bytes, and `patch` them, so the log carries only
-  edits.
+  edits. A chunk counts its `bytes` and a few bytes more, so a
+  `standard` room holds about 900 chunks of 8 KB, or 450 of 16 KB, with
+  room left for players. Every chunk is in the room's memory, and each
+  base, written every 30 seconds while anything changes, holds all of
+  them. A world bigger than that can create chunks as players come near
+  them, in `onTick()`, rather than all in `onCreate()`, so room state
+  holds only the parts players have reached.
 - **Private state of players long gone.** It's dropped after
   `privateRetention`, 24 hours by default; don't copy it into
   `room.state`, and keep `"forever"` for rooms with a bounded set of
@@ -198,16 +271,30 @@ Big rooms are usually big because of a few kinds of data:
 - **Histories.** A chat log or move list in a `json` field is rewritten
   whole on each change and grows forever. Cap it, or keep it in your
   backend.
+- **An engine's own save.** An engine a [stepper](#steppers) drives
+  saves through its `save()`. One room code drives itself, saving its
+  world as one opaque blob, can keep it in a `bytes` field of a hidden
+  kind, compressed first, such as with `gzipSync()` from `node:zlib`. A
+  blob past the 48 KB a `bytes` field holds is split across several
+  entities. The blob changes whole at each write, so write it on an
+  interval, such as every 30 seconds, and in `onHibernate()`, and load
+  it back into the engine in `onWake()`.
 
 ## Common mistakes
 
 - **Saving by hand.** There's nothing to call; every write to an entity,
   `room.state` or private state is saved.
 - **Keeping game state in `room.data` or module variables.** It's gone
-  after a hibernate or a crash. Rebuild derived data in `onWake()`.
+  after a hibernate or a crash, queued intents waiting for the next tick
+  included. Rebuild derived data in `onWake()`.
+- **Using a hidden kind as scratch space.** A hidden entity isn't sent
+  to clients, but every write to it is saved and costs time at the
+  flush, as any entity's does. Keep values the room works out again each
+  tick in local variables or `room.data`; see
+  [What writes cost](#what-writes-cost).
 - **Expecting `onLeave()` before a crash.** It doesn't run; the room wakes
   with every entity as it was.
 - **Storing per-room data in a stepper's closure.** Every room in the room
   host shares it; key it by `world`.
 - **Growing a `json` field without bound.** It's rewritten whole on every
-  change and counts toward 32 MB.
+  change and counts toward the room's limit.

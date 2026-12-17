@@ -7,8 +7,8 @@ import { part } from "./fakes.js";
 
 const matched: Drift = { rate: 0, average: 0, peak: 0, last: 0, fields: [], verdict: "matched" };
 
-function fakePrediction(drift: Drift, entity?: { id: number; kind: { name: string } }, mispredictions = 0) {
-  return { drift, entity, mispredictions };
+function fakePrediction(drift: Drift, entity?: { id: number; kind: { name: string } }, mispredictions = 0, stepperStatus?: string) {
+  return { drift, entity, mispredictions, stepperStatus };
 }
 
 function mount(predictions: unknown[]): DriftPanel {
@@ -42,6 +42,25 @@ describe("<irt-drift>", () => {
     expect(b!.querySelector('[part~="last"]')!.textContent).toBe("0.15 (x, y)");
     expect(b!.querySelector('[part~="mispredictions"]')!.textContent).toBe("1,234");
     expect(b!.querySelector('[part~="hint"]')!.textContent).toMatch(/stepper and the room disagree/);
+  });
+
+  it("shows the stepper's status line under a prediction that has one", async () => {
+    vi.useFakeTimers();
+    const el = mount([fakePrediction(matched, { id: 1, kind: { name: "car" } }, 0, "contacts: fast (auto switched: over time budget)"), fakePrediction(matched)]);
+    await vi.advanceTimersByTimeAsync(0);
+    const [a, b] = rows(el);
+    expect(a!.querySelector('[part~="stepper"]')!.textContent).toBe("contacts: fast (auto switched: over time budget)");
+    expect(b!.querySelector('[part~="stepper"]')).toBeNull();
+  });
+
+  it("shows a line on each prediction's bubble", async () => {
+    vi.useFakeTimers();
+    const p = { ...fakePrediction(matched, { id: 1, kind: { name: "hero" } }), bubbleDrift: { ...matched, rate: 0.25, peak: 0.08, verdict: "diverging", members: 3, membersPeak: 5 } };
+    const el = mount([p]);
+    await vi.advanceTimersByTimeAsync(0);
+    const line = rows(el)[0]!.querySelector<HTMLElement>('[part~="bubble"]')!;
+    expect(line.textContent).toBe("Bubble: 3 members (peak 5), Diverging, 25% moved, peak 0.08");
+    expect(line.dataset.verdict).toBe("diverging");
   });
 
   it("says when the client has no predictions", async () => {

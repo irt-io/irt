@@ -55,4 +55,4 @@ room.addEventListener("peers", ({ detail: peers }) => {
 
 - [`RoomClient.peers`](/docs/client/room-client/peers)
 - [`voice` event](/docs/client/room-client/voice-event)
-- [Proximity voice](/docs/room/guides/voice#client), for joining voice on the client
+- [Voice chat](/docs/room/guides/voice#client), for joining voice on the client

@@ -34,13 +34,13 @@ None, or a `Promise`, which the room doesn't wait for.
 
 ### Exceptions
 
-If `onTick()` throws, or its promise rejects, the room stops and its connections close with close code 4007.
+If `onTick()` throws, or its promise rejects, the room stops; see [Hook errors](/docs/room/room-definition#hook-errors).
 
 [`defineRoom()`](/docs/room/defineroom) throws an `Error` for a definition with `onTick()` and no `tickRate`, and the types reject it too.
 
 ## Description
 
-Each tick applies owner writes through [`writes`](/docs/room/room-definition/writes), runs the [stepper](/docs/room/room-definition/stepper) with this tick's inputs, then runs `onTick()`, then sends the state update to every connection. What `onTick()` changes goes out in that tick's update.
+Each tick applies owner writes through [`writes`](/docs/room/room-definition/writes), runs the [stepper](/docs/room/room-definition/stepper) with this tick's inputs and the [`events`](/docs/room/room-definition/events) handlers for what it emitted, then runs `onTick()`, then sends the state update to every connection. What `onTick()` changes goes out in that tick's update.
 
 Inside `onTick()`:
 

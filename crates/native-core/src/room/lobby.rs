@@ -612,7 +612,9 @@ mod tests {
             }),
             slept: false,
             connected_ms: None,
+            network: None,
             v10: false,
+            handoff: None,
         }
     }
 
@@ -657,6 +659,32 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_message_closes_its_sender_with_4006_and_reaches_nobody() {
+        let mut room = lobby_room(settings(Start::AllReady, 5, None));
+        let mut out = Vec::new();
+        room.open(open(1, "ada"), at(0.0), &mut out);
+        room.open(open(2, "bob"), at(0.0), &mut out);
+        let relayed = irt_room_link::encode_with(|w| {
+            w.u8(2).u8(protocol::FLAG_JSON).raw(b"{}");
+        });
+        out.clear();
+        room.receive(ConnectionId(1), relayed, at(1.0), &mut out);
+        assert!(
+            out.iter().any(
+                |f| matches!(f, RoomHostFrame::Kick(k) if k.connection.0 == 1 && k.code == 4006)
+            )
+        );
+        assert!(
+            !out.iter()
+                .any(|f| matches!(f, RoomHostFrame::Send(s) if s.payload[0] == 2))
+        );
+
+        out.clear();
+        room.receive(ConnectionId(2), call(1, "ready", "true"), at(1.0), &mut out);
+        assert_eq!(answered(&out, 2), Some(true), "a call still works");
     }
 
     #[test]

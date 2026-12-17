@@ -5,7 +5,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w packages/protocol && npm run build -w packages/physics && npm run build -w packages/room && npm run build -w packages/client && npm run build -w packages/testing && npm run build -w packages/cli && npm run build -w packages/playtest",
+    "build": "npm run build -w packages/protocol && npm run build -w packages/input && npm run build -w packages/physics && npm run build -w packages/room && npm run build -w packages/client && npm run build -w packages/testing && npm run build -w packages/cli && npm run build -w packages/playtest",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present"
   },

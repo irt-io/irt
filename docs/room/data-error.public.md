@@ -20,7 +20,7 @@ The **`DataError`** class of the [Room API](/docs/room) is the error a [`PlayerD
 : The code, a colon and a description, such as `E_VERSION: ...`.
 
 `DataError.name`
-: The web's error name for `code`: `"DataError"` for `E_INVALID` and `E_TYPE`, `"NotAllowedError"` for `E_FORBIDDEN`, `"NotFoundError"` for `E_UNKNOWN`, `"VersionError"` for `E_VERSION`, `"QuotaExceededError"` for `E_QUOTA`, `E_LIMIT` and `E_SPENDING`, and `"NetworkError"` for `E_UNAVAILABLE`.
+: The web's error name for `code`: `"DataError"` for `E_INVALID` and `E_TYPE`, `"NotAllowedError"` for `E_FORBIDDEN`, `"NotFoundError"` for `E_UNKNOWN` and `E_NOT_FOUND`, `"VersionError"` for `E_VERSION`, `"QuotaExceededError"` for `E_QUOTA`, `E_LIMIT` and `E_SPENDING`, and `"NetworkError"` for `E_UNAVAILABLE`.
 
 ## Description
 
@@ -35,6 +35,9 @@ The **`DataError`** class of the [Room API](/docs/room) is the error a [`PlayerD
 `E_UNKNOWN`
 : The collection isn't declared in the live build, or it's the wrong kind for the call.
 
+`E_NOT_FOUND`
+: An entry file's `bytes()` or `url()` over an hour after the entry replaced or dropped the file. Read the entry again for its current file.
+
 `E_VERSION`
 : The `version` given didn't match.
 
@@ -42,16 +45,16 @@ The **`DataError`** class of the [Room API](/docs/room) is the error a [`PlayerD
 : `increment()` on a value that isn't a number.
 
 `E_QUOTA`
-: Over a player's 256 keys or 1 MB, or a collection's 1,000,000 entries.
+: Over a player's 256 keys or 1 MB, a collection's 1,000,000 entries, or the project's global and player data or room data in a region, 10 MB each on Hobby, 1 MB on free usage, 1 GB on Indie and 5 GB on Pro, or its files in a region, 10 MB on Hobby, 1 MB on free usage, 20 GB on Indie and 40 GB on Pro. Deleting data makes room. A project over one of those for 7 days gets it on every call to that data but deletes until it's back under: to its global and player data, to its room-scoped entries in that region, or to its files in that region. Separately, a file upload or download is `E_QUOTA` once the account has used its month of that kind, under its plan's fair use, until the next UTC month begins; deleting doesn't change that.
 
 `E_LIMIT`
-: Over a rate limit, such as a room's 200 data calls a second or 64 at once.
+: Over a rate limit, such as a room's 200 data calls a second or 64 at once, or the project's file calls a second.
 
 `E_SPENDING`
 : The project is over its spending limit, or out of credit.
 
 `E_UNAVAILABLE`
-: The data service couldn't be reached within the call's deadline. A write may or may not have happened, so repeat it with `version` or `once`.
+: The data service couldn't be reached within the call's deadline, storage refused a file or didn't take or give it within 60 seconds, or a file's `bytes()` read back not matching its size and SHA-256. A write may or may not have happened, so repeat it with `version` or `once`.
 
 `instanceof DataError` holds for errors from any copy of the SDK, such as one the room host made.
 

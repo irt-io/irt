@@ -32,7 +32,7 @@ The room's coins enter and leave the player's view as they move, and the client 
 import { connect, defineSchema, entity } from "@irtio/client";
 
 const Coin = entity("coin", { x: "f32", y: "f32" });
-const room = await connect("main", { schema: defineSchema({ entities: [Coin] }) });
+const room = await connect("https://rooms.irt.io/my-game/main", { schema: defineSchema({ entities: [Coin] }) });
 
 const sprites = new Map<number, { x: number; y: number }>();
 room.entities.onEnter(Coin, (coin) => sprites.set(coin.id, { x: coin.x, y: coin.y }));

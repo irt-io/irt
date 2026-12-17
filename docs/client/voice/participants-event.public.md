@@ -51,4 +51,4 @@ When voice drops, every player reads as leaving, and joining again when it rejoi
 ## See also
 
 - [`Voice.participants`](/docs/client/voice/participants)
-- [Proximity voice](/docs/room/guides/voice#client)
+- [Voice chat](/docs/room/guides/voice#client)

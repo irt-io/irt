@@ -1,0 +1,14 @@
+{
+  "name": "files: a host daemon aborts an upload it failed to write, which no write can then take",
+  "config": {"collections": {"maps": {"files": {"data": {}}}, "plain": {}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1"}, "at": 1793966400000, "request": {"op": "file.put", "collection": "maps", "field": "data", "bytes": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}, "expect": {"ok": true, "result": {"key": "*", "url": "*", "headers": {"content-length": "5", "content-type": "application/octet-stream", "if-none-match": "*", "x-amz-checksum-sha256": "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="}}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "file.abort", "collection": "maps", "key": "$prev.key"}, "expect": {"ok": true, "result": {"aborted": true}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "file.abort", "collection": "maps", "key": "data/0b5f3c1e-8f2a-4d6b-9c3e-1a2b3c4d5e6f/01JD6Z8W5M3K9QX2R7T4V6N8BC"}, "expect": {"ok": true, "result": {"aborted": false}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "file.abort", "collection": "maps", "key": "data/1b5f3c1e-8f2a-4d6b-9c3e-1a2b3c4d5e6f/01JD6Z8W5M3K9QX2R7T4V6N8BC"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "file.abort", "collection": "maps", "key": "data/0b5f3c1e-8f2a-4d6b-9c3e-1a2b3c4d5e6f/01JD6Z8W5M3K9QX2R7T4V6N8BC"}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "file.abort", "collection": "plain", "key": "data/0b5f3c1e-8f2a-4d6b-9c3e-1a2b3c4d5e6f/01JD6Z8W5M3K9QX2R7T4V6N8BC"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "file.abort", "collection": "maps", "key": "data/x"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1"}, "request": {"op": "file.abort", "collection": "nope", "key": "data/0b5f3c1e-8f2a-4d6b-9c3e-1a2b3c4d5e6f/01JD6Z8W5M3K9QX2R7T4V6N8BC"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}}
+  ]
+}

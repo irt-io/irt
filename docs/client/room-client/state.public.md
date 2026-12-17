@@ -24,7 +24,7 @@ A [`ClientEntity`](/docs/client/client-entity) of the schema's `state` kind, wit
 
 The client applies each state update whole, so the fields of `state` always come from one tick of the room. Shared state is entity 0, so [`entities.onChange()`](/docs/client/entity-store/onchange) with the schema's `state` kind runs when its fields change.
 
-After a reconnect the room may send the shared state again as a new object. Read `room.state` each time rather than keeping the object.
+After a reconnect the room may send the shared state again as a new object. Read `room.state` each time rather than keeping the object. Its json fields' values keep their objects across a reconnect while they're equal, as [`json()`](/docs/room/json) describes, so `room.state.layout` can be a React dependency even though `room.state` can't.
 
 ## Examples
 
@@ -37,7 +37,7 @@ The room keeps the round's phase and the seconds left in shared state, and the c
 import { connect, defineSchema, entity } from "@irtio/client";
 
 const Round = entity("round", { phase: "string", secondsLeft: "u8" });
-const room = await connect("main", { schema: defineSchema({ state: Round }) });
+const room = await connect("https://rooms.irt.io/my-game/main", { schema: defineSchema({ state: Round }) });
 
 room.addEventListener("update", () => {
   const { phase, secondsLeft } = room.state;

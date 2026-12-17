@@ -17,7 +17,7 @@ A [`Schema`](/docs/room/schema). Without one, the room has no entities, shared o
 
 ## Description
 
-The schema types the room: [`room.state`](/docs/room/room/state), [`room.private()`](/docs/room/room/private), the handlers [`calls`](/docs/room/room-definition/calls) must have and the keys [`writes`](/docs/room/room-definition/writes) may have all come from it.
+The schema types the room: [`room.state`](/docs/room/room/state), [`room.private()`](/docs/room/room/private), the handlers [`calls`](/docs/room/room-definition/calls) must have and the keys [`writes`](/docs/room/room-definition/writes) and [`events`](/docs/room/room-definition/events) may have all come from it.
 
 Keep the schema in a module of its own that the room and the client both import. A client sends the schema's hash when it connects, and a client built with a different schema fails to connect with close code 4004. The calls aren't part of the hash.
 

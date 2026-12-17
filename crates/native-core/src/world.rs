@@ -68,6 +68,11 @@ struct Entity {
     changed_at: u64,
     /// The last change of owner, None for none since the room started.
     owned_at: Option<Duration>,
+    /// The update that carried its latest change of owner, or its enter: a write its client sent
+    /// before applying that update is stale.
+    owner_at: u64,
+    /// The owner as of that update.
+    flushed_owner: Option<String>,
     /// The next write's position is taken without a speed check.
     baseline: bool,
     /// When the position was last applied.
@@ -95,6 +100,8 @@ pub struct Write {
     player: String,
     id: u64,
     values: Vec<(usize, Value)>,
+    /// The last state update the writer's client applied, when it said.
+    update: Option<u64>,
 }
 
 /// The player making a call, as the room sees them.
@@ -113,6 +120,11 @@ pub struct Flushed {
     pub enters: Vec<Bytes>,
     pub changes: Vec<Bytes>,
     pub owners: Vec<Bytes>,
+    /// For the connections of each player an entity left, its owner op and then a change with
+    /// the writable fields the update's changes leave out, ahead of those changes: a client
+    /// ignores changes to writable fields of an entity it owns, and keeps what it last wrote,
+    /// which the room may have refused or not yet received.
+    pub released: Vec<(String, Bytes)>,
     /// Corrections, each for the connections of its player.
     pub corrections: Vec<(String, Bytes)>,
 }
@@ -204,12 +216,14 @@ impl World {
                 id,
                 Entity {
                     kind: k,
+                    flushed_owner: owner.clone(),
                     owner,
                     values,
                     changes: Vec::new(),
                     owner_copy: None,
                     changed_at: 0,
                     owned_at: None,
+                    owner_at: 0,
                     baseline: true,
                     moved_at: now,
                     origin: None,
@@ -289,12 +303,15 @@ impl World {
 
     /// Takes an owner write as it arrives: a write to an entity the player doesn't own is
     /// dropped unread, as in any room. The owner's copy now holds what it sent, so a write
-    /// refused here or changed by the limits draws a correction.
+    /// refused here or changed by the limits draws a correction. `update` is the last state
+    /// update the writer's client applied, and a write sent before the one that carried the
+    /// entity's latest change of owner is stale, refused as one that fails a check.
     pub fn receive(
         &mut self,
         player: &str,
         id: u64,
         changes: Bytes,
+        update: Option<u64>,
     ) -> Result<Option<Write>, Malformed> {
         let Some(e) = self.entities.get_mut(&id) else {
             return Ok(None);
@@ -307,12 +324,21 @@ impl World {
         for (i, v) in &decoded.values {
             copy[*i] = v.clone();
         }
+        let stale = update.is_some_and(|u| u < e.owner_at);
         self.written.insert(id);
-        Ok((decoded.ok && !decoded.values.is_empty()).then(|| Write {
-            player: player.to_owned(),
-            id,
-            values: decoded.values,
-        }))
+        Ok(
+            (decoded.ok && !stale && !decoded.values.is_empty()).then(|| Write {
+                player: player.to_owned(),
+                id,
+                values: decoded.values,
+                update,
+            }),
+        )
+    }
+
+    /// The player who owns an entity, None for the room or no such entity.
+    pub fn owner_of(&self, id: u64) -> Option<&str> {
+        self.entities.get(&id)?.owner.as_deref()
     }
 
     /// Applies a write at the tick, if its player still owns the entity, under the limits.
@@ -320,7 +346,8 @@ impl World {
         let Some(e) = self.entities.get(&w.id) else {
             return;
         };
-        if e.owner.as_deref() != Some(w.player.as_str()) {
+        if e.owner.as_deref() != Some(w.player.as_str()) || w.update.is_some_and(|u| u < e.owner_at)
+        {
             return;
         }
         let kind = &self.schema.kinds[e.kind];
@@ -598,6 +625,8 @@ impl World {
                 owner_copy: None,
                 changed_at: 0,
                 owned_at: Some(now),
+                owner_at: 0,
+                flushed_owner: None,
                 baseline: true,
                 moved_at: now,
                 origin: None,
@@ -657,6 +686,8 @@ impl World {
                 continue;
             };
             e.changed_at = update;
+            e.owner_at = update;
+            e.flushed_owner.clone_from(&e.owner);
             e.changes.clear();
             let kind = &self.schema.kinds[e.kind];
             let op = protocol::enter(
@@ -668,6 +699,31 @@ impl World {
             );
             store.push(op.clone());
             out.enters.push(op);
+        }
+        // Before the changes are cleared, which the change sent with each owner op leaves out.
+        let mut left = BTreeSet::new();
+        for &id in &self.moved {
+            let Some(e) = self.entities.get(&id) else {
+                continue;
+            };
+            let Some(before) = e
+                .flushed_owner
+                .clone()
+                .filter(|b| e.owner.as_ref() != Some(b))
+            else {
+                continue;
+            };
+            left.insert(id);
+            let kind = &self.schema.kinds[e.kind];
+            let op = protocol::owner(id, e.owner.as_deref().unwrap_or(""));
+            out.released.push((before.clone(), op));
+            let fields: Vec<usize> = (0..kind.fields.len())
+                .filter(|&i| kind.fields[i].writable && !e.changes.contains(&i))
+                .collect();
+            if !fields.is_empty() {
+                let op = protocol::change(OP_CHANGE, id, kind, &e.values, &fields);
+                out.released.push((before, op));
+            }
         }
         for &id in &self.dirty {
             let Some(e) = self.entities.get_mut(&id).filter(|e| !e.pending.created) else {
@@ -685,6 +741,11 @@ impl World {
                 continue;
             };
             e.changed_at = update;
+            // An owner that came back between two updates moves nothing: its client never saw it go.
+            if e.flushed_owner != e.owner {
+                e.owner_at = update;
+                e.flushed_owner.clone_from(&e.owner);
+            }
             let op = protocol::owner(id, e.owner.as_deref().unwrap_or(""));
             store.push(op.clone());
             out.owners.push(op);
@@ -693,10 +754,11 @@ impl World {
             let Some(e) = self
                 .entities
                 .get_mut(&id)
-                .filter(|e| !e.pending.created && !e.pending.moved)
+                .filter(|e| !e.pending.created && !left.contains(&id))
             else {
                 continue;
             };
+            // An owner the entity came back to still holds its copy, and is corrected against it.
             let (Some(owner), Some(copy)) = (&e.owner, &mut e.owner_copy) else {
                 continue;
             };
@@ -1171,7 +1233,7 @@ mod tests {
     fn write(w: &mut World, player: &str, id: u64, fields: &[(u64, Value)], now: Duration) {
         let kind = w.schema.kinds[w.entities[&id].kind].clone();
         if let Some(q) = w
-            .receive(player, id, changes(fields, &kind))
+            .receive(player, id, changes(fields, &kind), None)
             .expect("a valid write")
         {
             w.apply(q, now);
@@ -1198,7 +1260,7 @@ mod tests {
         };
         let [one] = <[_; 1]>::try_from(writes).expect("one write");
         let q = w
-            .receive("alice", one.id, one.changes)
+            .receive("alice", one.id, one.changes, None)
             .expect("valid")
             .expect("queued");
         w.apply(q, SEC);
@@ -1348,6 +1410,139 @@ mod tests {
         .expect("given");
         write(&mut w, "bob", id, &[(0, Value::F32(-500.0))], 3 * SEC);
         assert_eq!(at(&w), (Some(-500.0), Some(0.5)));
+    }
+
+    #[test]
+    fn a_write_sent_before_the_update_that_moved_its_entity_is_stale() {
+        let mut w = World::new(vector_schema(), RoomSize::Small);
+        let id = spawn(&mut w, "alice", "thing", json!({}));
+        let kind = w.schema.kinds[w.entities[&id].kind].clone();
+        let x = |w: &World| w.entities[&id].values[0].as_f64();
+        let send = |w: &mut World, x: f32, update: u64| {
+            w.receive(
+                "alice",
+                id,
+                changes(&[(0, Value::F32(x))], &kind),
+                Some(update),
+            )
+            .expect("a valid write")
+        };
+        let give = |w: &mut World, to: &str, from: &str, now: Duration| {
+            call(
+                w,
+                from,
+                false,
+                "give",
+                json!({ "id": id, "player": to }),
+                now,
+            )
+            .expect("given");
+        };
+        w.flush(1, 1, 0.0);
+        let q = send(&mut w, 5.0, 1).expect("alice applied the enter");
+        w.apply(q, SEC);
+        assert_eq!(x(&w), Some(5.0));
+        w.flush(2, 2, 0.0);
+
+        // To bob and back between two updates: alice's client never saw it go, so nothing is stale.
+        give(&mut w, "bob", "alice", SEC);
+        give(&mut w, "alice", "bob", SEC);
+        w.flush(3, 3, 0.0);
+        let q = send(&mut w, 6.0, 2).expect("not stale");
+        w.apply(q, SEC);
+        assert_eq!(x(&w), Some(6.0));
+        w.flush(4, 4, 0.0);
+
+        // To bob in update 5 and back to alice in 6: a write alice sent having applied 4 lands
+        // after both, and is refused with a correction to the room's value.
+        give(&mut w, "bob", "alice", 2 * SEC);
+        w.flush(5, 5, 0.0);
+        give(&mut w, "alice", "bob", 2 * SEC);
+        w.flush(6, 6, 0.0);
+        assert!(send(&mut w, 900.0, 4).is_none());
+        let f = w.flush(7, 7, 0.0);
+        assert_eq!(x(&w), Some(6.0));
+        assert_eq!(f.corrections.len(), 1);
+        // Having applied 6, it's alice's again, and the baseline lets the position through.
+        let q = send(&mut w, 900.0, 6).expect("current");
+        w.apply(q, 3 * SEC);
+        assert_eq!(x(&w), Some(900.0));
+
+        // A write that passed on arrival is checked again when the tick applies it.
+        let q = send(&mut w, 1.0, 7).expect("current on arrival");
+        give(&mut w, "bob", "alice", 3 * SEC);
+        w.flush(8, 8, 0.0);
+        give(&mut w, "alice", "bob", 3 * SEC);
+        w.flush(9, 9, 0.0);
+        w.apply(q, 4 * SEC);
+        assert_eq!(x(&w), Some(900.0));
+    }
+
+    #[test]
+    fn sends_the_player_an_entity_left_its_owner_op_and_writable_fields_ahead_of_the_changes() {
+        let mut k = kind("pen", &[("hp", FieldType::U8), ("heat", FieldType::F32)]);
+        k.fields[0].range = Some((0.0, 100.0));
+        let mut w = World::new(schema(vec![k]), RoomSize::Small);
+        let id = spawn(&mut w, "alice", "pen", json!({}));
+        w.flush(1, 1, 0.0);
+        let kind = w.schema.kinds[0].clone();
+        let give = |w: &mut World, to: &str, from: &str| {
+            call(
+                w,
+                from,
+                false,
+                "give",
+                json!({ "id": id, "player": to }),
+                SEC,
+            )
+            .expect("given");
+        };
+
+        // The clamped hp goes in the update's changes, and heat, unchanged, after the owner op.
+        write(&mut w, "alice", id, &[(0, Value::Int(150))], SEC);
+        give(&mut w, "bob", "alice");
+        let f = w.flush(2, 2, 0.0);
+        let values = [Value::Int(100), Value::F32(0.0)];
+        assert_eq!(
+            f.released,
+            vec![
+                ("alice".to_owned(), protocol::owner(id, "bob")),
+                (
+                    "alice".to_owned(),
+                    protocol::change(OP_CHANGE, id, &kind, &values, &[1])
+                ),
+            ]
+        );
+        assert!(f.corrections.is_empty());
+
+        // To alice and back between two updates: bob's client never saw it go, and is corrected.
+        write(&mut w, "bob", id, &[(0, Value::Int(150))], SEC);
+        give(&mut w, "alice", "bob");
+        give(&mut w, "bob", "alice");
+        let f = w.flush(3, 3, 0.0);
+        assert!(f.released.is_empty());
+        assert_eq!(
+            f.corrections,
+            vec![(
+                "bob".to_owned(),
+                protocol::change(OP_CORRECT, id, &kind, &values, &[0])
+            )]
+        );
+
+        call(&mut w, "bob", false, "release", json!(id), SEC).expect("released");
+        let f = w.flush(4, 4, 0.0);
+        assert_eq!(
+            f.released,
+            vec![
+                ("bob".to_owned(), protocol::owner(id, "")),
+                (
+                    "bob".to_owned(),
+                    protocol::change(OP_CHANGE, id, &kind, &values, &[0, 1])
+                ),
+            ]
+        );
+        call(&mut w, "alice", false, "own", json!(id), 2 * SEC).expect("owned");
+        assert!(w.flush(5, 5, 0.0).released.is_empty());
     }
 
     #[test]

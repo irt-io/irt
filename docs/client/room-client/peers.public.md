@@ -49,4 +49,4 @@ export function showEarshot(room: RoomClient): void {
 
 - [`RoomClient.voice`](/docs/client/room-client/voice)
 - [`joinVoice()`](/docs/client/joinvoice)
-- [Proximity voice](/docs/room/guides/voice)
+- [Voice chat](/docs/room/guides/voice)

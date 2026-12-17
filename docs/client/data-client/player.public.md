@@ -44,7 +44,7 @@ The board marks the player's own entry, found by their player ID.
 // highlight-me.ts
 import { dataClient } from "@irtio/client";
 
-const data = dataClient();
+const data = dataClient("https://rooms.irt.io/my-game/");
 
 export async function drawBoard() {
   const [me, { entries }] = await Promise.all([data.player(), data.leaderboard("points").top({ limit: 10 })]);

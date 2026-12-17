@@ -12,16 +12,18 @@ import {
   readProblem,
   type RequestOptions,
 } from "@irtio/protocol";
+import { apiBase } from "./http.js";
 import { resolveProject } from "./url.js";
 
 export interface DataOptions {
-  /** The project URL, such as `https://rooms.irt.io/my-game/`; the page's `irt-project` meta tag when left out. */
-  project?: string | URL;
-  /** A player token from the game's backend. Without one, the client is a guest, the same one as its room connections. */
-  token?: string;
+  /**
+   * A player token from the game's backend, or a function that returns one, called for every
+   * request that sends a token. Without one, the client is a guest, the same one as its room connections.
+   */
+  token?: string | (() => string | Promise<string>);
   /**
    * Where a guest's token is kept: `"tab"`, the default, keeps it in sessionStorage, so each tab
-   * is its own player; `"browser"` keeps it in localStorage, so every tab of a browser is one
+   * is its own player, a duplicated one included; `"browser"` keeps it in localStorage, so every tab of a browser is one
    * player. Unused with a `token`.
    */
   guest?: "browser" | "tab";
@@ -37,7 +39,7 @@ export interface TestDataOptions extends DataOptions {
   fetch?: typeof fetch;
 }
 
-/** Operations the router answers without a token when the project's `players.readLeaderboardsWithoutToken` is on. */
+/** Operations the router answers without a token when the project has guests or `players.readLeaderboardsWithoutToken` on. */
 const BOARD_READS = ["board.top", "board.around"];
 
 /** Where a guest token is kept, so a guest is one player across rooms and data calls. */
@@ -53,8 +55,37 @@ export interface GuestTokens {
   turn(stale?: string): Promise<{ token: string; done?: undefined } | { token?: undefined; done: () => void }>;
 }
 
+/** Guest tokens minted on this page. One the router refuses at once isn't replaced by another. */
+const mintedHere = new Set<string>();
+
 /** The mints in progress, by storage and key, each settling when its turn ends. */
 const minting = new Map<string, Promise<void>>();
+
+/** Whether this page holds each tab guest token it has used, by lock name. */
+const claims = new Map<string, Promise<boolean>>();
+
+/**
+ * Whether this page is the only live one using a tab's guest token. Browsers copy sessionStorage
+ * into a duplicated tab and a window opened without noopener, so two tabs can start with one
+ * token, and the room would then close the older connection with 4012. Each page holds a Web Lock
+ * named by the token for as long as it lives, and a page that finds it held mints its own guest.
+ */
+function claim(locks: LockManager | undefined, key: string, token: string): Promise<boolean> {
+  const name = `${key}#${token}`;
+  let owned = claims.get(name);
+  if (owned) return owned;
+  owned = new Promise<boolean>((resolve) => {
+    if (!locks) return resolve(true);
+    locks
+      .request(name, { ifAvailable: true }, (lock) => {
+        resolve(lock !== null);
+        return lock === null ? undefined : new Promise<void>(() => {});
+      })
+      .catch(() => resolve(true));
+  });
+  claims.set(name, owned);
+  return owned;
+}
 
 /**
  * The guest token in localStorage, or sessionStorage for a tab's guest, where `connect` keeps it
@@ -84,7 +115,8 @@ export function storedGuestToken(project: string, guest: "browser" | "tab" = "ta
       return false;
     }
   };
-  const locks = guest === "browser" ? (globalThis.navigator as { locks?: LockManager } | undefined)?.locks : undefined;
+  const navigatorLocks = (globalThis.navigator as { locks?: LockManager } | undefined)?.locks;
+  const locks = guest === "browser" ? navigatorLocks : undefined;
   return {
     get,
     turn: async (stale) => {
@@ -106,7 +138,16 @@ export function storedGuestToken(project: string, guest: "browser" | "tab" = "ta
       }
       for (;;) {
         const token = get();
-        if (token && token !== stale) return { token };
+        if (token && token !== stale) {
+          if (guest === "browser" || !shared() || (await claim(navigatorLocks, key, token))) return { token };
+          try {
+            if (storage()?.getItem(key) === token) storage()?.removeItem(key);
+          } catch {
+            // Storage blocked since it was read can't forget the copy, so the tabs stay one player.
+            return { token };
+          }
+          continue;
+        }
         // Without storage each client keeps its own guest in memory, as bots in Node do, so there's nothing to share.
         if (!shared()) return { done: () => {} };
         const other = minting.get(slot);
@@ -125,6 +166,7 @@ export function storedGuestToken(project: string, guest: "browser" | "tab" = "ta
     },
     keep: (token) => {
       memory = token;
+      if (guest === "tab") void claim(navigatorLocks, key, token);
       try {
         storage()?.setItem(key, token);
       } catch {
@@ -168,6 +210,8 @@ export class ClientLeaderboard {
 
   /** A player's rank and its neighbours, this player's by default, or undefined when it has no entry. */
   async around(opts: { player?: string; period?: PeriodArg; count?: number } & RequestOptions = {}): Promise<{ rank: number; entries: RankedEntry[] } | undefined> {
+    // Room code's around() takes the player first, and a string here would read as no options.
+    if (typeof opts === "string") throw new TypeError(`a client's around() takes { player }, not a player ID: use around({ player: ${JSON.stringify(opts)} })`);
     const { player, ...rest } = opts;
     return this.board.around(player ?? (await this.player()), rest);
   }
@@ -185,19 +229,30 @@ export class DataClient {
   private minting: Promise<string> | undefined;
   private readonly target: { base: string; slug: string };
   private readonly guests: GuestTokens;
+  /**
+   * The token function's token, shared by the steps of one operation, such as a player data
+   * get's player ID and its request, until the task after it settles.
+   */
+  private shared: Promise<string> | undefined;
 
   /** @internal */
   constructor(
+    project: string | URL,
     private readonly opts: DataOptions,
     guests?: GuestTokens,
   ) {
-    this.target = resolveProject(opts.project);
+    checkToken("dataClient", opts.token);
+    this.target = resolveProject(project);
     this.guests = guests ?? storedGuestToken(this.target.slug, opts.guest);
     this.fetch = (opts as TestDataOptions).fetch ?? ((input, init) => fetch(input, init));
     this.playerData = new PlayerData((op, signal) => this.query(op, signal), () => this.player());
   }
 
-  /** A collection declared in irt.config.ts; reads need `clientRead` (`"own"` for only this player's entries), writes `clientWrite: "own"`. */
+  /**
+   * A collection declared in irt.config.ts; reads need `clientRead` (`"own"` for only this
+   * player's entries), writes `clientWrite: "own"`. A player-scoped one's are this player's, and
+   * `.of(player)` reads another's with `clientRead: true`; a room-scoped one is out of reach.
+   */
   collection(name: string): Collection {
     return new Collection((op, signal) => this.query(op, signal), name);
   }
@@ -211,13 +266,36 @@ export class DataClient {
     return subject(await this.token());
   }
 
-  private async token(): Promise<string> {
-    const given = this.opts.token ?? this.guests.get();
-    if (given) return given;
-    return this.mintGuest();
+  private async token(signal?: AbortSignal): Promise<string> {
+    const token = this.opts.token;
+    const given = typeof token === "function" ? await this.fromFunction(token, signal) : token;
+    // mintGuest takes the kept guest when there is one, once it's sure the token is this tab's own.
+    return given || this.mintGuest();
   }
 
-  /** Mints a guest, unless another client kept a token other than `stale` first. */
+  private fromFunction(token: () => string | Promise<string>, call?: AbortSignal): Promise<string> {
+    if (!this.shared) {
+      const shared = called(token).finally(() =>
+        setTimeout(() => {
+          if (this.shared === shared) this.shared = undefined;
+        }, 0),
+      );
+      this.shared = shared;
+    }
+    const given = this.opts.signal;
+    const signal = AbortSignal.any([AbortSignal.timeout(TOKEN_TIMEOUT), ...(given ? [given] : []), ...(call ? [call] : [])]);
+    return new Promise((resolve, reject) => {
+      const abort = () => {
+        const timedOut = (signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
+        reject(new DataError("E_UNAVAILABLE", timedOut ? `the token function didn't return within ${TOKEN_TIMEOUT / 1000} seconds` : "the call was aborted while the token function ran", { name: timedOut ? "TimeoutError" : "AbortError", cause: signal.reason }));
+      };
+      if (signal.aborted) return abort();
+      signal.addEventListener("abort", abort, { once: true });
+      this.shared!.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+  }
+
+  /** Mints a guest, unless a token other than `stale` is kept. */
   private mintGuest(stale?: string): Promise<string> {
     this.minting ??= (async () => {
       const { token: kept, done } = await this.guests.turn(stale);
@@ -228,6 +306,7 @@ export class DataClient {
         if (res.status === 403) throw new DataError("E_FORBIDDEN", "the project doesn't allow guests; pass a player token");
         if (!res.ok) throw new DataError("E_UNAVAILABLE", `POST /v1/guest failed with ${res.status}`);
         const { token } = (await res.json()) as { token: string };
+        mintedHere.add(token);
         this.guests.keep(token);
         return token;
       } finally {
@@ -243,7 +322,8 @@ export class DataClient {
     const given = this.opts.signal;
     const signal = given && call ? AbortSignal.any([given, call]) : (given ?? call);
     try {
-      return await this.fetch(`${this.target.base}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal });
+      const base = await apiBase(this.target.base, this.fetch);
+      return await this.fetch(`${base}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal });
     } catch (e) {
       if (signal?.aborted) {
         const timedOut = (signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
@@ -259,15 +339,22 @@ export class DataClient {
   private async query(op: DataOp, signal?: AbortSignal): Promise<unknown> {
     const path = `/v1/data/${encodeURIComponent(this.target.slug)}`;
     // A board read goes without a token until there is one, for a project that lets anyone read
-    // its leaderboards; elsewhere the 401 mints a guest below.
-    let token = BOARD_READS.includes(op.op) ? (this.opts.token ?? this.guests.get()) : await this.token();
+    // its leaderboards. The client can't see the project's settings, so elsewhere, or past the
+    // router's budget for reads without a token, the 401 mints a guest below.
+    const given = this.opts.token;
+    let token = BOARD_READS.includes(op.op) && typeof given !== "function" ? (given ?? this.guests.get()) : await this.token(signal);
     let res = await this.post(path, op, token, signal);
-    // An expired guest token starts a new guest, as connecting to a room does.
-    if (res.status === 401 && !this.opts.token) {
+    // An expired guest token starts a new guest, as connecting to a room does. A guest minted on
+    // this page and refused is refused for another reason, and minting more would only spend
+    // the address's 30 guests a minute.
+    if (res.status === 401 && !this.opts.token && !(token && mintedHere.has(token))) {
       token = await this.mintGuest(token);
       res = await this.post(path, op, token, signal);
     }
-    if (res.status === 401) throw new DataError("E_FORBIDDEN", "the player token is invalid or expired");
+    if (res.status === 401) {
+      const fresh = token && mintedHere.has(token);
+      throw new DataError("E_FORBIDDEN", fresh ? "the router refused the guest token this page was given" : "the player token is invalid or expired");
+    }
     const body: unknown = await res.json().catch(() => undefined);
     // An older router or `irt dev` answers a refusal with 200 and `{ok: false, error}`.
     const reply = body as DataReply | undefined;
@@ -281,7 +368,39 @@ export class DataClient {
   }
 }
 
-/** Player data, collections and leaderboards without connecting to a room. */
-export function dataClient(init: DataOptions = {}): DataClient {
-  return new DataClient(init);
+/** How long a data call waits for the token function. */
+const TOKEN_TIMEOUT = 10_000;
+
+async function called(token: () => string | Promise<string>): Promise<string> {
+  let fresh: unknown;
+  try {
+    fresh = await token();
+  } catch (e) {
+    throw new DataError("E_UNAVAILABLE", `the token function failed: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+  }
+  const why = tokenProblem(fresh);
+  if (why) throw new DataError("E_UNAVAILABLE", `the token function ${why}`);
+  return fresh as string;
+}
+
+/** Why a token function's result isn't a token, or undefined when it is one. @internal */
+export function tokenProblem(token: unknown): string | undefined {
+  if (typeof token !== "string") return `resolved with ${token === null ? "null" : typeof token}, not a string`;
+  if (token === "") return "resolved with an empty string";
+  return undefined;
+}
+
+/** Throws a TypeError for a `token` option that is neither a string nor a function. @internal */
+export function checkToken(what: string, token: unknown): void {
+  if (token === undefined || typeof token === "string" || typeof token === "function") return;
+  const kind = token instanceof Promise ? "a Promise; pass a function that returns it" : token === null ? "null" : typeof token;
+  throw new TypeError(`${what}: token must be a string or a function that returns one, not ${kind}`);
+}
+
+/**
+ * Player data, collections and leaderboards of the project at `project`, such as
+ * `https://rooms.irt.io/my-game/`, without connecting to a room.
+ */
+export function dataClient(project: string | URL, init: DataOptions = {}): DataClient {
+  return new DataClient(project, init);
 }

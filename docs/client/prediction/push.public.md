@@ -29,7 +29,7 @@ None (`undefined`).
 ### Exceptions
 
 `TypeError`
-: Thrown if the schema declares an `input` kind and `input` isn't an object, or one of its fields is missing or of the wrong type.
+: Thrown if the schema declares an `input` kind and `input` isn't an object, or one of its fields is missing or of the wrong type, such as `undefined` for a `bool` field. The message names the input kind, the field and its value.
 
 `RangeError`
 : Thrown if the schema declares an `input` kind and a field is out of its type's range, such as 300 for a `u8`, or a string, bytes or JSON field is over its limit.
@@ -61,7 +61,7 @@ const stepper = defineStepper<{ lane: number }>({
   },
 });
 
-const room = await connect("stage", { schema });
+const room = await connect("https://rooms.irt.io/my-game/stage", { schema });
 const me = room.predict(stepper, {
   find: (r) => [...r.entities.all(Dancer)].find((d) => d.owner === r.player),
 });

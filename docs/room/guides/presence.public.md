@@ -24,7 +24,7 @@ export default defineRoom({});
 // web/players.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 for (const p of room.presence) console.log(p.player, p.name, p.status);
 room.presence.addEventListener("join", ({ entry: p }) => console.log(`${p.name || p.player} joined`));
@@ -124,7 +124,9 @@ player with no entry, a name over 64 characters or a status over 1 KB.
 A player's entry exists before `onJoin()` runs and is still there when
 `onLeave()` runs; `connected` turns false right after. When the room
 hibernates, each player's entry is `connected` false already in its
-`onLeave()`, and in every `onPlayerLeave()` after them. A player's entry is
+`onLeave()`, and in every `onPlayerLeave()` after them, whose context
+has `hibernating` true; a player who doesn't come back after the wake
+gets no further call. A player's entry is
 still there, `connected` false, while `onPlayerLeave()` runs for them, so
 a final score can carry the name. It goes once the hook returns or first
 awaits, so read it before any `await`. The entry no longer holds a
@@ -136,8 +138,8 @@ Presence works differently from the rest of a room's state:
 
 - **Every connection sees every entry**, whatever your
   [interest](/docs/room/guides/state-sync#interest) says. A player list is
-  useless with gaps, and a room has at most 1024 connections, so the
-  whole list is at most 1024 small entries. An entry counts toward a
+  useless with gaps, and a room has at most 512 connections, so the
+  list stays small. An entry counts toward a
   connection's cap of 16,384 visible entities, but past the cap it's
   entities that are left out, never entries. A resync sends the whole
   list. Rooms hold at most 1024 entries (`MAX_PRESENCE`); when a
@@ -155,7 +157,7 @@ Presence works differently from the rest of a room's state:
   again as players reconnect, with empty statuses. Keep per-player data
   that should last, such as settings or a seat, in
   [private state](/docs/room/one-page#room) or an entity.
-- **It isn't voice.** [Proximity voice](/docs/room/guides/voice)
+- **It isn't voice.** [Voice chat](/docs/room/guides/voice)
   ignores presence, so seeing every entry doesn't make every player
   audible.
 - **It isn't one of your entities.** `room.entities` doesn't hold

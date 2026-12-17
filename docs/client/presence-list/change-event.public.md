@@ -45,7 +45,7 @@ The client greys out a player while their connection is down, and shows their st
 // roster.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("main");
+const room = await connect("https://rooms.irt.io/my-game/main");
 
 room.presence.addEventListener("change", ({ entry, changed }) => {
   if (changed.includes("connected")) console.log(`${entry.player} ${entry.connected ? "is back" : "lost connection"}`);

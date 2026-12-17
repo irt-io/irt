@@ -1,5 +1,5 @@
 import type { Entity, Kind, RoomClient } from "@irtio/client";
-import { applyPatches, brand, coerce, encodeClient, PRIVATE_ID, type Stepper, type World, type WorldEntity } from "@irtio/protocol";
+import { applyPatches, brand, coerce, defaultValue, encodeClient, FIRST_PROVISIONAL_ID, PRIVATE_ID, type Stepper, type World, type WorldEntity } from "@irtio/protocol";
 
 /**
  * How far the client's clock runs ahead of the room's during a check, so a step that reads the
@@ -16,7 +16,7 @@ interface RoomEntities {
   get(id: number): Entity | undefined;
 }
 
-/** A field of the predicted entity whose value differs between the room and the client. */
+/** A field of a root, or of a body attached to one or only it pulled, whose value differs between the room and the client. */
 export interface Difference {
   field: string;
   room: unknown;
@@ -114,7 +114,7 @@ interface Probe {
   calls: GlobalCalls | undefined;
   /** Room IDs of each wanted kind, and wanted fields' values, before the step. */
   before: { has: Map<number, string>; ids: Map<Kind, number[]>; fields: Map<string, unknown> };
-  /** Values of the predicted entities before and after the step, by ID. */
+  /** Values of the checked entities, roots and bodies attached to them, before and after the step, by ID. */
   pre: Map<number, unknown[]>;
   post: Map<number, unknown[]>;
   predicted: Set<number>;
@@ -185,43 +185,62 @@ interface Reads {
   /** IDs looked up with `get` that the client doesn't hold. */
   missing: Set<number>;
   kinds: Set<Kind>;
-  /** Fields read of entities other than the predicted one, as the client held them. */
+  /** Fields read of entities other than the roots, as the client held them. */
   fields: Map<string, { id: number; kind: string; field: string; value: unknown }>;
 }
 
 /**
  * A prediction world over a test client's view, following the contract of the one in
- * @irtio/client's predict.ts: the predicted entity is a writable copy, every other entity a view
- * whose writes go to an overlay for this step only, and private state is absent. It also records
- * what the step read, and yields entities in the room's order or reversed.
+ * @irtio/client's predict.ts: the roots are writable copies, every other entity a view whose
+ * writes go to an overlay for this step only, and private state is absent. It also records what
+ * the step read, and yields entities in the room's order or reversed.
  */
 class CheckWorld implements World {
   predicted: WorldEntity | undefined;
+  roots: readonly number[] = [];
   stateTick = 0;
   /** The check steps each tick once, as a prediction's live step does. */
   readonly live = true;
   reads: Reads = { missing: new Set(), kinds: new Set(), fields: new Map() };
-  /** Fields of the predicted entity any step of this world wrote, as a prediction's replay counts them. */
-  readonly wrote = new Set<string>();
-  /** Fields of the predicted entity this step wrote. */
-  wroteNow = new Set<string>();
+  /** Each root's copy, the fields any step of this world wrote, as a prediction's replay counts them, and those this step wrote. */
+  copies = new Map<number, { entity: WorldEntity; wrote: Set<string>; wroteNow: Set<string> }>();
+  private readonly wrote = new Map<number, Set<string>>();
+  /** The overlay of each view this step made, by entity ID. */
+  private overlays = new Map<number, Map<string, unknown>>();
   private order: (kind: Kind) => Map<number, number> = () => new Map();
+  /** This step's view of each entity, so a write through one lookup is seen by the next. */
+  private views = new Map<number, WorldEntity>();
+  /** The entities this step created, as a prediction's spawns, and the IDs it deleted. */
+  private spawned: WorldEntity[] = [];
+  private deleted = new Set<number>();
 
   constructor(
     private readonly client: RoomClient<any, any, any>,
     private readonly reversed: boolean,
   ) {}
 
-  /** Starts a step from the client's view, with the predicted entity a fresh copy of `source`. */
-  reset(source: Entity, order: (kind: Kind) => Map<number, number>): void {
-    this.wroteNow = new Set();
-    this.predicted = predictedCopy(source, (f) => {
-      this.wrote.add(f);
-      this.wroteNow.add(f);
-    });
+  /** Starts a step from the client's view, with the roots fresh copies of `sources`, the primary one first. */
+  reset(sources: readonly Entity[], order: (kind: Kind) => Map<number, number>): void {
+    this.copies = new Map();
+    for (const source of sources) {
+      let wrote = this.wrote.get(source.id);
+      if (!wrote) this.wrote.set(source.id, (wrote = new Set()));
+      const wroteNow = new Set<string>();
+      const entity = predictedCopy(source, (f) => {
+        wrote.add(f);
+        wroteNow.add(f);
+      });
+      this.copies.set(source.id, { entity, wrote, wroteNow });
+    }
+    this.predicted = this.copies.get(sources[0]!.id)!.entity;
+    this.roots = sources.map((e) => e.id);
+    this.overlays = new Map();
     this.stateTick = this.client.tick;
     this.reads = { missing: new Set(), kinds: new Set(), fields: new Map() };
     this.order = order;
+    this.views = new Map();
+    this.spawned = [];
+    this.deleted = new Set();
   }
 
   *all<K extends Kind<any>>(kind: K): Iterable<WorldEntity<K>> {
@@ -230,14 +249,36 @@ class CheckWorld implements World {
     const at = this.order(kind);
     const list = [...this.client.entities.all(kind)].sort((a, b) => (at.get(a.id) ?? Infinity) - (at.get(b.id) ?? Infinity));
     if (this.reversed) list.reverse();
-    for (const e of list) yield this.view(e as Entity) as WorldEntity<K>;
+    for (const e of list) if (!this.deleted.has(e.id)) yield this.view(e as Entity) as WorldEntity<K>;
+    for (const e of this.spawned) if (e.kind === kind && !this.deleted.has(e.id)) yield e as WorldEntity<K>;
   }
 
-  /** Events aren't compared: the check compares the predicted entity's fields only. */
+  /** Creations aren't compared either; they're in the world for the rest of the step, as a prediction's spawns are. */
+  create<K extends Kind<any>>(kind: K, values: Record<string, unknown> | undefined): WorldEntity<K> {
+    const source = { id: FIRST_PROVISIONAL_ID + this.spawned.length, kind } as Record<string, unknown>;
+    for (const f of kind.fields) {
+      const v = values?.[f.name];
+      source[f.name] = v === undefined ? defaultValue(f) : coerce(f.type, v, `${kind.name}.${f.name}`, f.max);
+    }
+    const e = predictedCopy(source as unknown as Entity, () => {});
+    this.spawned.push(e);
+    return e as WorldEntity<K>;
+  }
+
+  delete(e: Entity): void {
+    this.deleted.add(e.id);
+    // As a prediction's world does, so a step that reads them after sees what it would there.
+    if (this.predicted?.id === e.id) this.predicted = undefined;
+    this.roots = this.roots.filter((id) => id !== e.id);
+  }
+
+  /** Events aren't compared: the check compares fields of the roots and the entities attached to or pulled by them only. */
   emit(): void {}
 
   get(id: number): WorldEntity | undefined {
-    if (id === PRIVATE_ID) return undefined;
+    if (id === PRIVATE_ID || this.deleted.has(id)) return undefined;
+    const spawned = this.spawned.find((e) => e.id === id);
+    if (spawned) return spawned;
     const e = this.client.entities.get(id) as Entity | undefined;
     if (!e) {
       this.reads.missing.add(id);
@@ -247,9 +288,22 @@ class CheckWorld implements World {
   }
 
   private view(e: Entity): WorldEntity {
-    if (this.predicted && e.id === this.predicted.id) return this.predicted;
-    return scratchView(e, this.reads);
+    const root = this.copies.get(e.id);
+    if (root) return root.entity;
+    let v = this.views.get(e.id);
+    if (!v) {
+      const overlay = new Map<string, unknown>();
+      this.overlays.set(e.id, overlay);
+      this.views.set(e.id, (v = scratchView(e, this.reads, overlay)));
+    }
+    return v;
   }
+
+  /** The fields this step wrote of an entity other than a root, and their values. */
+  written(id: number): ReadonlyMap<string, unknown> {
+    return this.overlays.get(id) ?? new Map();
+  }
+
 }
 
 function predictedCopy(source: Entity, wrote: (field: string) => void): WorldEntity {
@@ -276,9 +330,13 @@ function predictedCopy(source: Entity, wrote: (field: string) => void): WorldEnt
   return obj;
 }
 
-function scratchView(source: Entity, reads: Reads): WorldEntity {
+function scratchView(source: Entity, reads: Reads, written: Map<string, unknown>): WorldEntity {
   const kind = source.kind;
   const overlay = new Map<number, unknown>();
+  const write = (i: number, v: unknown) => {
+    overlay.set(i, v);
+    written.set(kind.fields[i]!.name, v);
+  };
   const obj = { id: source.id, kind } as unknown as WorldEntity;
   const read = (i: number) => {
     if (overlay.has(i)) return overlay.get(i);
@@ -290,13 +348,13 @@ function scratchView(source: Entity, reads: Reads): WorldEntity {
   Object.defineProperty(obj, "patch", {
     value: (name: string, offset: number, bytes: Uint8Array) => {
       const i = bytesField(kind, name);
-      overlay.set(i, applyPatches(read(i) as Uint8Array, [{ offset, bytes }]));
+      write(i, applyPatches(read(i) as Uint8Array, [{ offset, bytes }]));
     },
   });
   kind.fields.forEach((f, i) => {
     Object.defineProperty(obj, f.name, {
       get: () => read(i),
-      set: (v: unknown) => overlay.set(i, coerce(f.type, v, `${kind.name}.${f.name}`, f.max)),
+      set: (v: unknown) => write(i, coerce(f.type, v, `${kind.name}.${f.name}`, f.max)),
       enumerable: true,
     });
   });
@@ -310,10 +368,10 @@ function bytesField(kind: Kind, name: string): number {
 }
 
 export interface DeterminismOptions<I, T = CheckedClient, R = RoomClient<any, any, any>> {
-  /** Connected test clients, each predicting its own entity. They must not also run `predict`. */
+  /** Connected test clients, each predicting its own entity. A prediction one runs is stopped first, as the check sends its inputs. */
   clients: readonly T[];
-  /** Picks a client's predicted entity from its view, as `predict`'s `find` does. */
-  find: (room: R) => Entity<any> | undefined;
+  /** Picks a client's roots from its view, one entity or several, as `predict`'s `find` does. */
+  find: (room: R) => Entity<any> | readonly (Entity<any> | undefined)[] | undefined;
   /** The player's input for a room tick, or undefined for none. */
   input: (tick: number, player: string) => I | undefined;
   /** How many room ticks to run and check. */
@@ -334,6 +392,7 @@ export interface CheckedRoom {
   entities(): RoomEntities;
   tick(): number;
   step(): Promise<void>;
+  settle(): Promise<void>;
 }
 
 interface Side {
@@ -343,11 +402,19 @@ interface Side {
   worlds: [CheckWorld, CheckWorld];
 }
 
+/** An entity the check compares: a root, or one the stepper says is attached or pulled, with its values as the client held them at the step. */
+interface Checked {
+  id: number;
+  kind: Kind;
+  root: boolean;
+  held?: unknown[];
+}
+
 /** One client's step this tick, both ways round. */
 interface Stepped {
   side: Side;
-  id: number;
-  kind: string;
+  /** The roots, the primary one first, then the bodies the stepper says are attached to them or pulled by them. */
+  checked: Checked[];
   input: unknown;
   calls: GlobalCalls[];
   threw: unknown;
@@ -359,10 +426,15 @@ export async function checkDeterminism<I>(room: CheckedRoom, opts: DeterminismOp
   if (room.external) throw new Error("checkDeterminism needs the room's stepper in this process; a room host in another process runs its own");
   if (room.tickRate === 0) throw new Error("checkDeterminism needs a room with a tickRate; a room without ticks has no stepper to check");
   if (!stepper) throw new Error("checkDeterminism needs a room with a stepper; the room definition has none");
-  const sides: Side[] = opts.clients.map((checked) => {
+  for (const checked of opts.clients) {
     if (checked.client.readyState !== "open") throw new Error(`checkDeterminism needs connected clients; ${checked.label} is ${checked.client.readyState}`);
-    return { checked, player: checked.client.player, worlds: [new CheckWorld(checked.client, false), new CheckWorld(checked.client, true)] };
-  });
+  }
+  // Inputs are numbered per client, so a prediction sending its own would break the sequence the
+  // check's take. Settling lets the room take those already sent.
+  const predicting = opts.clients.flatMap((c) => [...c.client.predictions].filter((p) => p.running));
+  for (const p of predicting) p.stop();
+  if (predicting.length > 0) await room.settle();
+  const sides: Side[] = opts.clients.map((checked) => ({ checked, player: checked.client.player, worlds: [new CheckWorld(checked.client, false), new CheckWorld(checked.client, true)] }));
   try {
     for (let n = 0; n < opts.ticks; n++) await checkTick(room, stepper, sides, opts);
   } finally {
@@ -383,19 +455,26 @@ async function checkTick<I>(room: CheckedRoom, stepper: Stepper<I>, sides: Side[
   const stepped: Stepped[] = [];
   for (const side of sides) {
     const client = side.checked.client;
-    const source = opts.find(client);
+    const found = opts.find(client);
     const raw = opts.input(tick, side.player);
     const input = raw === undefined ? undefined : send(client, raw, tick);
-    if (!source) continue;
-    const s: Stepped = { side, id: source.id, kind: source.kind.name, input, calls: [], threw: undefined };
+    const listed = (Array.isArray(found) ? found : [found]) as (Entity | undefined)[];
+    // As predict.ts takes them: without entities the client doesn't hold yet, nor repeats.
+    const sources = listed.filter((e, i): e is Entity => e !== undefined && listed.findIndex((o) => o?.id === e.id) === i);
+    if (sources.length === 0) continue;
+    const s: Stepped = { side, checked: sources.map((e) => ({ id: e.id, kind: e.kind, root: true })), input, calls: [], threw: undefined };
     for (const world of side.worlds) {
-      world.reset(source, order);
+      world.reset(sources, order);
       const inputs = input === undefined ? new Map<string, I>() : new Map([[side.player, input as I]]);
       try {
         s.calls.push(withGlobals(CLIENT_SEED, CLIENT_CLOCK_OFFSET, () => stepper.step(world, inputs, dt, tick)));
       } catch (e) {
         s.threw ??= e;
       }
+    }
+    for (const id of [...(stepper.attached?.(side.worlds[0]) ?? []), ...(stepper.pulled?.(side.worlds[0]) ?? [])]) {
+      const e = client.entities.get(id) as Entity | undefined;
+      if (e && !s.checked.some((c) => c.id === id)) s.checked.push({ id, kind: e.kind, root: false, held: valuesOf(e) });
     }
     stepped.push(s);
   }
@@ -406,7 +485,7 @@ async function checkTick<I>(room: CheckedRoom, stepper: Stepper<I>, sides: Side[
     before: { has: new Map(), ids: new Map(), fields: new Map() },
     pre: new Map(),
     post: new Map(),
-    predicted: new Set(stepped.map((s) => s.id)),
+    predicted: new Set(stepped.flatMap((s) => s.checked.map((c) => c.id))),
   };
   for (const s of stepped) {
     for (const w of s.side.worlds) {
@@ -444,30 +523,42 @@ function send(client: RoomClient<any, any, any>, input: unknown, tick: number): 
 }
 
 function compare(s: Stepped, probe: Probe, after: RoomEntities, tick: number): void {
-  const [ordered, reversed] = s.side.worlds;
-  const pre = probe.pre.get(s.id);
-  const post = probe.post.get(s.id);
-  // The room deleted the entity, or its step never ran: a prediction loses it, as the check does.
-  if (!pre || !post) return;
-  const kind = ordered.predicted!.kind;
-  const diff = (w: CheckWorld): Difference[] => {
-    const values = w.predicted as unknown as Record<string, unknown>;
-    const out: Difference[] = [];
-    kind.fields.forEach((f, i) => {
-      const client = values[f.name];
-      if (same(client, post[i])) return;
-      // Neither step changed it: something before the room's step did, which a prediction adopts.
-      if (!w.wroteNow.has(f.name) && same(pre[i], post[i])) return;
-      out.push({ field: f.name, room: post[i], client });
-    });
-    return out;
-  };
-  const a = diff(ordered);
-  const b = diff(reversed);
-  if (s.threw === undefined && a.length === 0 && b.length === 0) {
-    checkAfterStep(s, post, after, tick);
-    return;
+  if (s.threw !== undefined) {
+    const c = s.checked[0]!;
+    const pre = probe.pre.get(c.id);
+    const post = probe.post.get(c.id);
+    const [a, b] = pre && post ? s.side.worlds.map((w) => diff(w, c, pre, post)) : [[], []];
+    fail(s, probe, c, a!, b!, tick);
   }
+  for (const c of s.checked) {
+    const pre = probe.pre.get(c.id);
+    const post = probe.post.get(c.id);
+    // The room deleted the entity, or its step never ran: a prediction loses it, as the check does.
+    if (!pre || !post) continue;
+    const a = diff(s.side.worlds[0], c, pre, post);
+    const b = diff(s.side.worlds[1], c, pre, post);
+    if (a.length > 0 || b.length > 0) fail(s, probe, c, a, b, tick);
+    if (c.root) checkAfterStep(s, c, post, after, tick);
+  }
+}
+
+/** How a root's copy, or an attached body's view, differs from the room's entity after the step. */
+function diff(w: CheckWorld, c: Checked, pre: unknown[], post: unknown[]): Difference[] {
+  const copy = w.copies.get(c.id);
+  const written = copy ? undefined : w.written(c.id);
+  const out: Difference[] = [];
+  c.kind.fields.forEach((f, i) => {
+    const wrote = copy ? copy.wroteNow.has(f.name) : written!.has(f.name);
+    const client = copy ? (copy.entity as unknown as Record<string, unknown>)[f.name] : wrote ? written!.get(f.name) : c.held?.[i];
+    if (same(client, post[i])) return;
+    // Neither step changed it: something before the room's step did, which a prediction adopts.
+    if (!wrote && same(pre[i], post[i])) return;
+    out.push({ field: f.name, room: post[i], client });
+  });
+  return out;
+}
+
+function fail(s: Stepped, probe: Probe, c: { id: number; kind: Kind }, a: Difference[], b: Difference[], tick: number): never {
   const causes: string[] = [];
   if (s.threw !== undefined) causes.push(`the client's step threw: ${s.threw instanceof Error ? s.threw.message : String(s.threw)}`);
   const total = { random: 0, now: 0, perf: 0 };
@@ -483,13 +574,13 @@ function compare(s: Stepped, probe: Probe, after: RoomEntities, tick: number): v
     );
   }
   causes.push(...missingCauses(s, probe));
-  for (const w of [ordered, reversed]) {
+  for (const w of s.side.worlds) {
     for (const r of w.reads.fields.values()) {
       const key = `${r.id}.${r.field}`;
       if (!probe.before.fields.has(key)) continue;
       const roomValue = probe.before.fields.get(key);
       if (same(r.value, roomValue)) continue;
-      const cause = `the step read ${r.kind} ${r.id}'s ${r.field}, which the client holds as ${show(r.value)} and the room as ${show(roomValue)}: an owner-only or restricted field the client has no access to.`;
+      const cause = `the step read ${r.kind} ${r.id}'s ${r.field}, which the client holds as ${show(r.value)} and the room as ${show(roomValue)}: a restricted field the client has no access to.`;
       if (!causes.includes(cause)) causes.push(cause);
     }
   }
@@ -505,7 +596,7 @@ function compare(s: Stepped, probe: Probe, after: RoomEntities, tick: number): v
       "the step read nothing that differs between the room's world and the client's and called no clock or random, so it depends on state outside world: module state, a closure the room's code fills, or a cache that a step advances.",
     );
   }
-  throw new DeterminismError(tick, s.side.player, s.kind, s.id, a.length > 0 ? a : b, causes);
+  throw new DeterminismError(tick, s.side.player, c.kind.name, c.id, a.length > 0 ? a : b, causes);
 }
 
 function missingCauses(s: Stepped, probe: Probe): string[] {
@@ -529,18 +620,18 @@ function missingCauses(s: Stepped, probe: Probe): string[] {
 }
 
 /** Fails when room code after the stepper changed a field the client's steps write, which mispredicts every tick it does. */
-function checkAfterStep(s: Stepped, post: unknown[], after: RoomEntities, tick: number): void {
-  const e = after.get(s.id) as unknown as Record<string, unknown> | undefined;
+function checkAfterStep(s: Stepped, c: { id: number; kind: Kind }, post: unknown[], after: RoomEntities, tick: number): void {
+  const e = after.get(c.id) as unknown as Record<string, unknown> | undefined;
   if (!e) return;
-  const kind = s.side.worlds[0].predicted!.kind;
-  const wrote = new Set([...s.side.worlds[0].wrote, ...s.side.worlds[1].wrote]);
+  const kind = c.kind;
+  const wrote = new Set([...(s.side.worlds[0].copies.get(c.id)?.wrote ?? []), ...(s.side.worlds[1].copies.get(c.id)?.wrote ?? [])]);
   const out: Difference[] = [];
   kind.fields.forEach((f, i) => {
     if (!wrote.has(f.name) || same(post[i], e[f.name])) return;
     out.push({ field: f.name, room: copy(e[f.name]), client: post[i] });
   });
   if (out.length === 0) return;
-  throw new DeterminismError(tick, s.side.player, s.kind, s.id, out, [
+  throw new DeterminismError(tick, s.side.player, kind.name, c.id, out, [
     "room code after the stepper, such as onTick, changed fields the stepper writes, so the client's prediction differs from the room every tick it does. Move the change into the stepper; a respawn or teleport that the client can't predict, script the check around.",
   ]);
 }

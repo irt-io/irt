@@ -60,6 +60,26 @@ export const schema = defineSchema({
 - The fields check types and ranges, not meaning: `item` in `schema.ts` is any
   string, so the handler still looks it up in `prices`.
 
+A schema in plain JavaScript, like the `web/schema.js` that `irt init`
+makes, can't pass `.returns()` a type argument. A JSDoc cast to
+`CallDeclaration<Args, Reply>` gives the reply its type instead, with
+`undefined` as `Args` for a call with no args:
+
+```js
+// pack-schema.js
+// @ts-check
+import { call, defineCalls, defineSchema } from "@irtio/client";
+
+export const schema = defineSchema({
+  calls: defineCalls({
+    openPack: /** @type {import("@irtio/client").CallDeclaration<undefined, string[]>} */ (call().returns()),
+    buy: /** @type {import("@irtio/client").CallDeclaration<{ item: string }, { coins: number }>} */ (
+      call({ item: "string" }).returns()
+    ),
+  }),
+});
+```
+
 ## Declaring a call's signature
 
 For args fields can't describe, such as bytes, a union or an array at
@@ -213,7 +233,7 @@ with a 2-second timeout:
 import { connect, IrtError } from "@irtio/client";
 import { schema } from "./schema.js";
 
-const room = await connect("shop-1", { schema });
+const room = await connect("https://rooms.irt.io/my-game/shop-1", { schema });
 
 try {
   const { coins } = await room.calls.buy({ item: "sword", count: 1 });
@@ -229,34 +249,173 @@ console.log(balance);
 
 `room.calls` has a function for each declared call, taking its args,
 or none for a call declared with `call()`, and resolving to the
-declared reply. The second argument is `{ timeout, signal }`. A call
-rejects with an `IrtError`: an `OperationError` when the room throws,
-with the handler's message as its `reason`; a `TimeoutError` after a
-timeout of 10 seconds by default; an `AbortError` when its `signal`
-aborts; and a `NetworkError` when the connection drops or the room
-restarts before the reply. In those last cases the call may or may not
-have run, and the SDK doesn't retry it. A call aborted with its
-`signal` may still run in the room: the signal only stops the client
-waiting. Here a purchase is abandoned when the player leaves the page:
+declared reply. The second argument is `{ timeout, signal, wait }`. A
+call rejects with an `IrtError`: an `OperationError` when the room
+throws, with the handler's message as its `reason`; a `TimeoutError`
+after a timeout of 10 seconds by default; an `AbortError` when its
+`signal` aborts; and a `NetworkError` when the connection drops or the
+room restarts before the reply. In those last cases the call may or may
+not have run, and the SDK doesn't retry it.
+
+A call made while the client reconnects waits in the client and goes
+once it's open again, in order with the other calls and messages made
+meanwhile, unless its timeout passes first. Pass `wait: false` for a
+call that mustn't run late, such as one acting on what the player saw
+before the drop: it rejects at once with a `NetworkError` instead.
+`connect(url, { calls: { wait: false } })` makes that every call's
+default. A call that waited may run in a room that restarted from its
+last save meanwhile; see [Shared editing](#shared-editing) for handlers
+that guard against acting on state that's gone.
+
+A call aborted with its `signal` may still run in the room: the signal
+only stops the client waiting. Here a purchase is abandoned when the
+player leaves the page:
 
 ```ts
 // abort.ts
 import { connect } from "@irtio/client";
 import { schema } from "./schema.js";
 
-const room = await connect("shop-1", { schema });
+const room = await connect("https://rooms.irt.io/my-game/shop-1", { schema });
 const leaving = new AbortController();
 addEventListener("pagehide", () => leaving.abort());
 await room.calls.buy({ item: "shield", count: 1 }, { signal: leaving.signal });
 ```
 
-A handoff that moves the caller to another room isn't one of those: the
+A handoff that moves the caller to another room doesn't fail calls: the
 client waits up to 3 seconds for its calls' replies before it leaves, so
 a handler can hand off its own caller and reply; see
 [Lobbies](/docs/room/guides/lobbies#from-your-own-room-code).
 The error's `code` is 422 when the room answered with an error, such as
 a `CallRejected`, and 0 when no answer came; see
 [Errors](/docs/client/errors#calls).
+
+## Shared editing
+
+When any player can edit the same thing, such as a crossword's cells
+or a shared board, two players can edit it at once.
+[Ownership](/docs/room/guides/ownership) doesn't fit, since a writable
+field has one owner at a time, so each edit is a call, and the handler
+decides which edit wins.
+
+### Relying on the order of edits
+
+These are the guarantees about order that a handler can rely on:
+
+- **One connection's calls run in the order it made them.** The room
+  starts each handler as its call arrives, and one client's calls and
+  reliable messages arrive in the order the client made them, so
+  `onMessage()` and call handlers see them in that order too. A handler
+  that awaits lets the next one start before it finishes.
+- **Replies can arrive out of order.** An error goes out at once, while
+  the reply to a call that changed room state waits for the state
+  update that saves it. So a rejection can reach the client before the
+  reply to an earlier call.
+- **Different players' calls run in the order they reach the room,** not
+  the order the players acted in. Of two edits to one cell made a
+  moment apart, either may arrive first.
+- **Unreliable messages and inputs have no order** and may be lost.
+- **A reconnect is a new connection.** A call in flight when the
+  connection drops fails, and the room may or may not have run it. Calls
+  made while the client reconnects go after it rejoins, in the order
+  they were made, and may run in a room that restarted from its last
+  save since the player acted.
+
+### Choosing last writer wins or compare-and-set
+
+The simplest handler sets what the call says, so the edit that arrives
+last wins. That suits a value where losing one edit costs nothing, such
+as a cursor or a colour. Where it overwrites someone's work, as a letter
+typed into a cell another player just filled does, send the value the
+player saw along with the edit, and reject the edit when the room's
+value isn't that one any more. This is **compare-and-set**, and it
+also guards against a call that waited out a reconnect into a room that
+restarted from an earlier save:
+
+```ts
+// crossword-schema.ts
+import { call, defineCalls, defineSchema, entity, json, string } from "@irtio/room";
+
+export const Grid = entity("grid", { letters: json<string[]>(Array<string>(225).fill("")) });
+
+export const schema = defineSchema({
+  state: Grid,
+  calls: defineCalls({ fill: call({ cell: "u8", letter: string(1), prev: string(1) }) }),
+});
+```
+
+```ts
+// crossword-room.ts
+import { CallRejected, defineRoom } from "@irtio/room";
+import { schema } from "./crossword-schema.js";
+
+export default defineRoom({
+  schema,
+  calls: {
+    fill({ cell, letter, prev }, { room }) {
+      const letters = room.state.letters;
+      if (cell >= letters.length) throw new CallRejected(`there's no cell ${cell}`);
+      // A call retried after a dropped connection finds its own letter there
+      if (letters[cell] === letter) return;
+      if (letters[cell] !== prev) throw new CallRejected("someone else filled that cell first");
+      room.state.letters = letters.map((l, i) => (i === cell ? letter : l));
+    },
+  },
+});
+```
+
+The check that the cell already holds the letter makes `fill` safe to
+repeat, so a client can send it again after a `NetworkError`.
+
+### Drawing pending edits on the client
+
+Waiting a round trip for each letter feels slow, so the client draws a
+player's edit at once as a **pending edit**, and draws the room's state
+for the cell once the room has answered. If the room rejected the edit,
+that rolls it back to the room's letter:
+
+```ts
+// crossword-client.ts
+import { connect, IrtError } from "@irtio/client";
+import { schema } from "./crossword-schema.js";
+
+const room = await connect("https://rooms.irt.io/my-game/crossword-1", { schema });
+const pending = new Map<number, { letter: string; edit: number }>();
+let edits = 0;
+
+export function letterAt(cell: number): string {
+  return pending.get(cell)?.letter ?? room.state.letters[cell] ?? "";
+}
+
+export async function type(cell: number, letter: string) {
+  const prev = letterAt(cell);
+  const edit = ++edits;
+  pending.set(cell, { letter, edit });
+  try {
+    await room.calls.fill({ cell, letter, prev });
+  } catch (e) {
+    if (!(e instanceof IrtError)) throw e;
+    if (e.name === "OperationError") console.warn(e.reason);
+  } finally {
+    // A later edit to the cell is still pending, even one of the same letter
+    if (pending.get(cell)?.edit === edit) pending.delete(cell);
+  }
+}
+```
+
+`letterAt()` is what the page draws for a cell. Two letters typed into
+one cell quickly work because one connection's calls run in order: the
+second call's `prev` is the first one's letter, which the room has set
+by the time the second runs. If the first is rejected, the second
+usually is too, since the cell doesn't hold the first letter; it goes
+through only if another player's edit left the cell holding the first
+letter or the second. Each edit is numbered, so an edit's reply clears
+the pending letter only if no later edit to the cell replaced it. The reply comes after the state update that carries the change,
+so when the pending edit goes, the room's state already shows the
+letter. Draw a pending edit over the room's letter for its cell, as
+`letterAt()` does: the room's state doesn't have the edit until the
+call has run, so drawing it instead would make the player's letter
+vanish and come back.
 
 ## Common mistakes
 

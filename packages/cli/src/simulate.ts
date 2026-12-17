@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { projectEnv } from "@irtio/room/host";
 import type { Behaviour, Simulation } from "@irtio/testing/simulate";
 import { build as esbuild } from "esbuild";
 import { CliError, type Io } from "./api.js";
@@ -26,6 +27,8 @@ const OPTIONS = {
   "max-tick-bytes": { type: "string" },
   trace: { type: "string" },
   type: { type: "string" },
+  room: { type: "string" },
+  "join-code": { type: "boolean" },
 } as const;
 
 function number(flag: string, v: string | undefined, ok: (n: number) => boolean, want: string): number | undefined {
@@ -48,7 +51,7 @@ export async function simulateCommand(io: Io, args: string[]): Promise<void> {
   } catch (e) {
     throw new CliError(`${(e as Error).message}; see \`irt help\``);
   }
-  const { BEHAVIOURS, simulate, summarize } = await import("@irtio/testing/simulate");
+  const { BEHAVIOURS, simulate, SimulationError, specProblem, summarize } = await import("@irtio/testing/simulate");
   const players = number("players", flags.players, whole, "a whole number");
   if (flags.ticks !== undefined && flags.seconds !== undefined) throw new CliError("give --ticks or --seconds, not both");
   const ticks = number("ticks", flags.ticks, (n) => whole(n) && n > 0, "a whole number of ticks");
@@ -65,19 +68,24 @@ export async function simulateCommand(io: Io, args: string[]): Promise<void> {
   const rtt = number("rtt", flags.rtt, (n) => n >= 0, "a number of milliseconds");
   const jitter = number("jitter", flags.jitter, (n) => n >= 0, "a number of milliseconds");
   const loss = number("loss", flags.loss, (n) => n >= 0 && n <= 1, "a fraction from 0 to 1");
+  const roomProblem = flags.room === undefined ? undefined : specProblem({ roomId: flags.room });
+  if (roomProblem) throw new CliError(roomProblem.replace(/^roomId/, "--room"));
 
   const { root, config } = await loadConfig(io.cwd);
   const script = flags.script ? resolve(io.cwd, flags.script) : existsSync(join(root, SCRIPT)) ? join(root, SCRIPT) : undefined;
   if (flags.script && !existsSync(script!)) throw new CliError(`--script ${flags.script} doesn't exist`);
-  if (script && flags.type !== undefined) throw new CliError(`--type picks the room to simulate without a script; ${relative(root, script)} names its own room`);
+  const types = roomTypes(config);
+  const names = Object.keys(types).join(", ");
+  // A script names its own room; --type, or default when the config has it, still gives the room
+  // its type's size, maxPlayers and retention, as irt dev and a deploy do.
+  const typeName = flags.type ?? (script && !types.default ? undefined : "default");
+  if (typeName !== undefined && !types[typeName]) {
+    throw new CliError(flags.type === undefined ? `${CONFIG} has no room type named default; pick one with --type: ${names}` : `${CONFIG} has no room type ${typeName}; its types are ${names}`);
+  }
   let entry = script;
   if (!entry) {
-    const types = roomTypes(config);
-    const name = flags.type ?? "default";
-    const type = types[name];
-    const names = Object.keys(types).join(", ");
-    if (!type) throw new CliError(flags.type === undefined ? `${CONFIG} has no room type named default; pick one with --type: ${names}` : `${CONFIG} has no room type ${name}; its types are ${names}`);
-    if (type.room === undefined) throw new CliError(`room type ${name} is a native room, with no room code to simulate`);
+    const type = types[typeName!]!;
+    if (type.room === undefined) throw new CliError(`room type ${typeName} is a lobby or party, with no room code to simulate`);
     entry = join(root, type.room);
     if (!existsSync(entry)) throw new CliError(`${CONFIG} names room ${type.room}, which doesn't exist`);
   }
@@ -96,14 +104,25 @@ export async function simulateCommand(io: Io, args: string[]): Promise<void> {
   }
   const sim = { ...(script ? exported : { room: exported }) } as unknown as Simulation<any, any, any, any>;
   if (script && (!sim.room || typeof sim.room !== "object")) throw new CliError(`${relative(root, script)}'s default export isn't defineSimulation(room, {...})`);
+  const problem = script && specProblem(sim);
+  if (problem) throw new CliError(`${relative(root, script)}: ${problem}`);
   if (players !== undefined) sim.players = players;
-  if (ticks !== undefined) sim.ticks = ticks;
-  if (seconds !== undefined) sim.ticks = Math.ceil(seconds * (sim.room.tickRate ?? 20));
+  // A flag replaces the script's length, whether the script gives ticks or seconds.
+  if (ticks !== undefined) {
+    sim.ticks = ticks;
+    delete sim.seconds;
+  }
+  if (seconds !== undefined) {
+    sim.seconds = seconds;
+    delete sim.ticks;
+  }
   if (seed !== undefined) sim.seed = seed;
   if (drops !== undefined) sim.drops = drops;
   if (cheaters !== undefined) sim.cheaters = cheaters;
   if (maxTickBytes !== undefined) sim.maxTickBytes = maxTickBytes;
   if (behaviour) sim.behaviour = behaviour;
+  if (flags.room !== undefined) sim.roomId = flags.room;
+  if (flags["join-code"]) sim.joinCode = true;
   if (rtt !== undefined || jitter !== undefined || loss !== undefined) {
     sim.network = { rttMs: rtt ?? sim.network?.rttMs ?? 0, jitterMs: jitter ?? sim.network?.jitterMs, loss: loss ?? sim.network?.loss };
   }
@@ -112,7 +131,17 @@ export async function simulateCommand(io: Io, args: string[]): Promise<void> {
   const lines: string[] = [];
   let result;
   try {
-    result = await simulate(sim, { project: config.project, settings: config.settings, trace: (l) => lines.push(JSON.stringify(l)) });
+    result = await simulate(sim, {
+      project: config.project,
+      config: { settings: config.settings, rooms: config.rooms },
+      type: typeName,
+      // The shell's environment less the names IRT reserves, as irt dev gives room code.
+      env: projectEnv(process.env) as Record<string, string>,
+      trace: (l) => lines.push(JSON.stringify(l)),
+    });
+  } catch (e) {
+    if (e instanceof SimulationError) throw new CliError(e.message);
+    throw e;
   } finally {
     mkdirSync(dirname(tracePath), { recursive: true });
     writeFileSync(tracePath, lines.length ? `${lines.join("\n")}\n` : "");

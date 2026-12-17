@@ -30,7 +30,7 @@ None, or a `Promise`. The room hibernates once `onHibernate()` has run, or once 
 
 ### Exceptions
 
-If `onHibernate()` throws, or its promise rejects, the room stops instead of hibernating.
+If `onHibernate()` throws, or its promise rejects, the room stops instead of hibernating. So does a hibernation that hasn't finished 8 seconds after it began, with the wait for leave hooks counted in them.
 
 ## Description
 
@@ -40,6 +40,7 @@ Before `onHibernate()`:
 
 - Server API messages the room is still answering finish.
 - In an ordinary hibernation, [`onLeave()`](/docs/room/room-definition/onleave) runs for each open connection, then [`onPlayerLeave()`](/docs/room/room-definition/onplayerleave) for every person still in presence.
+- The room waits up to 5 seconds for the promises leave hooks returned, these and any still running from before, and for every data call it has started, awaited or not. It doesn't tick and its alarms don't run meanwhile, so a hook waiting on either waits the full 5 seconds. A data call still running after them fails with `E_UNAVAILABLE`, though a write may have happened.
 - When the room goes to sleep, no one leaves: the owner writes the room holds are applied through [`writes`](/docs/room/room-definition/writes) instead.
 
 What `onHibernate()` writes to room state is saved. [`room.data`](/docs/room/room/data), module variables and timers aren't, and a replay recording stops after `onHibernate()`. Room state is already streamed out as the room runs, so `onHibernate()` isn't needed to save it, and it doesn't run when a room host crashes.

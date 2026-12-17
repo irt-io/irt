@@ -13,6 +13,7 @@ export interface VoiceChatLabels extends BaseLabels {
   block: string;
   unblock: string;
   report: string;
+  play: string;
 }
 
 export const defaultVoiceChatLabels: VoiceChatLabels = {
@@ -26,6 +27,7 @@ export const defaultVoiceChatLabels: VoiceChatLabels = {
   block: "Mute",
   unblock: "Unmute",
   report: "Report",
+  play: "Tap to hear voice chat",
 };
 
 /** The `report` event's detail: who the player reported, by ID and presence name. */
@@ -56,10 +58,12 @@ li + li { padding-top: calc(var(--_gap) / 2); border-top: 1px solid color-mix(in
 [part~="block"][aria-pressed="true"] { color: var(--_accent-fg); background: var(--_danger); border-color: var(--_danger); }
 [part~="report"] { color: var(--_danger); }
 [part~="empty"] { color: var(--_muted); }
+[part~="play"] { align-self: flex-start; }
 `;
 
 const html = frame(`
 <h2 part="title" data-label="title" style="margin:0;font-size:1.125em"></h2>
+<button part="play" type="button" data-label="play" hidden></button>
 <ul part="players"></ul>
 <p part="empty" data-label="empty"></p>
 `);
@@ -76,7 +80,8 @@ interface Row {
 /**
  * `<irt-voice-chat>`: the other players on the voice server, each with a speaking indicator, a volume
  * slider and a mute button, which blocks them for this player only. A report button shows only
- * while the page listens for `report` on the element.
+ * while the page listens for `report` on the element, and a button asking the player to tap shows
+ * while the browser blocks voice until they do.
  */
 export class VoiceChat extends IrtElement<VoiceChatLabels> {
   #client: AnyClient | undefined;
@@ -107,7 +112,7 @@ export class VoiceChat extends IrtElement<VoiceChatLabels> {
   set voice(voice: Voice | undefined) {
     this.#voice = voice;
     const update = () => this.update();
-    this.watch("voice", voice && (() => [listen(voice, ["participants", "speaking", "mutedPlayers"], update)]));
+    this.watch("voice", voice && (() => [listen(voice, ["participants", "speaking", "mutedPlayers", "canPlayAudio"], update)]));
     this.update();
   }
 
@@ -174,6 +179,9 @@ export class VoiceChat extends IrtElement<VoiceChatLabels> {
       if (at !== row.li) list.insertBefore(row.li, at ?? null);
     });
     this.find("empty").hidden = others.length > 0;
+    // Voice plays on any gesture in the page, this button's click included. A Voice from before
+    // canPlayAudio has it undefined.
+    this.find("play").hidden = voice?.canPlayAudio !== false;
   }
 
   #row(player: string): Row {

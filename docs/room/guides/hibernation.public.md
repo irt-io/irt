@@ -14,8 +14,11 @@ was. Your code doesn't save or load anything for this to work.
 
 A room hibernates in these cases:
 
-- 30 seconds after its last connection closes, unless its alarm is due
-  within 2 minutes; then it stays active until the alarm has run.
+- 30 seconds after its last connection closes, unless one of its alarms
+  is due within 2 minutes; then it stays active until that alarm has run.
+  A room still on a build that isn't live doesn't wait for its alarms: it
+  hibernates 40 seconds after its last connection closes, so it moves to
+  the live build, and wakes for the alarm on it.
 - When the room asks to, with `room.hibernate()`. Its open
   connections run `onLeave()` and close with 4011, and their clients don't
   reconnect by themselves; the game can offer to rejoin.
@@ -27,8 +30,9 @@ A room hibernates in these cases:
 
 Hibernating runs the room's `onHibernate()` hook, serializes the room and
 writes its room state to object storage. A hibernated room costs no
-room-hours. A room can stay hibernated indefinitely; only deleting it
-removes its room state.
+room-hours. It's kept for its [retention](#retention), 7 days by
+default, and deleted with its room state once it has stayed hibernated
+that long.
 
 ## What is saved
 
@@ -36,7 +40,7 @@ Everything the SDK tracks is room state:
 
 - the room's entities, `room.state` and each player's private state
 - the room's tick
-- its alarm, from `room.setAlarm()`
+- its alarms, from `room.setAlarm()`
 - the state of a stepper that declares `save()` and `load()`
 
 Writes don't wait for hibernation. As a room runs, its changes stream out
@@ -54,13 +58,13 @@ outside the room host:
 Anything you keep outside the SDK, in plain variables, isn't saved.
 Rebuild it in `onWake()`. [Room state and the managed store](/docs/room/guides/room-state)
 has the details: what's saved, the log and base it's written as, and its
-32 MB limit.
+limit by room size.
 
 ## How a room wakes
 
 A room wakes when a client connects to it, when the API sends it a
-message or reads its state, or when its alarm is due. A room woken for
-its alarm runs `onAlarm()` straight after `onWake()`, and with no one
+message or reads its state, or when one of its alarms is due. A room
+woken for an alarm runs `onAlarm()` straight after `onWake()`, and with no one
 connected hibernates again as soon as it's done. See
 [Alarms](/docs/room/one-page#alarms).
 
@@ -143,18 +147,25 @@ or server API request in flight. `room.hibernate({ keepConnections: true })`
 sleeps it at once.
 Presence and each connection's `data` are saved with the room state, so
 when a message, call or close from a held connection, a new connection,
-the alarm or an API call wakes it, `onWake()` runs with `slept: true` and
+an alarm or an API call wakes it, `onWake()` runs with `slept: true` and
 the connections are back, without `onJoin()`. A held connection that
 closed meanwhile gets `onLeave()` then. Clients see `room.asleep` and the
 `sleep` and `wake` events, and their calls are answered after the wake.
+A held connection counts as connected for
+[`privateRetention`](/docs/room/room-definition/privateretention), so a
+sleeping room keeps the private state of the players connected when it
+slept, however long it sleeps.
 
-Opting in promises that the room keeps every deadline in its
+Opting in promises that the room keeps every deadline in an
 [alarm](/docs/room/one-page#alarms) rather than in timers or by
-counting ticks, since nothing ticks while it sleeps. See
+counting ticks, since nothing ticks while it sleeps. A room sleeps
+with an alarm pending, however near, and wakes for it at its time
+with its players still connected, so a turn clock kept in an alarm
+doesn't keep the room awake. Like any wake, it waits while the project
+can't wake a room, such as when it's out of credit or at
+`maxActiveRooms`. See
 [Sleeping rooms](/docs/room/one-page#sleeping-rooms) for the
-details and limits. A wake is billed at least 10 seconds, so set
-`sleep.after` long enough that a conversation doesn't wake the room
-for every message.
+details and limits.
 
 A room whose definition has `sleep` also sleeps, rather than closing
 its players' connections, when the server it runs on is taken out of
@@ -163,6 +174,29 @@ whose connection drops while their room sleeps, such as when IRT
 restarts the router they're connected to, reconnect to the sleeping
 room without waking it, as long as their client still holds the room's
 state from before the sleep.
+
+### When sleep pays
+
+A sleeping room bills nothing. Each wake is billed for its length, from
+the wake until the room sleeps again, which includes the `sleep.after`
+it waits before sleeping, and never less than 30 seconds. So a burst of
+activity followed by a quiet gap costs about the activity plus
+`sleep.after`, or 30 seconds if that's more, where a room that stays
+awake pays for the activity and the whole gap. Sleep saves room-hours
+when players' quiet gaps are longer than both `sleep.after` and about 30
+seconds:
+
+| Game | Typical gap | `sleep.after` | Sleep pays? |
+|---|---|---|---|
+| Correspondence chess | hours | 30 seconds | Yes, almost all of every gap |
+| Turn-based game, 45-second turn clock | 30 to 45 seconds | 10 seconds | A little: each turn bills about 30 seconds instead of 30 to 45 |
+| Chat with a message every few seconds | 5 seconds | 30 seconds | No; the room never sleeps |
+
+Gaps shorter than 30 seconds cost the same or a little more asleep,
+since each wake bills 30 seconds however soon the room sleeps again.
+Set `sleep.after` long enough that a conversation doesn't wake the
+room for every message, and short enough that a real pause gets
+slept through.
 
 ## Timers across hibernation
 
@@ -336,14 +370,68 @@ long a room is kept after it hibernates:
 | `"<n>h"`, `"<n>d"` | The room is deleted after it has been hibernated that long without waking, up to `"365d"`. A wake restarts the clock at its next hibernation. |
 | `"forever"` | The room is never deleted except through the API. |
 
+A room with retention `"none"` is deleted only once it empties. One that
+hibernates with players still connected, such as on `room.hibernate()`,
+on a [`restart`](#new-builds) build update or when its server is taken
+out of service, is kept: it's deleted 30 seconds after its last player
+leaves once they're back, or an hour after it hibernated if none of them
+comes back. A sleeping room is kept while it holds any connection; when
+the last one closes, it wakes to run `onLeave()` and is deleted 30
+seconds later, since an empty room with retention `"none"` doesn't
+sleep.
+
 The default is `"7d"`. A deleted room's ID can be created again; a
 client connecting to a deleted room gets close code 4002, or creates it
 again as a new room when `players.createRooms` is on, and webhooks get
 `room.deleted` with reason `expired`.
 
-A room created through the [HTTP API](/docs/http#rooms) or
-`irt rooms create --retention` can have a retention of its own, which
-wins over the project's; rooms clients create use the project's.
+A room type can have a retention of its own, set beside its module in
+[`irt.config.ts`](/docs/tools/cli#room-types), which wins over the
+project's. A room created through the [HTTP API](/docs/http#rooms) or
+`irt rooms create --retention` can have one too, which wins over both.
+
+A room without one of its own follows its type's and the project's as
+they are now, so a build that gives a type a longer retention, or a
+changed `rooms.retention`, reaches the rooms that already exist, and a
+shorter one can delete rooms idle longer than it at the next sweep,
+within minutes of the deploy. `irt rooms show <id>` prints the
+retention a room is kept for.
+
+## Persistent rooms
+
+A room players come back to after more than a week, such as a farm, a
+persistent world or a correspondence game, loses everything at the
+default retention: a player who returns on day 8 finds a new, empty
+room. Give such a room type `retention: "forever"`, or a period longer
+than players stay away:
+
+```ts
+// irt.config.ts
+import { defineConfig } from "@irtio/cli/config";
+
+export default defineConfig({
+  project: "meadow",
+  rooms: {
+    default: "src/lobby.ts",
+    farm: { room: "src/farm.ts", retention: "forever" },
+  },
+});
+```
+
+A deleted room shows in three places. The project's logs, in `irt logs`
+and the dashboard, get a line under the room naming its type, its
+retention and when it was last active:
+
+```text
+2026-12-09T11:05:00.000Z plot-17 irt room plot-17 of type farm deleted for its retention of 7d: last active 2026-12-02T09:41:12Z
+```
+
+The [`room.deleted` webhook](/docs/http/webhooks) has reason
+`"expired"`. A room created with the same ID within 30 days of the
+deletion gets `previous` in
+[`onCreate()`](/docs/room/room-definition/oncreate), with reason
+`"retention"` and the time of the deletion, so the game can tell its
+players rather than start over without a word.
 
 ## Generations
 
@@ -357,13 +445,16 @@ entities leave and enter again.
 When a build is made live, the project's `rooms.buildUpdate` setting decides
 what running rooms do:
 
-- `hibernate` (the default): rooms stay on their build until they next
-  hibernate, and wake on the new one.
-- `restart`: rooms hibernate, saving their room state, and wake on the
+- `restart` (the default): rooms hibernate, saving their room state, and wake on the
   new build straight away. Clients reconnect automatically, with close
   code 4008. Each host moves 20 rooms a second, so a project with many
   rooms finishes over a minute or so rather than all at once. A room with
   no connections wakes on the new build when something next connects.
+- `hibernate`: rooms stay on their build until they next
+  hibernate, and wake on the new one. Until then a page from the new
+  site can't join one if the schema changed; see
+  [Schema hash](/docs/hosting/builds#schema-hash). Projects created
+  before 17 December 2026 have it unless they changed it.
 
 When a build changes the shape of room state, it provides an up migration,
 which runs when a room wakes on it. The room state from before the

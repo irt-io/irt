@@ -1,4 +1,9 @@
-import type { ClientEntity, Kind, ReadyRoomClient } from "@irtio/client";
+import type { ClientEntity, Kind, ReadyRoomClient, Schema } from "@irtio/client";
+
+type AnySchema = Schema<any, any, any, any>;
+
+/** The client a schema's page connects: its state, private entity and calls typed. */
+type RoomOf<Sc> = Sc extends Schema<infer S, infer P, infer C, any> ? ReadyRoomClient<S, P, C> : never;
 
 type ArgType = "number" | "string" | "boolean";
 type ArgValue<T> = T extends "number" | "number?" ? number : T extends "string" | "string?" ? string : boolean;
@@ -12,36 +17,48 @@ type ArgsOf<A extends ArgSpec> = { [K in keyof A as A[K] extends `${string}?` ? 
   [K in keyof A as A[K] extends `${string}?` ? K : never]?: ArgValue<A[K]>;
 };
 
-export interface Command<A = ArgSpec> {
+export interface Command<A = ArgSpec, Sc extends AnySchema = AnySchema> {
   /** What the coding agent reads to choose the command. */
   description: string;
   args?: A & ArgSpec;
-  run(ctx: PlaytestContext, args: Args<A>): unknown;
+  run(ctx: PlaytestContext<Sc>, args: Args<A>): unknown;
 }
 
-export interface Reflex<A = ArgSpec> {
+export interface Reflex<A = ArgSpec, Sc extends AnySchema = AnySchema> {
   /** What the coding agent reads to choose the reflex. */
   description: string;
   args?: A & ArgSpec;
   /** Sets the reflex up, with ctx.everyFrame, ctx.on or ctx.watch; it runs until it's turned off. */
-  start(ctx: PlaytestContext, args: Args<A>): unknown;
+  start(ctx: PlaytestContext<Sc>, args: Args<A>): unknown;
 }
 
-export interface PlaytestDefinition<C extends Record<string, unknown> = Record<string, ArgSpec>, R extends Record<string, unknown> = Record<string, ArgSpec>> {
+export interface PlaytestDefinition<
+  C extends Record<string, unknown> = Record<string, ArgSpec>,
+  R extends Record<string, unknown> = Record<string, ArgSpec>,
+  Sc extends AnySchema = AnySchema,
+> {
+  /** The schema the room and the page use, which types ctx.room; the runner doesn't read it. */
+  schema?: Sc;
   /** Takes the page from its first load to a joined room through the game's own menus. */
-  join?(ctx: PlaytestContext, opts: { name: string }): unknown;
+  join?(ctx: PlaytestContext<Sc>, opts: { name: string }): unknown;
   /** What this player sees, as JSON. */
-  describe?(ctx: PlaytestContext): unknown;
+  describe?(ctx: PlaytestContext<Sc>): unknown;
   /** Labels in CSS pixels, drawn over a screenshot when the coding agent asks for them. */
-  labels?(ctx: PlaytestContext): { x: number; y: number; text: string }[];
-  commands?: { [K in keyof C]: Command<C[K]> };
-  reflexes?: { [K in keyof R]: Reflex<R[K]> };
+  labels?(ctx: PlaytestContext<Sc>): { x: number; y: number; text: string }[];
+  commands?: { [K in keyof C]: Command<C[K], Sc> };
+  reflexes?: { [K in keyof R]: Reflex<R[K], Sc> };
   /** Runs after each join, to subscribe to what the game wants reported with ctx.emit. */
-  events?(ctx: PlaytestContext): unknown;
+  events?(ctx: PlaytestContext<Sc>): unknown;
+  /** Sends `text` in the game's own text chat, which play_say uses while the game isn't on voice. */
+  chat?(ctx: PlaytestContext<Sc>, text: string): unknown;
+  /** Makes play_say use `chat` even when the game is on voice. */
+  chatAlways?: boolean;
 }
 
 /** Declares a playtest module, as its default export. */
-export function definePlaytest<const C extends Record<string, unknown>, const R extends Record<string, unknown>>(definition: PlaytestDefinition<C, R>): PlaytestDefinition<C, R> {
+export function definePlaytest<const C extends Record<string, unknown>, const R extends Record<string, unknown>, Sc extends AnySchema = AnySchema>(
+  definition: PlaytestDefinition<C, R, Sc>,
+): PlaytestDefinition<C, R, Sc> {
   return definition;
 }
 
@@ -107,11 +124,11 @@ export interface PageInput {
   mouseUp(button?: "left" | "right" | "middle"): Promise<void>;
 }
 
-export interface PlaytestContext {
+export interface PlaytestContext<Sc extends AnySchema = AnySchema> {
   /** The page's newest connected RoomClient; undefined until the page has connected. */
-  readonly room: ReadyRoomClient<any, any, any>;
+  readonly room: RoomOf<Sc>;
   /** Every RoomClient the page has connected that isn't closed, oldest first. */
-  readonly rooms: ReadyRoomClient<any, any, any>[];
+  readonly rooms: RoomOf<Sc>[];
   /** The page schema's entity kind by name. */
   kind(name: string): Kind<any>;
   /** What the game passed to expose(). */
@@ -134,5 +151,7 @@ export interface PlaytestContext {
   watchScreen(opts: ScreenWatchOptions): void;
   readonly pixels: Pixels;
   emit(name: string, data?: unknown): void;
+  /** Reports a line of the game's text chat that player `from` sent, as a speech event. */
+  heard(text: string, from: string): void;
   readonly signal: AbortSignal;
 }

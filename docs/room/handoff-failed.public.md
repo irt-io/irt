@@ -30,16 +30,22 @@ The **`HandoffFailed`** class of the [Room API](/docs/room) is the error [`room.
 : None of the people was still connected.
 
 `limit`
-: The project is at its room limit, a person in the handoff was handed off 6 times in the last minute or people from one client address 30 times.
+: One of these: the project is at its room limit; the handoff would create or wake a room, and a person in it was already handed off that way 3 times in the last minute; such handoffs moved people from one client address 30 times in the last minute; or the handoff goes into an active room, by quick join or by `to.room`, and a person in it was already handed into active rooms 60 times in the last minute. The two kinds count apart, and the 60 doesn't count by address. A room still waking from a hibernation counts as one the handoff wakes, as it isn't active yet. A handoff that fails with `missing` counts as one that creates a room, and one that fails with `full` counts too; one refused for any other reason counts nothing.
 
 `spending`
 : The project is over its spending limit.
 
 `unavailable`
-: The new room couldn't be made, or the router didn't answer within 15 seconds.
+: The new room couldn't be made, another region holds the room `to.room` names, or the router didn't answer within 15 seconds.
 
 `invalid`
-: The request was refused; check the players and `to.type`.
+: The request was refused; check the players, `to.type`, and that the room `to.room` names is of `to.type`.
+
+`missing`
+: The room `to.room` names doesn't exist, and the handoff had no `to.type` to create it with, or had `create: false`.
+
+`full`
+: The room `to.room` names has too few free seats for the people moved.
 
 `room.handoff()` rejects with a plain `Error` instead, sending nothing, for a bot, a player who isn't connected or one whose client is too old.
 

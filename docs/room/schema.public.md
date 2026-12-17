@@ -14,7 +14,7 @@ The **`Schema`** interface of the [Room API](/docs/room) is a room's declared ki
 ## Instance properties
 
 `Schema.hash`
-: A number computed from the kinds, their fields and the input kind, which clients send when they connect. A client whose schema has another hash is refused with close code 4004. Read only.
+: A number computed from the kinds, their fields, the input kind and its held fields, which clients send when they connect. A client whose schema has another hash is refused with close code 4004. Read only.
 
 `Schema.state`
 : The shared state kind. Read only.
@@ -31,9 +31,12 @@ The **`Schema`** interface of the [Room API](/docs/room) is a room's declared ki
 `Schema.input`
 : The input kind, or `undefined`. It's part of the hash when set. Read only.
 
+`Schema.held`
+: An array of the indices, in the input kind's fields, of the fields `defineSchema()`'s `held` lists, in its order; empty when inputs aren't held. Part of the hash. Read only.
+
 ## Description
 
-`RoomOf<typeof schema>` is the type of the [`Room`](/docs/room/room) a room declared with the schema gets, for typing helpers, and `CallsOf<typeof schema>` the type of a client's `room.calls`.
+`RoomOf<typeof schema>` is the type of the [`Room`](/docs/room/room) a room declared with the schema gets, for typing helpers, and `CallsOf<typeof schema>` the type of a client's `room.calls`. On the client, [`RoomClientOf<typeof schema>`](/docs/client/room-client#description) is the type of a client connected to it. In tests, [`TestRoomOf<typeof room>`](/docs/tools/testing) is the type of a test room.
 
 ## Examples
 

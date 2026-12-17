@@ -43,7 +43,7 @@ After a run, the client submits the player's points and shows the day's top five
 // arcade-run.ts
 import { dataClient } from "@irtio/client";
 
-const board = dataClient().leaderboard("arcade");
+const board = dataClient("https://rooms.irt.io/my-game/").leaderboard("arcade");
 
 export async function finishRun(points: number) {
   await board.submit(points);

@@ -31,7 +31,10 @@ The same definition, typed without its entity kinds, which only type its `writes
 : Thrown if `tickRate` isn't an integer from 1 to 120, if `sleep.after` isn't a positive number of milliseconds or if `privateRetention` isn't a positive number of milliseconds or `"forever"`.
 
 `Error`
-: Thrown if a room without a `tickRate` has `onTick()`, a `stepper`, a `history` or a bot behaviour with a `tick()` hook; if a `history` is of a kind that isn't one of the schema's entity kinds; or if a `writes` key isn't the private kind or an entity kind with writable fields.
+: Thrown if a room without a `tickRate` has `onTick()`, a `stepper`, a `history` or a bot behaviour with a `tick()` hook; if a `history` is of a kind that isn't one of the schema's entity kinds; or if a `writes` key isn't the private kind or an entity kind with writable fields; if a name in `interest.keysOf`'s object isn't an entity kind or is a hidden kind; or if a name in `audiences.keysOf`'s object isn't an entity kind or is a kind without restricted fields.
+
+`TypeError`
+: Thrown if `interest.keysOf` or `audiences.keysOf` is `null` or an array, or if a value in either's object is neither a function nor `undefined`.
 
 The types reject most of these too.
 

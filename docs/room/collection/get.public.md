@@ -48,6 +48,9 @@ A `Promise` that resolves with the entry, or `undefined`. The entry is an object
 `created` and `updated`
 : When it was created and last written, in wall-clock milliseconds.
 
+`files`
+: Its files by file field, absent when it has none. Each is `{ key, size, sha256 }`, its size in bytes and SHA-256 in lowercase hex, with `bytes()`, which resolves with the file as a `Uint8Array`, checked against its size and SHA-256, or rejects with `E_NOT_FOUND` when the entry replaced or dropped it over an hour ago, and `url({ expiresIn })`, which resolves with `{ url, size, sha256, expiresAt }`: a URL that reads the file for `expiresIn` seconds, 60 to 600, 60 by default, to [hand to players](/docs/room/guides/player-data#handing-a-file-to-players). Anyone holding the URL can read the file until `expiresAt`. For a file the entry replaced or dropped, the URL expires sooner when the file's hour ends sooner, and `url()` rejects with `E_NOT_FOUND` once less than a second of it is left. A file in a [public](/docs/room/guides/player-data#public-files) field also has `publicUrl`, a URL anyone can read it at without the room, for as long as the entry keeps it.
+
 ### Exceptions
 
 [`DataError`](/docs/room/data-error)

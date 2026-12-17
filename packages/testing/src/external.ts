@@ -5,7 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BuildManifest, Calls, Kind, ProjectSettings } from "@irtio/protocol";
 import type { RoomDefinition } from "@irtio/room";
-import { decodeFrame, encodeFrame, FrameReader, type HostFrame, isParentFrame, type ParentedHost, type ParentFrame, ROOM_HOST_VERSION, WIDE_HASH_VERSION } from "@irtio/room/host";
+import {
+  ARRIVAL_VERSION,
+  decodeFrame,
+  encodeFrame,
+  FrameReader,
+  type HostFrame,
+  isParentFrame,
+  type ParentedHost,
+  type ParentFrame,
+  ROOM_HOST_VERSION,
+  WIDE_HASH_VERSION,
+} from "@irtio/room/host";
 import { type NativeRoom, standIn, TestClock, TestHost } from "./index.js";
 
 /** The oldest room host socket version a host daemon accepts, as crates/room-link has it. */
@@ -102,9 +113,14 @@ export class SocketHost implements ParentedHost {
     else this.waiting.push(f);
   }
 
-  /** A frame as the socket's version lays it out: an `open` to version 10 in its own layout. */
+  /**
+   * A frame as the socket's version lays it out: an `open` to version 10 in its own layout, and
+   * without a handoff's arrival below 12.
+   */
   private encode(f: ParentFrame): Uint8Array {
-    return encodeFrame(f.type === "open" ? { ...f, v10: this.spoken < WIDE_HASH_VERSION } : f);
+    if (f.type !== "open") return encodeFrame(f);
+    const { handoff, ...open } = f;
+    return encodeFrame({ ...open, v10: this.spoken < WIDE_HASH_VERSION, ...(handoff && this.spoken >= ARRIVAL_VERSION ? { handoff } : {}) });
   }
 
   room(): undefined {

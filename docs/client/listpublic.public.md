@@ -13,20 +13,20 @@ The **`listPublic()`** function resolves with the project's active public rooms,
 ## Syntax
 
 ```ts nocheck
-listPublic()
-listPublic(init)
+listPublic(project)
+listPublic(project, init)
 ```
 
 ### Parameters
 
+`project`
+: A string or a `URL`: the [project URL](/docs/guides/concepts#rooms) whose rooms to list, such as `"https://rooms.irt.io/my-game/"`. The trailing slash is optional.
+
 `init` Optional
 : An object with any of these properties:
 
-  `project`
-  : A string or a `URL`: the project URL, such as `"https://rooms.irt.io/my-game/"`. Defaults to the page's `irt-project` meta tag.
-
   `token`
-  : A string: a player token. Guests leave it out.
+  : A string: a player token. Or a function that returns one, or a `Promise` of one, called once for the request. Guests leave it out.
 
   `signal`
   : An `AbortSignal` that aborts the request.
@@ -59,7 +59,7 @@ A `Promise` that resolves with an array of objects, one for each room, with thes
 ### Exceptions
 
 `TypeError`
-: Rejects with this if there's no project URL, no `project` given and no `irt-project` meta tag; if the project URL's path doesn't end in a project; or if it isn't an `http:`, `https:`, `ws:` or `wss:` URL.
+: Rejects with this if `project` is a relative URL, with a message saying to pass the whole URL; if its path doesn't end in a project; or if it isn't an `http:`, `https:`, `ws:` or `wss:` URL.
 
 [`IrtError`](/docs/client/irt-error)
 : Rejects with this if the router refuses the request, with the HTTP status as its `code`: 403, a `NotAllowedError`, when the project's `players.listPublic` is off; 401 for an invalid token; and 429, a `QuotaExceededError`, when the address is rate limited. If the request didn't complete, its `code` is 0 and its `name` is `TimeoutError` when `signal` came from `AbortSignal.timeout()` and aborted, `AbortError` when another `signal` aborted, with its reason as `cause`, and `NetworkError` otherwise, with the failed `fetch()`'s error as `cause`.
@@ -78,8 +78,10 @@ A room browser shows the duels a player can still join, fullest first.
 // duel-browser.ts
 import { listPublic } from "@irtio/client";
 
+const PROJECT = "https://rooms.irt.io/my-game/";
+
 export async function openDuels() {
-  const rooms = await listPublic({ type: "duel" });
+  const rooms = await listPublic(PROJECT, { type: "duel" });
   const open = rooms.filter((r) => r.players < r.maxPlayers);
   open.sort((a, b) => b.players - a.players);
   for (const r of open) console.log(`${r.id}: ${r.players} of ${r.maxPlayers}`);

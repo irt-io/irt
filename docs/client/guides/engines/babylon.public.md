@@ -19,15 +19,15 @@ tears down everything.
 
 ```ts
 // arena.ts
-import { reloadForNewBuild, RoomClient } from "@irtio/client";
+import { type Prediction, reloadForNewBuild, RoomClient } from "@irtio/client";
 import { joinVoice } from "@irtio/client/voice";
 import { ArcRotateCamera, Engine, HemisphericLight, type Mesh, MeshBuilder, PointerEventTypes, Scene, Vector3 } from "@babylonjs/core";
 import { type Input, Runner, schema, stepper } from "./shared.js";
 
 
-export function createArena(engine: Engine, roomId: string, show: (status: string) => void) {
+export function createArena(engine: Engine, roomUrl: URL, show: (status: string) => void) {
   const scene = new Scene(engine);
-  const room = new RoomClient(roomId, { schema });
+  const room = new RoomClient(roomUrl, { schema });
   const camera = new ArcRotateCamera("camera", -Math.PI / 2, Math.PI / 3, 18, Vector3.Zero(), scene);
   new HemisphericLight("light", new Vector3(0, 1, 0), scene);
   const ground = MeshBuilder.CreateGround("ground", { width: 200, height: 200 }, scene);
@@ -70,24 +70,43 @@ export function createArena(engine: Engine, roomId: string, show: (status: strin
   ];
 
   const keys = new Set<string>();
-  const down = (e: KeyboardEvent) => keys.add(e.key);
+  // A tap released between two samples is never held at one, so presses wait for the next sample.
+  const pressed = new Set<string>();
+  const down = (e: KeyboardEvent) => {
+    keys.add(e.key);
+    pressed.add(e.key);
+  };
   const up = (e: KeyboardEvent) => keys.delete(e.key);
+  const held = (key: string) => keys.has(key) || pressed.has(key);
   addEventListener("keydown", down);
   addEventListener("keyup", up);
 
-  const me = room.predict(stepper, {
-    find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
-    sample: (): Input => ({
-      dx: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
-      dy: (keys.has("ArrowUp") ? 1 : 0) - (keys.has("ArrowDown") ? 1 : 0),
-    }),
-  });
   const others = room.interpolate(Runner, ["x", "y"]);
+  // predict() throws until the client is ready, so the prediction is made in ready.then()
+  let me: Prediction<Input, typeof Runner> | undefined;
+  room.ready.then(
+    () => {
+      me = room.predict(stepper, {
+        find: (r) => [...r.entities.all(Runner)].find((e) => e.owner === r.player),
+        sample: (): Input => {
+          const input: Input = {
+            dx: (held("ArrowRight") ? 1 : 0) - (held("ArrowLeft") ? 1 : 0),
+            dy: (held("ArrowUp") ? 1 : 0) - (held("ArrowDown") ? 1 : 0),
+          };
+          pressed.clear();
+          return input;
+        },
+      });
+    },
+    // The close listener has reported it
+    () => {},
+  );
 
   scene.onPointerObservable.add((info) => {
     if (info.type !== PointerEventTypes.POINTERMOVE) return;
     const pick = scene.pick(scene.pointerX, scene.pointerY, (m) => m === ground);
     if (!pick.hit || !pick.pickedPoint) return;
+    if (!me) return;
     const at = me.render(["x", "y"]);
     for (const r of room.entities.mine(Runner)) {
       r.angle = Math.atan2(pick.pickedPoint.z - at.y, pick.pickedPoint.x - at.x);
@@ -106,6 +125,7 @@ export function createArena(engine: Engine, roomId: string, show: (status: strin
   });
 
   scene.onBeforeRenderObservable.add(() => {
+    if (!me) return;
     const local = me.render(["x", "y"]);
     for (const r of room.entities.all(Runner)) {
       const at = r.owner === room.player ? local : others.get(r);
@@ -119,7 +139,7 @@ export function createArena(engine: Engine, roomId: string, show: (status: strin
     for (const off of offs) off();
     removeEventListener("keydown", down);
     removeEventListener("keyup", up);
-    me.stop();
+    me?.stop();
     room.close();
     void voice.disconnect();
     meshes.clear();
@@ -140,7 +160,9 @@ import { createArena } from "./arena.js";
 const canvas = document.querySelector<HTMLCanvasElement>("#game")!;
 const status = document.querySelector("#status")!;
 const engine = new Engine(canvas, true);
-const arena = createArena(engine, new URLSearchParams(location.search).get("room") ?? "arena", (s) => {
+// The room ID from the page's query, as a room URL under the project URL
+const roomUrl = new URL(new URLSearchParams(location.search).get("room") ?? "arena", "https://rooms.irt.io/my-game/");
+const arena = createArena(engine, roomUrl, (s) => {
   status.textContent = s;
 });
 engine.runRenderLoop(() => arena.scene.render());
@@ -180,6 +202,9 @@ How it fits together:
 - **Spatial voice.** Web Audio is right-handed, so voice positions flip
   the sign of `z`: a speaker on the right of the screen is heard on the
   right.
+- **The prediction waits for `ready`.** `predict()` throws before the
+  client is ready, so it's made in `room.ready.then(...)`, and the frame
+  loop and the aim from a pick do nothing until it exists.
 - **Teardown follows the scene.** `scene.dispose()` disposes every mesh,
   camera and light, and its `onDisposeObservable` removes the IRT
   listeners, stops the prediction and closes the client. The observers

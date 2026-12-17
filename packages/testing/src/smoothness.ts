@@ -23,7 +23,10 @@ export interface Unevenness {
 export interface SmoothnessResult {
   /** Predicted, interpolated or reckoned. */
   kind: "predicted" | "interpolated" | "reckoned";
-  /** For predicted sources, the time from a press to the first frame drawn moving that way, in ms. */
+  /**
+   * For predicted sources, the time from a press to the first frame drawn moving that way, or for
+   * a `throttle`, speeding up or slowing down that way, in ms.
+   */
   startDelay: Tally;
   /** Frames drawn moving against the simulation's direction, in the game's units. */
   rubberBands: Tally;
@@ -60,6 +63,13 @@ export interface PredictedSource<K extends Kind<any>> {
   velocity: (entity: ClientEntity<K>) => Vector;
   /** The direction the player holds, in the same fields; a change to a new direction is a press. */
   input?: () => Vector;
+  /**
+   * For an input that speeds up or slows down rather than moves, such as a throttle or a brake,
+   * the direction it pushes in the same fields: `{ z: -1 }` while braking along z. A change to
+   * another direction but none is a press, which waits until it's drawn or the next press, so a
+   * test shouldn't make one the game ignores, as the throttle at top speed.
+   */
+  throttle?: () => Vector;
   /** Drawn by `render(fields, { snapDistance })`; the probe's `snapDistance` by default. */
   snapDistance?: number;
 }
@@ -84,7 +94,21 @@ interface LocalTrack extends Track {
   dirSince: number;
   stoppedSince: number | undefined;
   input: number[];
-  press: { dir: number[]; at: number; along: number } | undefined;
+  throttle: number[];
+  // prediction.tick at the last frame.
+  tick: number;
+  // The predicted entity after each recent tick: drawing goes between these.
+  steps: Map<number, { pos: number[]; vel: number[] }>;
+  press: Press | undefined;
+}
+
+interface Press {
+  dir: number[];
+  at: number;
+  along: number;
+  // For a throttle: the last step before it, the step into it and the change of velocity a
+  // tick then, which the steps would have gone on from without the press.
+  course?: { tick: number; pos: number[]; step: number[]; change: number[] };
 }
 
 interface RemoteTrack extends Track {
@@ -164,6 +188,8 @@ const anglesOf = (kind: Kind<any> | undefined, fields: readonly string[]) => fie
 const RECKON_WAIT_MS = 1000;
 /** A time between frames this long is the page paused or hidden, not a frame rate. */
 const PAUSE_MS = 100;
+// Drawing trails the newest step by a tick or two, so this many is plenty to find it among.
+const STEPS_KEPT = 32;
 /** Equal but for rounding, as velocities worked out from f32 positions are. */
 const near = (a: readonly number[], b: readonly number[]) => a.every((v, i) => Math.abs(v - b[i]!) <= 1e-3 * Math.max(1, Math.abs(v)));
 
@@ -229,6 +255,9 @@ export class SmoothnessProbe {
       dirSince: 0,
       stoppedSince: undefined,
       input: fields.map(() => 0),
+      throttle: fields.map(() => 0),
+      tick: 0,
+      steps: new Map(),
       press: undefined,
     };
     const read = (v: Vector) => fields.map((f) => v[f] ?? 0);
@@ -242,10 +271,27 @@ export class SmoothnessProbe {
           t.press = { dir: unit(input), at: t.at ?? now, along: dot(t.dx, unit(input)) };
         }
         t.input = input;
+        // Hidden, a page draws nothing while the prediction steps on, so a throttle's course
+        // from before says nothing of what's drawn after.
+        if (t.at !== undefined && now - t.at >= PAUSE_MS) {
+          t.steps.clear();
+          if (t.press?.course) t.press = undefined;
+        }
+        const throttle = source.throttle ? read(source.throttle()) : fields.map(() => 0);
+        const angles = anglesOf(prediction.entity?.kind, fields);
+        if (len(throttle) > 0 && !same(throttle, t.throttle)) {
+          const course = this.course(t, angles);
+          if (course) t.press = { dir: unit(throttle), at: t.at!, along: 0, course };
+        }
+        t.throttle = throttle;
         const drawn = prediction.render(fields as never, { snapDistance }) as unknown as Vector;
         const e = prediction.entity;
         const vel = e ? read(source.velocity(e as unknown as ClientEntity<K>)) : fields.map(() => 0);
-        this.local(t, now, read(drawn), vel, input, anglesOf(e?.kind, fields));
+        // A tick stepped and not drawn may have gone another way, which drawing still has to
+        // follow, so the simulation's direction counts as new.
+        if (prediction.tick - t.tick > 1) t.dirSince = now;
+        if (e) this.step(t, prediction.tick, read(e as unknown as Vector), vel, angles);
+        this.local(t, now, read(drawn), vel, input, angles);
       },
     });
   }
@@ -317,6 +363,34 @@ export class SmoothnessProbe {
     });
   }
 
+  // The course is taken from the steps rather than from frames, which land at any point of a
+  // tick: a step's velocity changes by the same amount each tick while the acceleration holds.
+  private course(t: LocalTrack, angles: readonly boolean[]): Press["course"] {
+    const last = t.steps.get(t.tick);
+    const before = t.steps.get(t.tick - 1);
+    if (!last || !before) return undefined;
+    const tickS = this.tickMs / 1000;
+    return { tick: t.tick, pos: last.pos, step: diff(last.pos, before.pos, angles), change: sub(last.vel, before.vel).map((v) => v * tickS) };
+  }
+
+  private step(t: LocalTrack, tick: number, pos: number[], vel: number[], angles: readonly boolean[]): void {
+    const from = t.steps.get(t.tick);
+    // Ticks stepped between two frames are filled in at an even acceleration, which is how the
+    // stepper's velocity says it went from one to the other.
+    const m = tick - t.tick;
+    if (from) {
+      const change = sub(vel, from.vel).map((v) => v / m);
+      const span = diff(pos, from.pos, angles);
+      for (let i = Math.max(1, m - STEPS_KEPT); i < m; i++) {
+        const bend = change.map((c) => (c * (this.tickMs / 1000) * i * (m - i)) / 2);
+        t.steps.set(t.tick + i, { pos: from.pos.map((p, k) => p + (span[k]! * i) / m - bend[k]!), vel: from.vel.map((v, k) => v + change[k]! * i) });
+      }
+    }
+    t.steps.set(tick, { pos, vel });
+    for (const k of t.steps.keys()) if (k <= tick - STEPS_KEPT) t.steps.delete(k);
+    t.tick = tick;
+  }
+
   private local(t: LocalTrack, now: number, drawn: number[], vel: number[], input: number[], angles: readonly boolean[]): void {
     const r = t.result;
     const prev = t.drawn;
@@ -340,7 +414,7 @@ export class SmoothnessProbe {
       return;
     }
     const frameMs = dt * 1000;
-    if (t.press && dot(step, t.press.dir) - t.press.along > this.eps) {
+    if (t.press && this.gain(t, t.press, step, drawn, angles) > this.eps) {
       r.startDelay.add(now - t.press.at);
       t.press = undefined;
     }
@@ -355,6 +429,46 @@ export class SmoothnessProbe {
     if (this.moving(vel) && dt > 0 && now - t.velSince > 2 * this.tickMs + frameMs) {
       r.uneven.add(len(sub(step.map((d) => d / dt), vel)) / len(vel), now);
     }
+  }
+
+  // How much further a press's way the frame is drawn than it would be without the press: than
+  // the step at the press, or for a throttle, than the course at the point drawn between steps.
+  private gain(t: LocalTrack, press: Press, step: number[], drawn: number[], angles: readonly boolean[]): number {
+    const c = press.course;
+    if (!c) return dot(step, press.dir) - press.along;
+    // Where the course has the step at tick `k`: on at the same change of velocity each tick, and
+    // back to the step before the press, which the steps drawn just after it are still between.
+    const course = (k: number) => {
+      const n = k - c.tick;
+      return c.pos.map((p, i) => p + n * c.step[i]! + ((n * (n + 1)) / 2) * c.change[i]!);
+    };
+    // Drawing goes between steps on straight lines, at a time a game can't see, so the point
+    // drawn is matched to the nearest point between steps.
+    let nearest = Infinity;
+    let gain = 0;
+    for (let k = t.tick - STEPS_KEPT; k < t.tick; k++) {
+      const a = t.steps.get(k);
+      const b = t.steps.get(k + 1);
+      if (!a || !b) continue;
+      const from = diff(a.pos, drawn, angles);
+      const seg = diff(b.pos, a.pos, angles);
+      const l2 = dot(seg, seg);
+      const f = l2 === 0 ? 0 : Math.min(1, Math.max(0, -dot(from, seg) / l2));
+      const d = len(from.map((v, i) => v + f * seg[i]!));
+      if (d < nearest) {
+        nearest = d;
+        const [ca, cb] = [course(k), course(k + 1)];
+        gain = dot(
+          diff(
+            drawn,
+            ca.map((v, i) => v + f * (cb[i]! - v)),
+            angles,
+          ),
+          press.dir,
+        );
+      }
+    }
+    return gain;
   }
 
   private remoteFrame(t: RemoteTrack, kind: "interpolated" | "reckoned", now: number, drawn: number[], angles: readonly boolean[]): void {

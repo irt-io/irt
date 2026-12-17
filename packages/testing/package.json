@@ -1,7 +1,7 @@
 {
   "name": "@irtio/testing",
-  "version": "5.1.0",
-  "description": "Test IRT rooms in process with fake clients and a controlled clock, and drive simulated players against them.",
+  "version": "5.6.0",
+  "description": "Test IRT rooms in process with real clients and a controlled clock, and drive simulated players against them.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -31,9 +31,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@irtio/client": "5.1.0",
-    "@irtio/room": "5.1.0",
-    "@irtio/protocol": "5.1.0"
+    "@irtio/client": "5.6.0",
+    "@irtio/room": "5.6.0",
+    "@irtio/protocol": "5.6.0"
   },
   "publishConfig": {
     "access": "public"

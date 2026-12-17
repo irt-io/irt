@@ -17,7 +17,7 @@ A string, decoded from the URL, so a room ID with a space in it has the space ra
 
 ## Description
 
-The ID is the room's within its project: the room's own [`room.id`](/docs/room/room/id) is the same string. Passed to `connect()` with the page's `irt-project` meta tag, it names the same room again.
+The ID is the room's within its project: the room's own [`room.id`](/docs/room/room/id) is the same string. Built into a room URL under the room's [project URL](/docs/client/room-client/project), as `new URL(room.id, room.project)`, it names the same room again.
 
 ## Examples
 
@@ -29,7 +29,8 @@ A player who reloads the page goes back to the room they were in.
 // last-room.ts
 import { connect } from "@irtio/client";
 
-const room = await connect(localStorage.getItem("lastRoom") ?? "main");
+const PROJECT = "https://rooms.irt.io/my-game/";
+const room = await connect(new URL(localStorage.getItem("lastRoom") ?? "main", PROJECT));
 localStorage.setItem("lastRoom", room.id);
 ```
 

@@ -1,0 +1,18 @@
+{
+  "name": "scope player: player.purge deletes the player's player-scoped entries with the rest, and their partition starts empty again",
+  "config": {"collections": {"inventory": {"scope": "player", "clientWrite": "own"}, "levels": {"clientWrite": "own"}, "chunks": {"scope": "room"}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "at": 1793966400000, "request": {"op": "entry.put", "collection": "inventory", "player": "ada", "id": "a", "value": 1}, "expect": {"ok": true, "result": {"id": "a", "version": 1}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.put", "collection": "inventory", "id": "b", "value": 1}, "expect": {"ok": true, "result": {"id": "b", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "inventory", "player": "bob", "id": "a", "value": 2}, "expect": {"ok": true, "result": {"id": "a", "version": 1}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.put", "collection": "levels", "id": "l1", "value": 1}, "expect": {"ok": true, "result": {"id": "l1", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "chunks", "id": "ada", "value": 1}, "expect": {"ok": true, "result": {"id": "ada", "version": 1}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "player.set", "player": "ada", "key": "save", "value": 1}, "expect": {"ok": true, "result": {"version": 1}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.purge", "player": "ada"}, "expect": {"ok": true, "result": {"keys": 1, "entries": 3, "done": true}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "inventory", "player": "ada"}, "expect": {"ok": true, "result": {"entries": [], "next": null}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "inventory", "player": "bob", "id": "a"}, "expect": {"ok": true, "result": {"id": "a", "value": 2, "meta": {}, "score": null, "owner": "bob", "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "ada"}, "expect": {"ok": true, "result": {"id": "ada", "value": 1, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.put", "collection": "inventory", "id": "a", "value": 3, "version": 0}, "expect": {"ok": true, "result": {"id": "a", "version": 1}}},
+    {"caller": {"kind": "server"}, "request": {"op": "player.purge", "player": "ada"}, "expect": {"ok": true, "result": {"keys": 0, "entries": 1, "done": true}}}
+  ]
+}

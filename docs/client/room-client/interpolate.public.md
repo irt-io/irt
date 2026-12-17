@@ -58,7 +58,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Ship = entity("ship", { owner: "string", x: "f32", y: "f32", heading: "angle" });
 const schema = defineSchema({ entities: [Ship] });
 
-const room = await connect("sector-9", { schema });
+const room = await connect("https://rooms.irt.io/my-game/sector-9", { schema });
 const ships = room.interpolate(Ship, ["x", "y", "heading"]);
 const canvas = document.querySelector("canvas")!.getContext("2d")!;
 

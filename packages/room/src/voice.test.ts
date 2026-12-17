@@ -87,6 +87,16 @@ describe("proximity voice", () => {
     expect(clients.map((c) => c.speakers.length)).toEqual(Array(10).fill(9));
   });
 
+  it("puts the whole room on one call with everyone, uncapped by the default maxSpeakers", async () => {
+    const room = testRoom(defineRoom({ tickRate: 20, schema, voice: { everyone: true } }));
+    const clients = [];
+    for (let i = 0; i < 10; i++) clients.push(await room.connect({ player: `p${i}` }));
+    await room.host.tick(10);
+    expect(clients[0]!.speakers).toEqual(["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"]);
+    expect(clients.map((c) => c.speakers.length)).toEqual(Array(10).fill(9));
+    expect(clients[9]!.listeners).toHaveLength(9);
+  });
+
   it("caps audible's list at maxSpeakers when the room sets it", async () => {
     const room = testRoom(defineRoom({ tickRate: 20, schema, voice: { maxSpeakers: 2, audible: () => ["a", "b", "c", "d"] } }));
     const alice = await room.connect({ player: "alice" });

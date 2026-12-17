@@ -24,7 +24,7 @@ export interface PresenceEventMap {
   change: PresenceEvent;
   /** A player left the room. */
   leave: PresenceEvent;
-  /** A native room's leader changed; read it from `leader`. */
+  /** A lobby or party's leader changed; read it from `leader`. */
   leader: Event;
 }
 
@@ -67,7 +67,7 @@ export class PresenceList extends TypedEventTarget<PresenceEventMap> {
   }
 
   /**
-   * The player who leads a native room, or undefined when none does or the client isn't
+   * The player who leads a lobby or party, or undefined when none does or the client isn't
    * connected. Rooms with room code have no leader.
    */
   get leader(): string | undefined {

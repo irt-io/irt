@@ -15,18 +15,21 @@ Every member is optional. A room module is one room type, and every room of that
 
 | Hook | Takes |
 |---|---|
-| `onCreate()`, `onHibernate()` | `({ room })` |
+| `onCreate()` | `({ room, previous })` |
+| `onHibernate()` | `({ room })` |
 | `onWake()` | `(wake, { room })` |
 | `onAlarm()` | `(alarm, { room })` |
 | `onJoin()` | `(connection, { room })` |
 | `onMessage()` | `(message, { room, connection, unreliable, viewTick })` |
 | `onLeave()` | `(connection, { room, left })` |
-| `onPlayerLeave()` | `(player, { room })` |
+| `onPlayerLeave()` | `(player, { room, reason })` |
 | `onTick()` | `({ room, dt })` |
 | `fetch()` | `(request, { room })` |
 | `seesPresence()` | `(viewer, entry, { room })` |
+| `view()` | `({ room })` |
 | `calls[name]` | `(args, { room, connection, viewTick })` |
 | `writes[kind]` | `(write, { room, connection, entity })` |
+| `events[kind]` | `(event, { room, player, connection })` |
 | a bot's `start` and `tick` | `(bot, { room })` and `(bot, { room, dt })` |
 
 Every context also has `env` and `signal`.
@@ -45,8 +48,11 @@ Every context also has `env` and `signal`.
 [`RoomDefinition.interest`](/docs/room/room-definition/interest)
 : Decides which entities each connection sees. Without it, every connection sees every entity.
 
+[`RoomDefinition.audiences`](/docs/room/room-definition/audiences)
+: Decides which connections besides an entity's owner get its restricted fields.
+
 [`RoomDefinition.voice`](/docs/room/room-definition/voice)
-: Turns on proximity voice and decides who hears whom.
+: Turns on voice chat and decides who hears whom.
 
 [`RoomDefinition.history`](/docs/room/room-definition/history)
 : The fields the room records each tick for `room.rewind()`. Needs a `tickRate`.
@@ -78,7 +84,7 @@ Every context also has `env` and `signal`.
 : Runs when the room starts from room state, after hibernating or after its room host restarted.
 
 [`onAlarm()`](/docs/room/room-definition/onalarm)
-: Runs when the room's alarm is due, whether the room is active or hibernated.
+: Runs when one of the room's alarms is due, whether the room is active or hibernated.
 
 [`onJoin()`](/docs/room/room-definition/onjoin)
 : Runs when a connection opens, including each reconnect.
@@ -101,6 +107,9 @@ Every context also has `env` and `signal`.
 [`onHibernate()`](/docs/room/room-definition/onhibernate)
 : Runs before the room saves its room state and leaves its room host.
 
+[`view()`](/docs/room/room-definition/view)
+: Publishes what the room shows of itself, for pages, backends and other rooms to read without waking it.
+
 [`fetch()`](/docs/room/room-definition/fetch)
 : Answers an HTTP request from the server API.
 
@@ -110,9 +119,12 @@ Every context also has `env` and `signal`.
 [`writes`](/docs/room/room-definition/writes)
 : A handler for each kind with writable fields, which decides what an owner write applies.
 
+[`events`](/docs/room/room-definition/events)
+: A handler for each event kind in the schema's `events`, which runs for each event the stepper emits.
+
 ## Description
 
-A definition is either a room with ticks, which has a `tickRate`, or a room without them. Only a room with ticks may have `stepper`, `history` and `onTick()`; see [With or without ticks](/docs/room/one-page#with-or-without-ticks).
+A definition is either a room with ticks, which has a `tickRate`, or a room without them. Only a room with ticks may have `stepper`, `history` and `onTick()`, and `events` needs a `stepper`; see [With or without ticks](/docs/room/one-page#with-or-without-ticks).
 
 ### Hook errors
 
@@ -120,16 +132,19 @@ What happens depends on the hook. A hook's promise that rejects counts as a thro
 
 | Hook | If it throws |
 |---|---|
-| `onCreate()`, `onWake()`, `onTick()`, `onHibernate()` | The room stops. |
+| `onCreate()`, `onWake()`, `onTick()`, `onHibernate()`, `events[kind]` | The room stops. A `CallRejected` from `onCreate()` refuses the room instead: it isn't created, and its connections close with close code 4002. |
 | `onAlarm()` | It runs again after 2, 4, 8, 16, 32 and 64 seconds, then the alarm is dropped. The error is logged and the room keeps running. |
 | `onJoin()` | That connection closes with close code 4006. The room keeps running. |
 | `onMessage()` | The error is logged with the room, player and tick, and the message is dropped. The room keeps running. |
 | `onLeave()`, `onPlayerLeave()` | The error is logged. The room keeps running. |
+| `view()` | The error is logged and that view isn't written. The room keeps running. |
 | `fetch()` | The request gets a `500 room_error` response with the error's message, and the error is logged; a `CallRejected` gets a `422` and isn't logged. The room keeps running. |
 | `calls[name]` | The client's call rejects with the error's message. The error is logged unless it's a `CallRejected`. The room keeps running. |
 | `writes[kind]` | The error is logged, the write is rejected and the owner corrected. |
 
-A room that stops reports the error and closes its connections with close code 4007. Other rooms in the same room host keep running. An error in the stepper, in an interest function, in `seesPresence()` or in a migration also stops the room.
+A room that stops reports the error, which `irt logs` shows. Other rooms in the same room host keep running. An error in the stepper, in an interest function, in `seesPresence()` or in a migration also stops the room.
+
+Deployed, a room that stops closes its connections with close code 4008, and their reconnects wake it again from its room state, as after a room host crash. A wake after the room's first stop waits 1 second, and after its second 2 seconds. A room that stops 3 times in a row, the second and third time within a minute of waking, gives up: its connections close with close code 4007, and it doesn't wake on that build for 5 minutes, or until another build goes live. Under `irt dev` and `@irtio/testing`, a room that stops closes its connections with close code 4007 at once.
 
 `onCreate()`, `onWake()` and `onHibernate()` may be async: the room starts, or hibernates, once their promise resolves. `fetch()` and call handlers may be async too, and their response or reply is what the promise resolves to. The other hooks may return a promise, but the room doesn't wait for it.
 
@@ -139,13 +154,14 @@ In a room with ticks, each tick:
 
 1. Applies owner writes through `writes`.
 2. Runs the stepper with this tick's inputs.
-3. Runs `onTick()`.
-4. Sends the state update to every connection.
-5. Acknowledges the inputs it applied.
+3. Runs the `events` handlers for the events the step emitted, in the order emitted.
+4. Runs `onTick()`.
+5. Sends the state update to every connection.
+6. Acknowledges the inputs it applied.
 
 Messages and calls are handled as they arrive, between ticks, and their changes go out with the next tick's state update. A connection's owner writes that came before its message or call are applied first, through `writes`, so the handler sees what the player wrote; other connections' writes wait for the tick.
 
-In a room without ticks, everything room code changes goes out in one state update once the code yields. Each connection's owner writes are applied through `writes` as they arrive.
+In a room without ticks, everything room code changes goes out in one state update once the code yields, or, within 16 milliseconds of the room's last update, when those 16 milliseconds end; see [`tickRate`](/docs/room/room-definition/tickrate). Each connection's owner writes are applied through `writes` as they arrive.
 
 Work timed by the clock rather than the tick runs in every room: a player's presence grace ending, with `onPlayerLeave()`, `onAlarm()`, voice mutes expiring, adding bots up to a fill level and sleep. In a room with ticks, what it changes goes out with the next tick.
 

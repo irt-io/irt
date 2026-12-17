@@ -31,6 +31,9 @@ All are read only.
 [`Voice.blocked`, `Voice.input`, `Voice.output` and `Voice.canSetOutput`](#player-settings)
 : The players this player blocked, the chosen microphone and speaker and whether the browser can choose the speaker.
 
+[`Voice.canPlayAudio`](#playback)
+: Whether the browser lets voice play, which it may not until the player clicks, taps or presses a key.
+
 [`Voice.project` and `Voice.livekit`](#connection)
 : The project URL the settings are kept by, and the voice server's connection.
 
@@ -58,13 +61,16 @@ Listen to these events with `addEventListener()`.
 [`micError`](#microphone)
 : The microphone failed to start and was turned off.
 
+[`canPlayAudio`](#playback)
+: `canPlayAudio` changed.
+
 ## Description
 
 The voice follows the room connection through reconnects and ends when it closes for good. Its three sets empty while voice is down and fill again after it rejoins, so listeners added once keep working.
 
 ### Event listeners
 
-`Voice` is an `EventTarget`. `participants`, `speaking` and `mutedPlayers` each fire a `CustomEvent` when the set of the same name changes, with the new set, a `ReadonlySet<string>` of player IDs, in its `detail`. `micError` fires a `CustomEvent` with the `Error` in its `detail`.
+`Voice` is an `EventTarget`. `participants`, `speaking` and `mutedPlayers` each fire a `CustomEvent` when the set of the same name changes, with the new set, a `ReadonlySet<string>` of player IDs, in its `detail`. `micError` fires a `CustomEvent` with the `Error` in its `detail`, and `canPlayAudio` one with the new boolean.
 
 ### Microphone
 
@@ -77,6 +83,10 @@ The voice follows the room connection through reconnects and ends when it closes
 `setVolume(player, volume, keep)` sets how loud this player hears another, from 0 to 1, multiplied into the distance attenuation; `volume(player)` reads it, 1 by default. With `keep` set to `false`, the value isn't saved, for a slider being dragged. `setBlocked(player, blocked)` is a local mute: the client never subscribes to a blocked player, whatever the room picks, and `blocked` is the set of blocked players. Volumes and blocks are kept in `localStorage` per project, or for the page where storage is blocked.
 
 `devices()` resolves to the microphones and speakers the browser offers, as `{ inputs, outputs }` of `{ id, label }`; labels are empty until the page has microphone permission. `setInput(id)` and `setOutput(id)` choose one, and `input` and `output` are the chosen IDs, `undefined` for the browser's default. Only a browser with `setSinkId` can choose the speaker, which `canSetOutput` says; elsewhere `devices()` lists no speakers and `setOutput()` rejects.
+
+### Playback
+
+Browsers may block audio in a page until the player has clicked, tapped or pressed a key on it, Safari most strictly. A player who joins voice without one, such as a listener who never turns the microphone on, would hear nothing. `canPlayAudio` is `false` while the browser blocks voice, from the first speaker, and the `canPlayAudio` event fires when it changes, so the page can ask the player to tap. Voice starts playing on the next click, tap or key press anywhere in the page, and `canPlayAudio` turns `true`. The [UI kit](/docs/client/ui-kit)'s `<irt-voice-chat>` shows a button asking for the tap.
 
 ### Connection
 
@@ -93,7 +103,7 @@ A team shooter turns the microphone on from a button and mutes it with the M key
 import { connect } from "@irtio/client";
 import { joinVoice } from "@irtio/client/voice";
 
-const room = await connect("squad");
+const room = await connect("https://rooms.irt.io/my-game/squad");
 const voice = joinVoice(room);
 
 voice.addEventListener("micError", ({ detail: e }) => console.warn(e.name === "NotAllowedError" ? "microphone refused" : e.message));
@@ -105,9 +115,25 @@ addEventListener("keydown", (e) => {
 
 `micError` reports the refusal, so the click handler's rejection is caught and dropped.
 
+### Asking for a tap to hear
+
+A listener who never turns the microphone on may not have touched the page, so the browser blocks voice. The page shows a hint until the player taps anywhere.
+
+```ts
+// tap-to-hear.ts
+import { connect } from "@irtio/client";
+import { joinVoice } from "@irtio/client/voice";
+
+const room = await connect("https://rooms.irt.io/my-game/lounge");
+const voice = joinVoice(room);
+const hint = document.querySelector<HTMLElement>("#tap-to-hear")!;
+
+voice.addEventListener("canPlayAudio", ({ detail: can }) => (hint.hidden = can));
+```
+
 ## See also
 
 - [`joinVoice()`](/docs/client/joinvoice)
 - [`RoomClient.peers`](/docs/client/room-client/peers)
-- [Proximity voice](/docs/room/guides/voice)
+- [Voice chat](/docs/room/guides/voice)
 - [UI kit](/docs/client/ui-kit), for ready-made voice controls

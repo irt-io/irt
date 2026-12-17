@@ -16,7 +16,7 @@ Room code never constructs a `RoomEntity`. [`Entities.create()`](/docs/room/enti
 ## Instance properties
 
 `RoomEntity.id`
-: The entity's ID, a number: 0 for the shared state, 1 for private state and from 2 for entities. It stays the same for the entity's life, across hibernation, and is how [`Entities.get()`](/docs/room/entities/get) and a stepper's `world.get()` find it. Read only.
+: The entity's ID, a number: 0 for the shared state, 1 for private state and from 2 for entities. It stays the same for the entity's life, across hibernation, and is how [`Entities.get()`](/docs/room/entities/get) and a stepper's `world.get()` find it. A game's own string IDs, such as card IDs, go in a field the kind declares as its [`key`](/docs/room/entity#parameters). Read only.
 
 `RoomEntity.kind`
 : The entity's kind, the object [`entity()`](/docs/room/entity) returned. Compare it with your kinds to tell what an entity from `get(id)` is; `kind.name` is the kind's name. Read only.
@@ -35,7 +35,7 @@ Room code never constructs a `RoomEntity`. [`Entities.create()`](/docs/room/enti
 Each field of the kind is a property of the entity. Reading it gives the current value. Setting it checks the value and records the change, which goes to the clients that see the entity in the next state update.
 
 - Setting a field to the value it holds already changes nothing and sends nothing.
-- A value of the wrong type, or a number that isn't an integer for an integer field, throws a `TypeError`. A number out of its field's range, or a value over its size limit, throws a `RangeError`. Both name the field.
+- A value the field can't hold is refused: the field keeps its value, and the room logs an error naming the field, the value and the line that wrote it. That's a value of the wrong type, a fraction for an integer field, `NaN` or an infinity for an `f32`, `f64` or `angle` field, a number out of its field's range, or a value over its size limit. The room keeps running, and the log repeats at most once a minute for each field. A value refused in [`create()`](/docs/room/entities/create) leaves the field at its default. A client's prediction refuses the same writes in its steps, so it steps on as the room does.
 - A write that would make the entity over 61,376 bytes encoded throws a `RangeError`; split the data across several entities.
 - `f32` and `angle` values are rounded with `Math.fround()`, so reading back gives the rounded number.
 - A `quat` reads as a frozen `{ x, y, z, w }`. A write takes any object with those finite numbers and is scaled to length 1; one of length 0 throws a `RangeError`.

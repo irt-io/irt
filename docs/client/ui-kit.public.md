@@ -32,11 +32,12 @@ with a made-up room, lobby and voice.
 one entry, as `https://irt.io/client/5/ui.js` is for a page with no
 build step.
 
-The elements that find rooms take the project from the page's
-`irt-project` meta tag, as `connect()` does, or from a `project`
-attribute holding a project URL, such as
-`project="https://rooms.irt.io/my-project/"`. They have no router or
-region to set.
+The elements that find rooms, `<irt-invite>`, `<irt-room-browser>`,
+`<irt-room-panel>` and `<irt-lobby>`, take the project from their
+`project` attribute, which holds the project URL, such as
+`project="https://rooms.irt.io/my-project/"`, as the room-wide requests
+take it. Without it, they show a `TypeError` in their `error` part when
+they look for a room. They have no router or region to set.
 
 Coming from the room panel page: `<irt-lobby>` now holds an
 `<irt-invite>`, as `el.invite`, in place of its name field and create
@@ -54,8 +55,7 @@ to the panel, which then shows its status and players. The network
 indicator and join loader take the same client.
 
 ```html
-<meta name="irt-project" content="https://rooms.irt.io/my-project/">
-<irt-room-panel qr></irt-room-panel>
+<irt-room-panel project="https://rooms.irt.io/my-project/" qr></irt-room-panel>
 <irt-join-loader></irt-join-loader>
 <irt-network style="position: fixed; top: 8px; right: 8px"></irt-network>
 <script type="module" src="./main.js"></script>
@@ -111,7 +111,7 @@ It takes any element but `<irt-network>`:
 // web/browse.ts
 import { open } from "@irtio/client/ui";
 
-const browser = open("irt-room-browser");
+const browser = open("irt-room-browser", { project: "https://rooms.irt.io/my-project/" });
 browser.addEventListener("room-join", (e) => {
   browser.close();
   console.log("joining", e.detail.url);
@@ -147,17 +147,17 @@ the package.
 
 | Attribute or property | |
 |---|---|
-| `project` attribute | The project URL, to look up a code and resolve a room; default the page's `irt-project` meta tag |
+| `project` attribute | The project URL, such as `https://rooms.irt.io/my-project/`, to look up a code and build a room's URL; required |
 | `qr` attribute | Show a QR code for the share link |
 | `share-params` attribute | The page's query parameters the share link carries, separated by spaces, such as `mode` for a page at `?mode=duel`; default none |
-| `room`, `code` properties | The room ID and join code shown and linked to |
+| `room`, `code` properties | The room linked to, and its join code, shown and linked to when it's set; a room without a code shows only its link, since a room ID isn't a code players can type |
 | `link` property | The share link, read-only |
 
 Event: `room-join`, `{ room: string; url: string; joinCode: string | null }`: the room's ID, its URL for `connect()` and its join code.
 
 Labels: `code`, `link`, `copy`, `copied`, `copyFailed` (the browser
 refused the clipboard), `qr` (the QR code's accessible name) and
-`close`. Parts: `room`, `code`, `share-link`,
+`close`. Parts: `room`, `code-row`, `code`, `share-link`,
 `copy`, `qr` and `error`. `--irt-qr-fg` and `--irt-qr-bg`, `#000` and
 `#fff` by default, colour the QR code; keep them dark on light so every
 phone can scan it.
@@ -180,7 +180,7 @@ Call `refresh()` to list them again yourself.
 
 | Attribute or property | |
 |---|---|
-| `project` attribute | As for the invite |
+| `project` attribute, `project` property | As for the invite; the property reflects the attribute |
 | `type` attribute | The room type to list, create and quick join |
 | `rooms` property | The rooms last listed, read-only; undefined before the first list |
 
@@ -223,7 +223,7 @@ connects.
 
 | Attribute or property | |
 |---|---|
-| `project` attribute | As for the invite |
+| `project` attribute, `project` property | As for the invite, and passed to it; the property reflects the attribute |
 | `qr`, `share-params` attributes | Passed to the invite |
 | `client` property | The `RoomClient` to show; set it on `room-join` |
 | `room`, `code` properties | The invite's; the panel sets them, or set them for a room found another way |
@@ -238,16 +238,23 @@ Labels: the invite's and the buttons', and `idle`, `connecting`,
 `waking`, `open()`, `reconnecting`, `closed` (followed by `: ` and the
 reason), `name`, `saveName`, `players`, `you`, `away` and `unnamed`.
 Parts: `status` (with `data-status`), `invite`, the invite's `room`,
-`code`, `share-link`, `copy` and `qr`, `name-form`, `name`, `save-name`,
+`code-row`, `code`, `share-link`, `copy` and `qr`, `name-form`, `name`, `save-name`,
 `players-section`, `players-label`, `players`, `player` (also `you` and
 `away`), the buttons' parts as in the room browser, and `error`.
 
 **Names.** A presence entry's `name` is set by the room, and its
 `status` by the player, so the panel puts the name the player types in
 its presence status as `name`, next to any other fields the project
-keeps there. It saves the name in `localStorage` and sends it again whenever the client connects or
-resyncs. Each player is shown by the room's `name` when it has set one,
-else by the `name` in their status, else as "Player". A room that wants
+keeps there. It saves the name for the tab in `sessionStorage`, so a
+name typed in another tab doesn't rename this tab's player, and sends
+it again whenever the client connects or resyncs. A new tab starts with
+the last name typed in any tab, which it also keeps in `localStorage`.
+Both are kept under the slug of the panel's `project`, or of its
+client's project without one, so each project keeps its own name.
+Each player is shown by the room's `name` when it has set one,
+else by the `name` in their status, else as "Player" and the last 4
+characters of their player ID, such as "Player k3j8", so guests can be
+told apart. A room that wants
 a say checks the claimed name and makes it the presence name, which
 then wins:
 
@@ -287,12 +294,15 @@ the [Lobby element](/docs/room/guides/lobbies#lobby-element) section of Lobbies 
 
 | Attribute or property | |
 |---|---|
-| `project`, `qr`, `share-params` attributes | Passed to the invite |
+| `project`, `qr`, `share-params` attributes | Passed to the invite; `project` is also a property that reflects the attribute |
 | `client` property | The lobby's `RoomClient` |
 | `invite` property | The `<irt-invite>` inside, for its `room` and `code` and its `room-join`. Setting `client` sets the invite's `room` to the client's, so its share link works with no more setup; a client can't read its room's join code, so set `invite.code` after `client` to share the code too |
 
 Event: `handoff`, with the client's `Handoff`; `e.detail.as(schema)`
-gives the new room's client typed for its schema.
+gives the new room's client typed for its schema. After a lobby's
+handoff the element shows `moving` until it's given the new client. A
+party's client stays open through the match, so the element goes on
+showing the party's phase.
 
 Labels: the invite's, and `waiting`, `countdown` (with `{n}` for the
 seconds left), `handingOff`, `ready`, `notReady`, `isReady`, `start`,
@@ -372,6 +382,10 @@ When the page listens for `report` on the element, each player also gets
 a report button, and the event carries `{ player, name }`. IRT keeps no
 reports and does no moderation: what a report does is up to the project.
 
+While the browser blocks voice until the player clicks, taps or presses
+a key, from the voice's `canPlayAudio`, the element shows a button
+asking for a tap; any gesture in the page starts voice and hides it.
+
 ```ts nocheck
 // web/voice-chat.ts
 import { joinVoice } from "@irtio/client/voice";
@@ -386,11 +400,12 @@ chat.addEventListener("report", (e) => void fetch("/api/report", { method: "POST
 Event: `report`, with `{ player, name }`.
 
 Labels: `title`, `empty`, `unnamed`, `speaking`, `muted` (their
-microphone is off), `volume`, `block`, `unblock`, `report` and `close`.
+microphone is off), `volume`, `block`, `unblock`, `report`, `play` (the
+tap-to-hear button) and `close`.
 Parts: `title`, `players`, `player` (with `data-player`, and
 `data-speaking`, `data-muted` and `data-blocked` while they hold),
 `speaking`, `name`, `volume`, `block` (with `aria-pressed`), `report`,
-`empty`, `close` and `link`.
+`play`, `empty`, `close` and `link`.
 
 ### `<irt-network>`
 

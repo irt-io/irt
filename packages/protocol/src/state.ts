@@ -21,8 +21,9 @@ const OP_CHANGE = 2;
 const OP_LEAVE = 3;
 const OP_OWNER = 4;
 const OP_CORRECT = 5;
-/** 6 is reserved for predicted spawns. */
+const OP_SPAWN = 6;
 const OP_EVENT = 7;
+const OP_HELD = 8;
 
 export interface Patch {
   offset: number;
@@ -40,7 +41,19 @@ export type Op =
   | { op: "correct"; id: number; changes: FieldChange[] }
   | { op: "leave"; id: number }
   /** An event the room's stepper emitted for this connection's player, sent only to that player. */
-  | { op: "event"; event: number; values: unknown[] };
+  | { op: "event"; event: number; values: unknown[] }
+  /**
+   * The entity `id` the room's step made from this connection's input `seq`: the `n`-th of kind
+   * index `kind` that input made in the step, from 0. Sent only to that connection, from client
+   * protocol 10, whether or not it sees the entity.
+   */
+  | { op: "spawn"; id: number; seq: number; kind: number; n: number }
+  /**
+   * The held fields of the input of `player` that the room ran last, in the order the schema's
+   * `held` names them, or undefined once the player has none. Sent only by rooms whose schema
+   * declares `held`.
+   */
+  | { op: "held"; player: string; values: unknown[] | undefined };
 
 export interface Part {
   flags: number;
@@ -52,11 +65,24 @@ export interface Part {
   ops: Op[];
 }
 
+/** Encodes which entity a step made from a connection's input; see the `spawn` op. */
+export function encodeSpawn(id: number, seq: number, kind: number, n: number): Uint8Array {
+  return new Writer().u8(OP_SPAWN).varint(id).varint(seq).varint(kind).u8(n).finish();
+}
+
 /** Encodes an event a stepper emitted, with its kind's index in the schema's events and every field. */
 export function encodeEvent(schema: Schema, event: Kind, values: readonly unknown[]): Uint8Array {
   const w = new Writer();
   w.u8(OP_EVENT).varint(schema.eventIndex(event));
   event.fields.forEach((f, i) => writeValue(w, f.type, values[i]));
+  return w.finish();
+}
+
+/** Encodes a player's held input fields, in the order the schema's `held` names them, or undefined for none. */
+export function encodeHeld(schema: Schema, player: string, values: readonly unknown[] | undefined): Uint8Array {
+  const w = new Writer();
+  w.u8(OP_HELD).string(player).u8(values ? 1 : 0);
+  if (values) schema.held.forEach((f, i) => writeValue(w, schema.input!.fields[f]!.type, values[i]));
   return w.finish();
 }
 
@@ -185,9 +211,16 @@ export function readOp(r: Reader, schema: Schema, kindOf: (id: number) => number
   }
   if (op === OP_OWNER) return { op: "owner", id: r.varint(), owner: r.string() };
   if (op === OP_LEAVE) return { op: "leave", id: r.varint() };
+  if (op === OP_SPAWN) return { op: "spawn", id: r.varint(), seq: r.varint(), kind: r.varint(), n: r.u8() };
   if (op === OP_EVENT) {
     const event = r.varint();
     return { op: "event", event, values: schema.event(event).fields.map((f) => readValue(r, f.type)) };
+  }
+  if (op === OP_HELD) {
+    const player = r.string();
+    if (r.u8() === 0) return { op: "held", player, values: undefined };
+    if (!schema.input) throw new ProtocolError("a held op for a schema without an input kind");
+    return { op: "held", player, values: schema.held.map((f) => readValue(r, schema.input!.fields[f]!.type)) };
   }
   throw new ProtocolError(`unknown state op ${op}`);
 }

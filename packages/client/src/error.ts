@@ -29,6 +29,7 @@ const BY_CODE: Record<number, IrtErrorName> = {
   [CloseCode.Banned]: "NotAllowedError",
   [CloseCode.RoomBanned]: "NotAllowedError",
   [CloseCode.RoomTypeMismatch]: "NotSupportedError",
+  [CloseCode.FreeUsage]: "QuotaExceededError",
   401: "NotAllowedError",
   403: "NotAllowedError",
   404: "NotFoundError",
@@ -67,4 +68,15 @@ brand(IrtError, "irt.irt-error");
 export function abortError(what: string, signal: AbortSignal, after = ""): IrtError {
   const timedOut = (signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
   return new IrtError(0, `${what} ${timedOut ? "timed out" : "was aborted"}${after}`, "", timedOut ? "TimeoutError" : "AbortError", { cause: signal.reason });
+}
+
+/**
+ * Reports a throw from game code as the page reports an uncaught error, for code the client
+ * calls while applying what the router sent, where the throw would otherwise abandon the rest.
+ * @internal
+ */
+export function report(e: unknown): void {
+  // Node has no reportError.
+  if (typeof reportError === "function") reportError(e);
+  else console.error(e);
 }

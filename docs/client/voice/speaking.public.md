@@ -43,4 +43,4 @@ export function ringSpeakers(voice: Voice, portraits: Map<string, HTMLElement>):
 
 - [`Voice.participants`](/docs/client/voice/participants)
 - [`Voice.mutedPlayers`](/docs/client/voice/mutedplayers)
-- [Indicators](/docs/room/guides/voice#indicators) in Proximity voice
+- [Indicators](/docs/room/guides/voice#indicators) in Voice chat

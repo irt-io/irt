@@ -1,5 +1,5 @@
 import { defineRoom, type RoomEntity } from "@irtio/room";
-import { testRoom } from "@irtio/testing";
+import { nativeTestRoom, testRoom } from "@irtio/testing";
 import { describe, expect, it } from "vitest";
 import { defineSchema, entity } from "./index.js";
 
@@ -96,7 +96,7 @@ describe("entity keys on the client", () => {
 
   it("find the entity that entered last when a native room lets two share a key, and none once it leaves", async () => {
     const Flag = entity("flag", { name: "string" }, { key: "name", spawn: "anyone" });
-    const room = testRoom({ native: true, schema: defineSchema({ entities: [Flag] }) });
+    const room = nativeTestRoom({ native: true, schema: defineSchema({ entities: [Flag] }) });
     const ana = await room.connect({ player: "ana" });
     await room.host.tick();
     const spawn = (name: string) => {

@@ -37,14 +37,18 @@ An object with these properties:
   : `rate` is under 1%. The prediction ran what the room ran.
 
   `"jitter"`
-  : `rate` is from 1% to under 50%: occasional mispredictions, which `render()` smooths, such as an input that reached the room after its tick.
+  : `rate` is from 1% to under 50%: occasional mispredictions, which `render()` smooths, such as an input that reached the room after its tick, or a [physics](/docs/room/guides/physics#accurate-contacts) body's contact.
 
   `"diverging"`
-  : `rate` is 50% or more, so the stepper and the room disagree: a step that reads something besides `world`, `inputs`, `dt` and `tick`, room code that moves the predicted entity outside the stepper, or a rule only `onTick()` applies.
+  : `rate` is 50% or more, so the stepper and the room disagree: a step that reads something besides `world`, `inputs`, `dt` and `tick`, room code that moves the predicted entity outside the stepper, or a rule only `onTick()` applies. A [physics](/docs/room/guides/physics#accurate-contacts) body pushing or resting against others can read `"diverging"` too: Rapier's contact state isn't in the entities, so a replay around contacts can differ from the room's step.
 
 ## Description
 
+A replay of an ordinary stepper is exact: given the room's state and the same inputs, it gets what the room got, so any misprediction is a real disagreement. Physics is the exception, around contacts.
+
 A misprediction's size is the largest of its numeric fields' deltas, as the [`mispredict` event](/docs/client/prediction/mispredict-event) reports them, and the angle in radians a `quat` field was off by. Fields of other types count toward `rate` with no size.
+
+A replay counts once however many [roots](/docs/client/prediction/roots) it found different, with the largest of their sizes, and `fields` are the primary root's, or the first other root's when the primary matched. The bubble's members aren't counted here: [`bubbleDrift`](/docs/client/prediction/bubbledrift) summarizes them.
 
 The averages are kept per room tick with a half-second time constant, whatever the tick rate. Ticks with no state update count as matched once half a second has passed, so the verdict returns to `"matched"` in a room that goes quiet. [`snap()`](/docs/client/prediction/snap), a misprediction [`render()`](/docs/client/prediction/render) drops for `snapDistance`, a reconnect and a new room generation reset it.
 
@@ -71,5 +75,6 @@ export function driftBadge(me: Prediction<unknown>): string {
 
 - [`mispredict` event](/docs/client/prediction/mispredict-event)
 - [`Prediction.mispredictions`](/docs/client/prediction/mispredictions)
+- [`Prediction.bubbleDrift`](/docs/client/prediction/bubbledrift), for the bubble's members
 - [Drift](/docs/client/guides/prediction#drift) in Client prediction
 - [Dev tools](/docs/tools/dev-tools#prediction-drift), for the drift panel

@@ -34,6 +34,8 @@ None.
 
 A `get()` within 5 seconds of this room's last read or write of the same entry is answered from memory, so the room sees its own writes at once and other writers' within 5 seconds. After the room's own `put()`, the next `get()` of the entry reads it again, since the data service sets the entry's times. `list()` is never cached. [`refresh()`](/docs/room/collection/refresh) drops what the room holds of the collection.
 
+In a collection declared with `scope: "room"`, it reaches this room's own entries, which no other room, and no client, can reach. In one declared with `scope: "player"`, call [`of()`](/docs/room/collection/of) for a player's entries before any call; see [Scopes](/docs/room/guides/player-data#scopes).
+
 Its calls reject with [`DataError`](/docs/room/data-error) from `@irtio/room`.
 
 ## Examples

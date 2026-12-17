@@ -1,6 +1,6 @@
 ---
 title: "PresenceList: leader property"
-description: The leader read-only property of the PresenceList interface is the player who leads a native room.
+description: The leader read-only property of the PresenceList interface is the player who leads a lobby or party.
 section: Client API
 order: 1
 api: Client API
@@ -9,7 +9,7 @@ kind: property
 since: "5.0"
 ---
 
-The **`leader`** read-only property of the [`PresenceList`](/docs/client/presence-list) interface is the player ID of the player who leads a native room.
+The **`leader`** read-only property of the [`PresenceList`](/docs/client/presence-list) interface is the player ID of the player who leads a [lobby or party](/docs/room/guides/lobbies).
 
 ## Value
 
@@ -17,7 +17,7 @@ A string, or `undefined` when no player leads or the client isn't connected. A r
 
 ## Description
 
-The room names its leader, and the [`leader` event](/docs/client/presence-list/leader-event) fires when it changes. The leader can start and cancel a lobby's countdown, and passes the role on with `room.lead(player)`.
+The lobby names its leader, and the [`leader` event](/docs/client/presence-list/leader-event) fires when it changes. The leader can start and cancel a lobby's countdown, and passes the role on with `room.lead(player)`.
 
 ## Examples
 
@@ -29,7 +29,7 @@ The client adds a note to the leader's name when it draws the list.
 // roster-leader.ts
 import { connect } from "@irtio/client";
 
-const room = await connect("lobby", { type: "lobby" });
+const room = await connect("https://rooms.irt.io/my-game/lobby", { type: "lobby" });
 
 function names(): string[] {
   return [...room.presence].map((entry) => (entry.player === room.presence.leader ? `${entry.name} (leads)` : entry.name));

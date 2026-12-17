@@ -17,6 +17,7 @@ See [Self-hosting](https://irt.io/docs/tools/self-hosting).
 | [`@irtio/cli`](packages/cli) | The `irt` command: scaffold, run, test, build and deploy. |
 | [`@irtio/testing`](packages/testing) | Test rooms in process with fake clients and a controlled clock. |
 | [`@irtio/physics`](packages/physics) | Rapier physics as a stepper, shared by rooms and client prediction. |
+| [`@irtio/input`](packages/input) | Named actions and axes over keyboard, mouse, gamepad and touch, with a rebinding panel. |
 | [`@irtio/playtest`](packages/playtest) | A coding agent plays your game alongside people, in a browser it drives. |
 | [`@irtio/protocol`](packages/protocol) | Wire formats shared by rooms and clients. |
 

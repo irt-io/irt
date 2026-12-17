@@ -85,5 +85,5 @@ export default defineRoom({
 
 - [`Room.unmuteVoice()`](/docs/room/room/unmutevoice)
 - [`Room.voiceMutes()`](/docs/room/room/voicemutes)
-- [Proximity voice](/docs/room/guides/voice)
+- [Voice chat](/docs/room/guides/voice)
 - [Moderation](/docs/hosting/moderation)

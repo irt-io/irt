@@ -31,7 +31,7 @@ None.
 
 ## Description
 
-Without `refresh()`, a write made outside the room shows in the room's `get()` within 5 seconds. [`list()`](/docs/room/collection/list) is never cached, so it needs no refresh.
+On a collection from [`of()`](/docs/room/collection/of), it drops only that player's entries; otherwise every player's. Without `refresh()`, a write made outside the room shows in the room's `get()` within 5 seconds. [`list()`](/docs/room/collection/list) is never cached, so it needs no refresh.
 
 ## Examples
 

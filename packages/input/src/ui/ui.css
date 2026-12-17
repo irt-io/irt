@@ -1,0 +1,168 @@
+/*
+ * Takes the UI kit's --irt-* custom properties, so one theme covers the kit and this panel.
+ * Every selector is scoped to the panel's root class.
+ */
+
+.irt-input {
+  --_bg: var(--irt-bg, #fff);
+  --_fg: var(--irt-fg, #1a1a1a);
+  --_muted: var(--irt-muted, #666);
+  --_accent: var(--irt-accent, #2456d6);
+  --_warn: var(--irt-warn, #9a5b00);
+  --_radius: var(--irt-radius, 8px);
+  --_gap: var(--irt-gap, 12px);
+  --_surface: color-mix(in srgb, var(--_fg) 6%, var(--_bg));
+  --_border: color-mix(in srgb, var(--_fg) 20%, var(--_bg));
+
+  color-scheme: light dark;
+  font: var(--irt-font, 16px/1.4 system-ui, sans-serif);
+  color: var(--_fg);
+  background: var(--_bg);
+  padding: 12px;
+  border-radius: var(--_radius);
+  display: flex;
+  flex-direction: column;
+  gap: var(--_gap);
+}
+
+@media (prefers-color-scheme: dark) {
+  .irt-input {
+    --_bg: var(--irt-bg, #1f1f22);
+    --_fg: var(--irt-fg, #ececec);
+    --_muted: var(--irt-muted, #a3a3a3);
+    --_accent: var(--irt-accent, #8aadff);
+    --_warn: var(--irt-warn, #f2b84b);
+  }
+}
+
+.irt-input__heading {
+  font-size: 16px;
+  margin: 0;
+}
+
+.irt-input__help,
+.irt-input__note,
+.irt-input__status {
+  margin: 0;
+  color: var(--_muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.irt-input__warning {
+  margin: 0;
+  color: var(--_warn);
+  font-size: 12px;
+}
+
+.irt-input__subheading {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--_muted);
+  margin: 8px 0 4px;
+}
+
+.irt-input__entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--_gap);
+  padding: 6px 0;
+  border-top: 1px solid var(--_border);
+}
+
+.irt-input__name {
+  flex: 0 0 140px;
+  font-weight: 600;
+}
+
+.irt-input__bindings {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.irt-input__binding,
+.irt-input__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.irt-input__binding-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.irt-input__empty {
+  color: var(--_muted);
+  font-style: italic;
+}
+
+.irt-input__button {
+  font: inherit;
+  color: inherit;
+  background: var(--_surface);
+  border: 1px solid var(--_border);
+  border-radius: var(--_radius);
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.irt-input__button:hover {
+  border-color: var(--_accent);
+}
+
+.irt-input__button:focus-visible,
+.irt-input__select:focus-visible,
+.irt-input__checkbox:focus-visible {
+  outline: 2px solid var(--_accent);
+  outline-offset: 2px;
+}
+
+.irt-input__button--primary {
+  border-color: var(--_accent);
+  color: var(--_accent);
+}
+
+.irt-input__select {
+  font: inherit;
+  color: inherit;
+  background: var(--_surface);
+  border: 1px solid var(--_border);
+  border-radius: var(--_radius);
+  padding: 4px;
+}
+
+.irt-input__capture {
+  border: 1px solid var(--_accent);
+  border-radius: var(--_radius);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.irt-input__conflicts {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--_warn);
+  font-size: 12px;
+}
+
+.irt-input__footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 8px;
+}
+
+@media (max-width: 480px) {
+  .irt-input__name {
+    flex-basis: 100%;
+  }
+}

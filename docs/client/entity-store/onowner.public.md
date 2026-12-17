@@ -63,7 +63,7 @@ import { connect, defineSchema, entity } from "@irtio/client";
 const Flag = entity("flag", { x: "f32", y: "f32", team: "u8" });
 const schema = defineSchema({ entities: [Flag] });
 
-const room = await connect("ctf-5", { schema });
+const room = await connect("https://rooms.irt.io/my-game/ctf-5", { schema });
 
 room.entities.onOwner(Flag, (flag) => {
   const carrier = room.entities.ownerOf(flag);

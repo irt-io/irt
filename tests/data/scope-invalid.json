@@ -1,0 +1,27 @@
+{
+  "name": "scope: a player-scoped call from a room or the server names its player, and entries outside global scope take no owner, checked right after the collection",
+  "config": {"collections": {"inventory": {"scope": "player", "clientRead": true, "clientWrite": "own"}, "chunks": {"scope": "room"}, "levels": {}, "high": {"leaderboard": {}}}},
+  "steps": [
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "at": 1793966400000, "request": {"op": "entry.get", "collection": "inventory", "id": "a"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "inventory", "id": "a", "value": 1}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "inventory"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.delete", "collection": "inventory", "id": "a"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "inventory", "player": "bot:1", "id": "a"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "inventory", "player": 5, "id": "a"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.get", "collection": "inventory", "player": "", "id": "a"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "inventory", "player": "ada", "id": "a", "value": 1, "owner": "eve"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.put", "collection": "inventory", "id": "a", "value": 1, "owner": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "inventory", "player": "ada", "owner": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "nope", "id": "a"}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "inventory", "id": "not an id"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.put", "collection": "inventory", "player": "bob", "id": "a", "value": 1, "version": 3}, "expect": {"ok": false, "error": {"code": "E_FORBIDDEN", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.put", "collection": "inventory", "id": "a", "value": 1, "once": "k"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "board.submit", "collection": "inventory", "player": "ada", "score": 1}, "expect": {"ok": false, "error": {"code": "E_UNKNOWN", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "levels", "id": "a", "value": 1, "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.list", "collection": "levels", "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.get", "collection": "chunks", "id": "a", "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "client", "player": "ada"}, "request": {"op": "entry.get", "collection": "levels", "id": "a", "player": "ada"}, "expect": {"ok": false, "error": {"code": "E_INVALID", "message": "*"}}},
+    {"caller": {"kind": "room", "room": "r1", "generation": 1, "incarnation": 1000}, "request": {"op": "entry.put", "collection": "levels", "id": "a", "value": 1}, "expect": {"ok": true, "result": {"id": "a", "version": 1}}},
+    {"caller": {"kind": "server"}, "request": {"op": "entry.get", "collection": "levels", "id": "a", "room": "not a room", "incarnation": "x"}, "expect": {"ok": true, "result": {"id": "a", "value": 1, "meta": {}, "score": null, "owner": null, "version": 1, "created": 1793966400000, "updated": 1793966400000}}}
+  ]
+}

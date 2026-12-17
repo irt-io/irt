@@ -28,7 +28,7 @@ A [`RoomMessageEvent`](/docs/client/room-message-event). It extends `Event` and 
 : `true` when the room sent it unreliably.
 
 [`from`](/docs/client/room-message-event#from) Read only
-: `undefined` in a room with room code, whose messages all come from the room. In a native room, the sender's player ID, or `""` for a message sent through the server API.
+: `undefined` in a room with room code, whose messages all come from the room, and `""` for a message sent to a lobby or party through the server API.
 
 ## Description
 

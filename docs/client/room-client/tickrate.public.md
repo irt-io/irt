@@ -32,7 +32,7 @@ The room keeps the tick its round ends at, and the client shows the seconds left
 import { connect, defineSchema, entity } from "@irtio/client";
 
 const Round = entity("round", { endsAt: "u32" });
-const room = await connect("main", { schema: defineSchema({ state: Round }) });
+const room = await connect("https://rooms.irt.io/my-game/main", { schema: defineSchema({ state: Round }) });
 
 export function secondsLeft(): number {
   if (room.tickRate === 0) return 0;

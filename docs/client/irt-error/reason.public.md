@@ -35,7 +35,7 @@ The room refuses a move out of turn with `CallRejected`. The client shows the ro
 import { call, connect, defineCalls, defineSchema, IrtError } from "@irtio/client";
 
 const schema = defineSchema({ calls: defineCalls({ move: call({ cell: "u8" }) }) });
-const room = await connect("tic-tac-toe", { schema });
+const room = await connect("https://rooms.irt.io/my-game/tic-tac-toe", { schema });
 const status = document.querySelector("#status")!;
 
 export async function move(cell: number) {
